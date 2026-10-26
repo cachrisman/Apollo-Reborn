@@ -24,7 +24,20 @@
 // player lives in an iframe); the script posts it to a message handler.
 //
 // The in-app PiP sound settings (ApolloPictureInPicture.xm) do not apply here:
-// system PiP is the web view's own, not an AVPlayer we own.
+// system PiP is the web view's own, not an AVPlayer we own. The two do share
+// one process and one audio session, though, so they meet at three seams:
+//   - Raising the session to Playback would make every Apollo AVPlayer that
+//     reads muted == NO but was never deliberately unmuted (Apollo relies on
+//     Ambient to keep those silent) audible at once: the raise mutes them
+//     (ApolloVideoUnmute_MuteSilentPlayersForYouTubePiP, the card's
+//     ApolloPiP_MuteSilentCardForYouTubePiP), and the inline visibility hooks
+//     mute players that attach while the session stays raised.
+//   - An Apollo video that deliberately takes the sound (a card claim, a feed
+//     or header auto-unmute, a mute-button tap) pauses the YouTube PiP through
+//     ApolloYTPiP_PauseForAppAudio, which posts a pause to the page script.
+//   - The restore hands the session back (Ambient + inactive, notifying others)
+//     unless another protector is live at that moment: a card holding the
+//     sound, an auto-unmuted player, or an audible fullscreen player.
 //
 // Logs: os_log subsystem "apollofix", tag [YTPiP].
 
@@ -70,14 +83,18 @@ static NSMapTable<id, ApolloYTPiPHeldTeardown *> *sYTPiPHeld;
 // veto in ApolloYTPiP_ShouldBlockAudioSessionDowngrade.
 static BOOL sYTPiPSessionRaised = NO;
 
-// YES only when we ourselves moved the category from something else to
-// Playback (setCategory: succeeded), so the restore sets Ambient only for a
-// category we changed and never under someone else's Playback session.
-static BOOL sYTPiPCategoryChanged = NO;
-
 // The YouTube web view built most recently; presentation-mode reports from any
 // other view are stale. Weak, so it clears when that view goes away.
 static __weak WKWebView *sYTPiPCurrentWebView;
+
+// Provided by ApolloVideoUnmute.xm / ApolloPictureInPicture.xm (all three files
+// are Logos/ObjC++, so these declarations mangle identically to the definitions).
+// The raise mutes the Apollo players that Ambient alone kept silent; the restore
+// asks whether anyone else still needs Playback before handing it back.
+extern void ApolloVideoUnmute_MuteSilentPlayersForYouTubePiP(void);
+extern BOOL ApolloVideoUnmute_ProtectsAudioSession(void);
+extern void ApolloPiP_MuteSilentCardForYouTubePiP(void);
+extern BOOL ApolloPiP_ShouldBlockAudioSessionDowngrade(void);
 
 // Present in kYTPiPScript's source; lets a reused content controller be checked
 // for an existing copy. Keep the two in step.
@@ -96,6 +113,19 @@ static NSString *const kYTPiPScript = @""
 "  function scan() { var vs = document.getElementsByTagName('video'); for (var i = 0; i < vs.length; i++) { wire(vs[i]); } }"
 "  new MutationObserver(scan).observe(document, { childList: true, subtree: true });"
 "  scan();"
+// Pause bridge (ApolloYTPiP_PauseForAppAudio): the native side calls
+// window.__apolloYTPiPPause() in the main frame; each frame pauses its own
+// <video> elements and forwards the request to its iframes (YouTube's player
+// lives one iframe down). Pausing a PiP video keeps the PiP window up, paused.
+"  function pauseAll() {"
+"    var n = 0; var vs = document.getElementsByTagName('video');"
+"    for (var i = 0; i < vs.length; i++) { try { if (!vs[i].paused) { vs[i].pause(); n++; } } catch (e) {} }"
+"    var fs = document.getElementsByTagName('iframe');"
+"    for (var j = 0; j < fs.length; j++) { try { fs[j].contentWindow.postMessage('apolloYTPiP:pause', '*'); } catch (e) {} }"
+"    return n;"
+"  }"
+"  window.__apolloYTPiPPause = pauseAll;"
+"  window.addEventListener('message', function (e) { if (e && e.data === 'apolloYTPiP:pause') { pauseAll(); } });"
 "})();";
 
 #pragma mark - Audio session
@@ -112,25 +142,34 @@ static void ApolloYTPiPRaiseSession(void) {
     BOOL nowPlayback = [session.category isEqualToString:AVAudioSessionCategoryPlayback];
     // "We need Playback for PiP": drives the downgrade veto. It follows the
     // category, not setActive, and is set even when Playback was already there
-    // (another video's), because PiP needs it kept either way.
+    // (another video's), because PiP needs it kept either way. Who set
+    // Playback first does not matter to the restore either: it hands the
+    // session back whenever nobody else needs it at that moment.
     sYTPiPSessionRaised = nowPlayback;
-    // "Ambient is ours to restore": only when this call moved the category from
-    // something else to Playback. A category that was already Playback belongs
-    // to whoever set it, and a failed setCategory changed nothing. A failed
-    // setActive with a successful category still needs the restore.
-    // Sticky until the restore runs: PiP restored to fullscreen deliberately
-    // keeps Playback (and this flag), so re-entering PiP finds Playback already
-    // set, and that must not hand ownership away and leave Playback stuck.
-    sYTPiPCategoryChanged = sYTPiPCategoryChanged
-        || (nowPlayback && !error && ![before isEqualToString:AVAudioSessionCategoryPlayback]);
-    ApolloLog(@"[YTPiP] audio session %@ -> %@ for PiP (setCategory error=%@, setActive error=%@, raised=%d, categoryChanged=%d)",
-              before, session.category, error, activeError, (int)sYTPiPSessionRaised, (int)sYTPiPCategoryChanged);
+    ApolloLog(@"[YTPiP] audio session %@ -> %@ for PiP (setCategory error=%@, setActive error=%@, raised=%d)",
+              before, session.category, error, activeError, (int)sYTPiPSessionRaised);
+    if (nowPlayback) {
+        // Playback, non-mixable, makes every Apollo AVPlayer that reads
+        // muted == NO audible, including the ones Ambient alone kept silent (a
+        // fresh comments header player, a card that adopted one). Mute those
+        // now; players with a deliberate-unmute record (an auto-unmuted
+        // player, a card that claimed the session) keep their sound. Players
+        // that attach while the session stays raised are muted by the inline
+        // visibility hooks in ApolloVideoUnmute.xm.
+        ApolloVideoUnmute_MuteSilentPlayersForYouTubePiP();
+        ApolloPiP_MuteSilentCardForYouTubePiP();
+    }
 }
 
-// Back to Apollo's Ambient default, but only if we raised it. The call goes
-// through ApolloVideoUnmute's AVAudioSession hook, which vetoes Ambient while it
-// protects an auto-unmuted feed player (sAutoUnmutedPlayer); in that case that
-// path owns the session, the veto stands, and the log shows it.
+// Back to Apollo's Ambient default once PiP no longer needs Playback, whoever
+// set Playback first: Ambient + inactive with NotifyOthersOnDeactivation (the
+// user's interrupted music gets its resume cue), the same hand-back the card's
+// teardown does. Not while another protector is live at this moment: a card
+// holding the sound (or its System PiP / inline shield), an auto-unmuted
+// player, or an audible fullscreen player — the session is theirs then, and
+// they hand it back on their own paths. ApolloVideoUnmute's AVAudioSession
+// hooks veto the same cases independently, so the check here mostly decides
+// what the log says.
 static void ApolloYTPiPRestoreSession(NSString *reason) {
     if (!sYTPiPSessionRaised) return;
     // Cleared BEFORE the Ambient call: ApolloVideoUnmute's AVAudioSession hook
@@ -139,14 +178,21 @@ static void ApolloYTPiPRestoreSession(NSString *reason) {
     sYTPiPSessionRaised = NO;
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSString *before = session.category;
-    if (!sYTPiPCategoryChanged) {
-        ApolloLog(@"[YTPiP] audio session restore (%@): category %@ was not ours to restore, leaving it", reason, before);
+    BOOL cardProtects = ApolloPiP_ShouldBlockAudioSessionDowngrade();
+    BOOL unmuteProtects = ApolloVideoUnmute_ProtectsAudioSession();
+    if (cardProtects || unmuteProtects) {
+        ApolloLog(@"[YTPiP] audio session restore (%@): leaving %@ — another protector holds it (card=%d, unmute=%d)",
+                  reason, before, (int)cardProtects, (int)unmuteProtects);
         return;
     }
-    sYTPiPCategoryChanged = NO;
     NSError *error = nil;
     [session setCategory:AVAudioSessionCategoryAmbient error:&error];
-    ApolloLog(@"[YTPiP] audio session restore (%@): %@ -> %@ (error=%@)", reason, before, session.category, error);
+    NSError *activeError = nil;
+    [session setActive:NO
+           withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                 error:&activeError];
+    ApolloLog(@"[YTPiP] audio session restore (%@): %@ -> %@ (setCategory error=%@, setActive error=%@)",
+              reason, before, session.category, error, activeError);
 }
 
 #pragma mark - Held teardown bookkeeping
@@ -187,6 +233,36 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
     // to Playback). ApolloVideoUnmute's existing "Blocking setCategory:Ambient"
     // logs mark the actual vetoes.
     return sYTPiPSessionRaised && [sYTPiPMode isEqualToString:@"picture-in-picture"];
+}
+
+// Consulted by ApolloPictureInPicture.xm's PiPPlayerIsDeliberatelyAudible: a
+// Playback category is that function's evidence of a deliberate unmute, which
+// our raise would fake for every Apollo player. YES from the raise until the
+// restore, in any presentation mode (a PiP restored to fullscreen keeps it).
+BOOL ApolloYTPiP_SessionRaised(void) {
+    return sYTPiPSessionRaised;
+}
+
+// An Apollo video deliberately took the sound (a card claim, a feed or header
+// auto-unmute, a mute-button tap): pause the YouTube PiP so the two never play
+// together — same process, same session, so iOS does not arbitrate for us.
+// Only while the video is actually in PiP; a fullscreen or inline YouTube
+// player is on screen, where the user is looking, and keeps its own controls.
+// The page script's pause runs in the main frame and fans out to the iframes
+// (see kYTPiPScript). No setting: the ruling is fixed (design doc).
+void ApolloYTPiP_PauseForAppAudio(NSString *why) {
+    if (![sYTPiPMode isEqualToString:@"picture-in-picture"]) return;
+    WKWebView *webView = sYTPiPCurrentWebView;
+    if (!webView) {
+        ApolloLog(@"[YTPiP] %@ — would pause the YouTube PiP, but its web view is gone", why);
+        return;
+    }
+    ApolloLog(@"[YTPiP] %@ — pausing the YouTube PiP", why);
+    NSString *script = @"(function(){ try { return window.__apolloYTPiPPause ? window.__apolloYTPiPPause() : -1; } catch (e) { return -2; } })();";
+    [webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
+        ApolloLog(@"[YTPiP] pause for app audio: main-frame videos paused=%@ (error=%@; -1 = script missing)",
+                  result, error);
+    }];
 }
 
 #pragma mark - Message handler

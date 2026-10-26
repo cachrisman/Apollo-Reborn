@@ -86,6 +86,16 @@ extern BOOL ApolloPiP_WillHandleFullscreenDismiss(void);
 extern BOOL ApolloPiP_CardHoldsSound(void);
 extern BOOL ApolloPiP_HoldsBackAutomaticUnmute(void);
 
+// ApolloYouTubePiP.xm (YouTube system PiP shares our process and audio session):
+//   - ApolloYTPiP_SessionRaised: YES from its raise to Playback until its
+//     restore. A player that reads muted == NO under that Playback is audible
+//     even though Apollo never unmuted it (Ambient alone kept it silent), so
+//     the visibility hooks mute such players while this is YES.
+//   - ApolloYTPiP_PauseForAppAudio: an Apollo video deliberately took the
+//     sound (auto-unmute, mute-button tap), so the YouTube PiP pauses.
+extern BOOL ApolloYTPiP_SessionRaised(void);
+extern void ApolloYTPiP_PauseForAppAudio(NSString *why);
+
 // ApolloVideoSwipeFix.xm: whether a layer is visible in a window right now (not
 // hidden or transparent, inside the window's bounds).
 extern BOOL ApolloVideoSwipeFix_LayerIsOnScreen(CALayer *layer);
@@ -525,6 +535,27 @@ static void SetVideoNodeMutedFlag(id videoNode, BOOL muted) {
     if ([videoNode respondsToSelector:@selector(setMuted:)]) [videoNode setMuted:muted];
 }
 
+// While YouTube's system PiP holds the session at non-mixable Playback, an
+// Apollo player that reads muted == NO without a deliberate-unmute record is
+// audible by accident (Apollo relies on Ambient to keep e.g. a fresh comments
+// header player silent). Mute it, flag and icon included, so it reads the way
+// it sounds. Players with a record keep their sound: the auto-unmuted player
+// (sAutoUnmutedPlayer) and the PiP card's own player (the card decides for
+// itself in ApolloPiP_MuteSilentCardForYouTubePiP). Cheap when YouTube PiP is
+// not running: one BOOL read. Returns YES when it muted.
+static BOOL MuteSilentPlayerForYouTubePiP(id richMediaNode, id videoNode, NSString *label) {
+    if (!ApolloYTPiP_SessionRaised()) return NO;
+    AVPlayer *player = videoNode ? GetPlayerFromVideoNode(videoNode) : nil;
+    if (!player || [player isMuted]) return NO;
+    if (player == sAutoUnmutedPlayer || ApolloPiP_IsOwnedPlayer(player)) return NO;
+    ApolloLog(@"[VideoUnmute] YouTube PiP holds the Playback session - muting %@ player %p that Ambient alone kept silent",
+              label, player);
+    [player setMuted:YES];
+    SetVideoNodeMutedFlag(videoNode, YES);
+    if (richMediaNode) SyncMuteButtonIcon(richMediaNode, YES);
+    return YES;
+}
+
 static BOOL VideoNodeIsShareable(id videoNode) {
     SEL shareableSelector = @selector(allowPlayerLayerToBeShareable);
     return [videoNode respondsToSelector:shareableSelector]
@@ -843,6 +874,9 @@ static BOOL UnmuteRichMediaNode(id richMediaNode, id videoNode) {
     // Apollo's own unmute path, not ours). Automatic, like every caller here;
     // the hold-back gate above already declined the PiP Keeps Sound case.
     ApolloPiP_YieldAudioToPlayer(player, ApolloPiPSoundRequestAutomatic, ApolloPiP_CardHoldsSound());
+    // Same for a YouTube video in system PiP: it pauses when an Apollo video
+    // deliberately takes the sound (design doc ruling; no setting).
+    ApolloYTPiP_PauseForAppAudio(@"an Apollo video is being auto-unmuted");
 
     // Even when the player is already unmuted (e.g. re-entry from feed where
     // audio was playing), we must establish protection (sAutoUnmutedPlayer +
@@ -1402,6 +1436,15 @@ static void HandleFeedCellVisibilityEvent(id cellNode, unsigned long long event,
         ScheduleFeedSoundHandoff(scrollView);
     }
 
+    // A feed player that attached while YouTube PiP holds the session at
+    // Playback and reads muted == NO without a record: this cell's own nodes
+    // only (never -visibleCells from a tick), one BOOL read when YouTube PiP
+    // is not running.
+    MuteSilentPlayerForYouTubePiP(richMediaNode, GetVideoNodeFromRichMediaNode(richMediaNode), @"feed");
+    if (crosspostNode) {
+        MuteSilentPlayerForYouTubePiP(crosspostNode, GetVideoNodeFromRichMediaNode(crosspostNode), @"feed crosspost");
+    }
+
     BOOL applied = ApplyFeedUnmuteIfNeeded(richMediaNode, @"visible");
     if (!applied) applied = ApplyFeedUnmuteIfNeeded(crosspostNode, @"visible crosspost");
 
@@ -1579,6 +1622,9 @@ static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
             }
 
             SyncMuteButtonIcon(rmNode, [retryPlayer isMuted]);
+            // A player that attached while YouTube PiP holds Playback (see
+            // MuteSilentPlayerForYouTubePiP).
+            MuteSilentPlayerForYouTubePiP(rmNode, vNode, contextLabel);
 
             // A closed card's pending hand-back of the sound counts as this
             // node's first visible event with a player.
@@ -1608,6 +1654,9 @@ static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
     }
 
     SyncMuteButtonIcon(richMediaNode, [player isMuted]);
+    // A fresh header player reads muted == NO; while YouTube PiP holds the
+    // session at Playback that would be audible (see MuteSilentPlayerForYouTubePiP).
+    MuteSilentPlayerForYouTubePiP(richMediaNode, videoNode, contextLabel);
 
     // A PiP card that closed while this header was off screen left it the
     // sound (Step 3 of the sound-settings plan). Before the mode gate: Remember
@@ -2046,6 +2095,9 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
     if (playerForResume && ![playerForResume isMuted]) {
         ApolloPiP_YieldAudioToPlayer(playerForResume, ApolloPiPSoundRequestManualTap, pipHeldSound);
         ApolloPiP_NoteInlineVideoAudible(videoNodeForResume, playerForResume);
+        // A YouTube video in system PiP pauses too: the user just chose this
+        // video's sound.
+        ApolloYTPiP_PauseForAppAudio(@"the user unmuted an inline video with its mute button");
     }
 
     // Mute direction on a search-results cell whose node is still shareable:
@@ -2758,6 +2810,48 @@ void ApolloVideoUnmute_ClearProtectionIfPlayer(AVPlayer *player) {
         ApolloLog(@"[VideoUnmute] Clearing auto-unmute protection at PiP's request");
         sAutoUnmutedPlayer = nil;
     }
+}
+
+// YES when this player carries this module's deliberate-unmute record (it is
+// the auto-unmuted player). ApolloPictureInPicture.xm's deliberately-audible
+// read uses it in place of the Playback category while YouTube PiP has raised
+// the session, when the category says nothing about who unmuted what.
+BOOL ApolloVideoUnmute_IsProtectedPlayer(AVPlayer *player) {
+    return player && player == sAutoUnmutedPlayer;
+}
+
+// YES while this module still needs the Playback session: an auto-unmuted
+// player is live, or Apollo's fullscreen viewer is up with an audible player
+// (the user unmuted it there; Apollo's own unmute claimed Playback for it).
+// Read by the PiP card's keep-playing hand-back and by YouTube PiP's restore
+// before either hands the session back to Ambient.
+BOOL ApolloVideoUnmute_ProtectsAudioSession(void) {
+    if (sAutoUnmutedPlayer != nil) return YES;
+    AVPlayer *fullscreenPlayer = PresentedFullscreenPlayer();
+    return fullscreenPlayer && ![fullscreenPlayer isMuted] && [fullscreenPlayer rate] != 0.0f;
+}
+
+// YouTube PiP just raised the session to non-mixable Playback: mute the
+// tracked inline players that read muted == NO without a deliberate-unmute
+// record (see MuteSilentPlayerForYouTubePiP). The tracked nodes only — the
+// comments header and the feed's audible video — not a -visibleCells walk:
+// feed autoplay players are muted == YES by default (this module unmutes them
+// explicitly), so the header's fresh muted == NO player is the real case, and
+// any other player that attaches while the session stays raised is muted by
+// its own visibility event. Apollo's fullscreen viewer is left alone: its
+// player's mute state is the user's, shown by its own controls.
+void ApolloVideoUnmute_MuteSilentPlayersForYouTubePiP(void) {
+    NSUInteger muted = 0;
+    if (sCommentsRichMediaNode && sCommentsVideoNode
+        && MuteSilentPlayerForYouTubePiP(sCommentsRichMediaNode, sCommentsVideoNode, @"comments header")) {
+        muted++;
+    }
+    if (sFeedAudibleRichMediaNode && sFeedAudibleVideoNode
+        && MuteSilentPlayerForYouTubePiP(sFeedAudibleRichMediaNode, sFeedAudibleVideoNode, @"feed audible")) {
+        muted++;
+    }
+    ApolloLog(@"[VideoUnmute] YouTube PiP raised the session - muted %lu tracked inline player(s) that had no deliberate-unmute record (auto-unmuted player=%p)",
+              (unsigned long)muted, sAutoUnmutedPlayer);
 }
 
 // YES while a CommentsVC is being popped back to its feed (set in

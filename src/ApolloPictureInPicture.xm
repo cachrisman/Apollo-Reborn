@@ -93,6 +93,19 @@ extern void ApolloVideoUnmute_ReapplyFeedAfterPiPClose(void);
 // The user unmuted the card with its speaker button: their choice for this
 // video, so a feed "muted by the user" mark on its player no longer applies.
 extern void ApolloVideoUnmute_NoteCardUnmutedByUser(AVPlayer *player);
+// This player is the auto-unmuted player (a deliberate-unmute record that does
+// not depend on the audio session's category), and whether that module still
+// needs the Playback session at all (auto-unmuted player, audible fullscreen
+// player) — read before a hand-back releases the session.
+extern BOOL ApolloVideoUnmute_IsProtectedPlayer(AVPlayer *player);
+extern BOOL ApolloVideoUnmute_ProtectsAudioSession(void);
+// Exported from ApolloYouTubePiP.xm (YouTube's system PiP shares this process
+// and its audio session). SessionRaised is YES from its raise to Playback
+// until its restore: under it the Playback category says nothing about a
+// deliberate unmute, and a hand-back must not drop YouTube's session.
+// PauseForAppAudio pauses the YouTube PiP when the card takes the sound.
+extern BOOL ApolloYTPiP_SessionRaised(void);
+extern void ApolloYTPiP_PauseForAppAudio(NSString *why);
 // Exported from ApolloSwipeUpComments.xm. A media pane leaves the fullscreen
 // pager visible, so hidden comments-header lifecycle callbacks must not pause
 // or tear down the exact player that page still owns.
@@ -356,8 +369,20 @@ static void PiPClaimMixablePlaybackSession(void) {
 // navigation (sub_10058cb30 skips the mute dance for the activeAudioPlayer) —
 // so "unmuted + exclusively-held Playback session" is the reliable signal
 // (issue #560).
+//
+// While YouTube's system PiP has raised the session (ApolloYTPiP_SessionRaised),
+// Playback is YouTube's and says nothing about Apollo's players: every one of
+// them would read as deliberate. Only an explicit unmute record counts then —
+// the auto-unmuted player (ApolloVideoUnmute_IsProtectedPlayer) or the card's
+// own player under a claim (sessionClaimedAudibly). The raise mutes the
+// players that have neither (ApolloPiP_MuteSilentCardForYouTubePiP and its
+// ApolloVideoUnmute twin), so the two reads agree.
+static BOOL PiPCardClaimedSessionForPlayer(AVPlayer *player);  // defined with the exports below
 static BOOL PiPPlayerIsDeliberatelyAudible(AVPlayer *player) {
     if (!player || player.muted) return NO;
+    if (ApolloYTPiP_SessionRaised()) {
+        return ApolloVideoUnmute_IsProtectedPlayer(player) || PiPCardClaimedSessionForPlayer(player);
+    }
     AVAudioSession *session = [AVAudioSession sharedInstance];
     return [session.category isEqualToString:AVAudioSessionCategoryPlayback]
         && !(session.categoryOptions & AVAudioSessionCategoryOptionMixWithOthers);
@@ -399,9 +424,12 @@ static const void *kPiPPrevVisibleKey = &kPiPPrevVisibleKey;
 // does not exist yet at the cell's first visibility event).
 static const void *kPiPArmRetryPendingKey = &kPiPArmRetryPendingKey;
 
-// Dedupe flag for the same-link stale-card recheck (a compact comments header
+// Dedupe marker for the same-link stale-card recheck (a compact comments header
 // creates its fresh player asynchronously, with no visibility event when it
-// attaches — the recheck closes the card once that player really plays).
+// attaches — the recheck closes the card once that player really plays). The
+// value is an NSNumber of the card generation that scheduled it: a marker an
+// older card left on a reused cell must not suppress the new card's recheck,
+// so a marker from another generation reads as absent.
 static const void *kPiPSameLinkRecheckKey = &kPiPSameLinkRecheckKey;
 
 // =============================================================================
@@ -1313,7 +1341,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         }
         if (done) {
             id cell = weakCell;
-            if (cell) {
+            // Only this generation's marker: a newer card may have scheduled
+            // its own recheck on this cell since, and that one owns the marker.
+            NSNumber *marker = cell ? objc_getAssociatedObject(cell, kPiPSameLinkRecheckKey) : nil;
+            if (marker && [marker unsignedIntegerValue] == generation) {
                 objc_setAssociatedObject(cell, kPiPSameLinkRecheckKey, nil,
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
@@ -1324,8 +1355,16 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 - (void)scheduleSameLinkRecheckForCell:(id)cellNode
                          richMediaNode:(id)richMediaNode
                              videoNode:(id)videoNode {
-    if (!cellNode || objc_getAssociatedObject(cellNode, kPiPSameLinkRecheckKey)) return;
-    objc_setAssociatedObject(cellNode, kPiPSameLinkRecheckKey, @YES,
+    if (!cellNode) return;
+    // A marker from another card generation is stale (its recheck exited on
+    // the generation check and may never have cleared it): schedule anew.
+    NSNumber *marker = objc_getAssociatedObject(cellNode, kPiPSameLinkRecheckKey);
+    if (marker && [marker unsignedIntegerValue] == self.generation) return;
+    if (marker) {
+        ApolloLog(@"[PiP] Same-link recheck marker from card generation %lu on this cell is stale (card is %lu) — scheduling anew",
+                  (unsigned long)[marker unsignedIntegerValue], (unsigned long)self.generation);
+    }
+    objc_setAssociatedObject(cellNode, kPiPSameLinkRecheckKey, @(self.generation),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     [self sameLinkRecheckWithRichMediaNode:richMediaNode attempts:3
                                 generation:self.generation cell:cellNode];
@@ -1842,6 +1881,35 @@ static BOOL sPiPSessionHandbackInProgress = NO;
                    withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
                          error:nil];
         }
+    } else if (keepPlaying && player && sessionWasClaimed && cardMutedBeforeTeardown) {
+        // The hand-back twin of the release above. This card claimed the
+        // Playback session at some point, but the inline home adopts its
+        // player silent (the keep-playing close muted it, or the user muted
+        // the card earlier): nobody else would hand the session back — the
+        // home never claimed it, and a muted inline video playing on has no
+        // mute dance of its own — so Playback would stay stuck and the user's
+        // interrupted music never get its resume cue. An audible hand-back
+        // never gets here: -prepareHandBackSound cleared the claim, and the
+        // adopting home keeps Playback. Left alone while another protector is
+        // live right now: an auto-unmuted or audible fullscreen player (the
+        // home's adoption may just have made this very player audible), or
+        // YouTube PiP's raised session (its veto in the ApolloVideoUnmute
+        // hooks covers PiP mode only; a PiP restored to fullscreen keeps the
+        // session raised without it). Those hooks veto the auto-unmuted and
+        // inline-shield cases independently, as for the release above.
+        BOOL unmuteProtects = ApolloVideoUnmute_ProtectsAudioSession();
+        BOOL youTubeRaised = ApolloYTPiP_SessionRaised();
+        if (unmuteProtects || youTubeRaised) {
+            ApolloLog(@"[PiP] Hand-back of a silent video from a card that claimed the session — leaving Playback, another protector holds it (unmute=%d, youTube=%d)",
+                      (int)unmuteProtects, (int)youTubeRaised);
+        } else {
+            ApolloLog(@"[PiP] Hand-back of a silent video from a card that claimed the session — handing the audio session back (Ambient, inactive)");
+            AVAudioSession *session = [AVAudioSession sharedInstance];
+            [session setCategory:AVAudioSessionCategoryAmbient error:nil];
+            [session setActive:NO
+                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                         error:nil];
+        }
     }
 
     // The card is gone, so it no longer holds the sound: release it now, not
@@ -1928,6 +1996,11 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         ApolloLog(@"[PiP] Card holds the sound (origin=%@) — claiming it from the feed",
                   PiPCardOriginName(self.cardOrigin));
         ApolloVideoUnmute_PiPClaimedSound();
+        // A YouTube video in system PiP pauses too: same process, same
+        // session, and the card is deliberately audible now (every claim
+        // path — the speaker button, play on an audible card, a fullscreen
+        // handoff — reports through here).
+        ApolloYTPiP_PauseForAppAudio(@"the PiP card took the sound");
         return;
     }
 
@@ -3237,6 +3310,16 @@ static BOOL sPiPSessionHandbackInProgress = NO;
                   PiPCardOriginName(self.cardOrigin), (int)pinnedOverHome, (int)self.homeVisibleUnderCard);
         ApolloVideoUnmute_FeedVideoClosedOverFromPiP(homeRichMediaNode, homeVideoNode, self.player);
         self.closedOverFeedHome = YES;
+        // A card paused because another video took the sound ("When Another
+        // Video Gets Sound") goes back playing, as feed autoplay would have
+        // it: that pause was the conflict's, not the user's, and it ends with
+        // the card. Muted just above, so it resumes silent. A pause the user
+        // made stays a pause, and a playing card simply plays on.
+        if (self.pausedForOtherVideo && self.player.rate == 0) {
+            ApolloLog(@"[PiP] Closing over the visible feed home — the card was paused for another video's sound, resuming the handed-back video (muted)");
+            PiPRewindIfStoppedAtEnd(self.player);
+            [self.player play];
+        }
     } else if (keepPlaying) {
         ApolloLog(@"[PiP] Closing over the visible comments header (origin=%@, pinned=%d, held=%d) — header sound per Unmute Videos in Comments",
                   PiPCardOriginName(self.cardOrigin), (int)pinnedOverHome, (int)self.homeVisibleUnderCard);
@@ -4054,12 +4137,21 @@ BOOL ApolloPiP_ShouldBlockAudioSessionDowngrade(void) {
     if (!controller) return NO;
     // The in-app card blocks the downgrade only while it actually holds the
     // sound (design doc: "This only applies while the card holds the sound"):
-    // playing, deliberately audible, not GIF content. The live state, not the
-    // debounced one, so a pause or a finished (non-looping) card releases
-    // Playback at once; play on an audible card re-claims it
-    // (-playPauseTapped). A card paused for another video is paused, so it no
+    // playing, deliberately audible, not GIF content. The live state first;
+    // when it says no, the debounced report still counts until it settles
+    // (0.3 s, -noteSoundHoldingChanged): a looping card's rate reads 0 for a
+    // moment at the loop end, and another video's mute dance landing in that
+    // moment would otherwise drop the audible card's session. An explicit
+    // stop (the user muted or paused the card, a lost session) never waits:
+    // -noteExplicitSoundStop: sets explicitSoundStop, so Playback is released
+    // at once and play on an audible card re-claims it (-playPauseTapped). A
+    // card paused for another video went through that explicit path, so it no
     // longer blocks either.
-    if (controller.active && [controller cardHoldsSound]) return YES;
+    if (controller.active
+        && ([controller cardHoldsSound]
+            || (controller.lastReportedHoldsSound && !controller.explicitSoundStop))) {
+        return YES;
+    }
     // The card's own System PiP: while it runs, or through the background
     // handoff window, an unmuted card keeps its Playback session even if
     // something paused it for a moment (mirrors the inline shield below).
@@ -4075,6 +4167,31 @@ BOOL ApolloPiP_ShouldBlockAudioSessionDowngrade(void) {
     // start, and in the "All Videos" modes a muted video is eligible.
     AVPlayer *inlinePlayer = controller.inlineNativePlayer;
     return inlinePlayer && PiPInlineShieldEngaged(inlinePlayer);
+}
+
+// The card's own explicit unmute record (see PiPPlayerIsDeliberatelyAudible):
+// this is the active card's player and the card claimed the session for it.
+static BOOL PiPCardClaimedSessionForPlayer(AVPlayer *player) {
+    ApolloPiPController *controller = sPiPSharedController;
+    return player && controller.active && controller.player == player && controller.sessionClaimedAudibly;
+}
+
+// Called by ApolloYouTubePiP.xm the moment it raises the session to non-mixable
+// Playback. A card whose player reads muted == NO without a claim (it adopted
+// a fresh header player that Ambient alone kept silent) would sound now, next
+// to the YouTube video: mute it, icon included. A card that claimed the
+// session is deliberately audible and keeps its sound; a GIF card has none.
+void ApolloPiP_MuteSilentCardForYouTubePiP(void) {
+    ApolloPiPController *controller = sPiPSharedController;
+    AVPlayer *player = controller.active ? controller.player : nil;
+    if (!player || player.muted || controller.sessionClaimedAudibly || controller.cardIsGifContent) return;
+    if (ApolloVideoUnmute_IsProtectedPlayer(player)) return;
+    ApolloLog(@"[PiP] YouTube PiP raised the session to Playback — muting the card's player %p, which Ambient alone kept silent (no claim)",
+              player);
+    // The muted KVO re-syncs the card's own control icons and re-evaluates
+    // whether the card holds the sound (it does not: muted).
+    [player setMuted:YES];
+    if (controller.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(controller.richMediaNode, YES);
 }
 
 // Consulted by ApolloVideoUnmute.xm's AVPlayer.setMuted: hook — blocks the
@@ -4496,10 +4613,26 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
                 BOOL sameLink = cellLink
                     && (cellLink == controller.link || [cellLink isEqual:controller.link]);
                 if (sameLink) {
-                    ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our post's cell has a new player %p (card's %p) — closing the stale card, never two players",
-                              appearReason, player, controller.player);
-                    [controller teardownKeepPlaying:NO];
-                    return;
+                    // The same gate as the visibility tick and the recheck:
+                    // close only once the fresh player really plays. Apollo
+                    // attaches a compact post's fresh player paused and the
+                    // mute dance parks it at rate 0 for ~100 ms; a close on
+                    // one still paused would leave the post with no playing
+                    // video. And not while a back-swipe is still in flight (a
+                    // cancelled gesture keeps the card). Otherwise poll with
+                    // the recheck, which closes the card when it plays.
+                    if (player.rate != 0 && !ApolloVideoUnmute_IsNavigatingBack()) {
+                        ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our post's cell has a new player %p (card's %p) playing — closing the stale card, never two players",
+                                  appearReason, player, controller.player);
+                        [controller teardownKeepPlaying:NO];
+                        return;
+                    }
+                    ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our post's cell has a new player %p (card's %p) but it is paused (rate=%.1f, navigatingBack=%d) — scheduling the same-link recheck",
+                              appearReason, player, controller.player, player.rate,
+                              (int)ApolloVideoUnmute_IsNavigatingBack());
+                    [controller scheduleSameLinkRecheckForCell:cellNode
+                                                 richMediaNode:richMediaNode
+                                                     videoNode:videoNode];
                 }
                 continue;
             }
