@@ -880,6 +880,10 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // The card lost its audio session: mark it (-sessionLost) and release the
 // hold at once, independent of the player's rate/muted readings.
 - (void)noteSessionLost:(NSString *)why;
+// The session came back (interruption ended, media services reset): settle
+// who has the sound in this turn — the later owner wins — then clear the
+// lost mark and report the card's real hold state.
+- (void)resolveSessionReturn:(NSString *)why;
 // Pure read: is the card's video deliberately audible right now (unmuted, not
 // GIF content, not paused for another video, and either the card claimed the
 // session audibly or the session is exclusive Playback)? No side effects.
@@ -954,17 +958,22 @@ static BOOL sPiPSessionHandbackInProgress = NO;
             NSNumber *type = note.userInfo[AVAudioSessionInterruptionTypeKey];
             if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
                 [strongSelf noteSessionLost:@"audio session interrupted"];
-            } else if (strongSelf.sessionLost) {
-                // Interruption over: the card may claim again, but only through
-                // its normal path (the user's play or unmute, or the player's
-                // next rate/muted change), not from this notification.
-                strongSelf.sessionLost = NO;
-                ApolloLog(@"[PiP] Audio session interruption ended — the card can claim the sound again on play or unmute");
+            } else {
+                // Interruption over: decide who has the sound now, so the
+                // card never resumes audible over a video that took it.
+                [strongSelf resolveSessionReturn:@"interruption ended"];
             }
         }];
         [center addObserverForName:AVAudioSessionMediaServicesWereLostNotification object:nil
                              queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
             [weakSelf noteSessionLost:@"media services lost"];
+        }];
+        // Media services came back: same resolution, or the lost mark would
+        // stick for the card's lifetime. The player may be dead after a reset
+        // (-resolveSessionReturn: guards every read).
+        [center addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil
+                             queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            [weakSelf resolveSessionReturn:@"media services reset"];
         }];
         [center addObserverForName:ApolloPictureInPictureChangedNotification object:nil
                              queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
@@ -1812,6 +1821,51 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     } else {
         ApolloLog(@"[PiP] Card lost its audio session (%@) — it was not holding the sound", why);
     }
+}
+
+- (void)resolveSessionReturn:(NSString *)why {
+    if (!self.active || !self.sessionLost) return;
+    // After a media-services reset the player may be dead: a nil player or
+    // item is treated as a paused card (branch d) and nothing else is read.
+    AVPlayer *player = self.player;
+    BOOL playerUsable = player && player.currentItem;
+    BOOL playing = playerUsable && player.rate != 0;
+    BOOL unmuted = playerUsable && !player.muted;
+    // Another video holding the sound: the card's own record of who took it
+    // while it did not hold it (ApolloPiP_YieldAudioToPlayer's Allow and
+    // conflict branches record yieldedToPlayer; the release's feed re-apply
+    // goes through that path). Still unmuted and playing = still holding.
+    AVPlayer *other = self.yieldedToPlayer;
+    BOOL otherHolds = other && other != player && !other.muted && other.rate != 0;
+
+    if (playerUsable && unmuted && otherHolds) {
+        // (b) The later owner wins: the card goes silent and stays up. The
+        // user's unmute reclaims through -unmuteCardClaimingSession, which
+        // silences `other` first (yieldedToPlayer is kept for that).
+        ApolloLog(@"[PiP] Session back (%@) — %p took the sound meanwhile, muting the card", why, other);
+        self.sessionLost = NO;
+        ApolloVideoUnmute_ClearProtectionIfPlayer(player);
+        [player setMuted:YES];
+        if (self.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(self.richMediaNode, YES);
+        // The other video owns the Playback session: a later close of this
+        // card must not hand it back to Ambient.
+        self.sessionClaimedAudibly = NO;
+    } else if (playing && unmuted && !self.cardIsGifContent && self.sessionClaimedAudibly) {
+        // (c) Nobody else took it and the card is still playing with its
+        // sound: reclaim through the claim path (re-raises Playback, silences
+        // a yielded video first, clears the lost mark, reports the claim).
+        ApolloLog(@"[PiP] Session back (%@) — no other video took the sound, the playing card reclaims it", why);
+        self.sessionLost = NO;
+        [self unmuteCardClaimingSessionAboutToPlay:NO];
+    } else {
+        // (d) Paused, muted, never deliberately audible, or a dead player:
+        // nothing to resolve. Play or unmute claims through the normal path.
+        ApolloLog(@"[PiP] Session back (%@) — card is %@, clearing the lost mark only", why,
+                  !playerUsable ? @"without a usable player" : (!playing ? @"paused" : @"not audible"));
+        self.sessionLost = NO;
+    }
+    // Every branch: make lastReportedHoldsSound match the card's real state.
+    [self noteSoundHoldingChanged];
 }
 
 - (void)cancelAnimator {
