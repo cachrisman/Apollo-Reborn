@@ -4,6 +4,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 
+#import "ApolloClasses.h"
 #import "ApolloCommon.h"
 #import "ApolloDeviceGeometry.h"
 #import "ApolloSwiftRuntime.h"
@@ -87,6 +88,40 @@ static id PiPRichMediaNodeFromCell(id cellNode) {
 
 static id PiPVideoNodeFromRichMedia(id richMediaNode) {
     return ApolloObjectIvar(richMediaNode, "videoNode");
+}
+
+// The inline AVPlayerLayer an ASVideoNode renders into (shareable videos keep
+// the player ONLY here — the node's own _player ivar stays nil).
+static AVPlayerLayer *PiPInlinePlayerLayerForVideoNode(id videoNode) {
+    id layer = ApolloSendObject(videoNode, @selector(playerLayer));
+    return [layer isKindOfClass:[AVPlayerLayer class]] ? layer : nil;
+}
+
+// Suppress (or restore) an inline AVPlayerLayer while the pinned card shows
+// its player. `hidden` alone is not enough: the layer reports hidden=1 yet its
+// remote video sublayers (FigVideoContainerLayerForVideoReceiver) keep drawing
+// the frames, so opacity is zeroed as well.
+static void PiPSetPinnedLayerSuppressed(AVPlayerLayer *layer, BOOL suppressed) {
+    if (!layer) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    layer.hidden = suppressed;
+    layer.opacity = suppressed ? 0.0f : 1.0f;
+    [CATransaction commit];
+}
+
+// Every AVPlayerLayer bound to `player` in a layer subtree. The node's own
+// playerLayer is not always the one drawing: the shared-player machinery can
+// render the same player through a second layer elsewhere in the media node.
+static void PiPCollectPlayerLayers(CALayer *root, AVPlayer *player,
+                                   NSMutableArray<AVPlayerLayer *> *out, int depth) {
+    if (!root || !player || depth < 0) return;
+    if ([root isKindOfClass:[AVPlayerLayer class]] && ((AVPlayerLayer *)root).player == player) {
+        [out addObject:(AVPlayerLayer *)root];
+    }
+    for (CALayer *sublayer in root.sublayers) {
+        PiPCollectPlayerLayers(sublayer, player, out, depth - 1);
+    }
 }
 
 static UIView *PiPViewForNode(id node) {
@@ -368,6 +403,10 @@ static BOOL sFSPiPWasMuted = NO;
 static BOOL sFSPiPWasPlaying = NO;
 static id sFSPiPLink = nil;
 static NSUInteger sFSPiPRequestToken = 0; // keys each request's expiry failsafe
+// The request is for an ADOPTED shared player (autoplay on): its inline home
+// is live, so it resolves as a pinned takeover that hides that layer.
+static BOOL sFSPiPShared = NO;
+static AVPlayerLayer *sFSPiPSharedLayer = nil;
 
 // Resolution timestamp — guards PiPHandleFeedViewControllerAppeared against
 // closing a card that a fullscreen dismissal is creating at this very moment
@@ -662,6 +701,26 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // closed, and the feed back-pop walk must not misread it as stranded.
 @property (nonatomic, assign) BOOL cardFromFullscreen;
 
+// Pinned takeover (explicit entry while the video's inline home is ON screen:
+// the feed long-press "Picture in Picture" item, or the fullscreen button on
+// an adopted shared player). The ordinary visibility handlers hand back the
+// moment the home is visible, which would close such a card instantly, so a
+// pinned card holds until its home has left the screen once
+// (pinnedHomeLeftScreen) — after that, scrolling back restores normally.
+// Meanwhile the inline AVPlayerLayer is hidden (Apollo's poster shows through)
+// so the video never renders twice; every exit path (restoreInline /
+// teardownKeepPlaying:) unpins and unhides it.
+@property (nonatomic, assign) BOOL pinned;
+@property (nonatomic, assign) BOOL pinnedHomeLeftScreen;
+@property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *pinnedHiddenLayers; // weak members
+
+- (void)pinnedTakeOverFromCell:(id)cellNode richMediaNode:(id)richMediaNode
+                     videoNode:(id)videoNode player:(AVPlayer *)player
+                   inlineLayer:(AVPlayerLayer *)inlineLayer;
+- (void)notePinnedHomeOffscreen;
+- (BOOL)pinnedHoldsVisibleHomeForVideoNode:(id)videoNode;
+- (void)releasePinnedLayerOfVideoNode:(id)videoNode;
+
 @end
 
 @implementation ApolloPiPController
@@ -794,15 +853,20 @@ static BOOL sPiPSessionHandbackInProgress = NO;
                                        richMediaNode:richMediaNode
                                            videoNode:videoNode];
             }
+            [self releasePinnedLayerOfVideoNode:videoNode];
             return NO;
         }
 
         if (PiPIsVideoMidpointVisible(videoNode, cellNode)) {
+            // A pinned card floats over its visible home until that home has
+            // left the screen once (explicit entry — see `pinned`).
+            if ([self pinnedHoldsVisibleHomeForVideoNode:videoNode]) return YES;
             // The video's inline home is back on screen — hand back. Apollo's
             // %orig runs after we return NO; its [player play] is harmless.
             [self restoreInline];
             return NO;
         }
+        [self notePinnedHomeOffscreen];
         return YES; // still scrolled away: suppress Apollo's pause
     }
 
@@ -1085,8 +1149,105 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     }
 }
 
+// Explicit-entry takeover while the inline home may be on screen — see the
+// `pinned` property. inlineLayer is the layer the player was rendering into
+// when its node isn't known (fullscreen shared path); with a videoNode its
+// own playerLayer is used.
+- (void)pinnedTakeOverFromCell:(id)cellNode richMediaNode:(id)richMediaNode
+                     videoNode:(id)videoNode player:(AVPlayer *)player
+                   inlineLayer:(AVPlayerLayer *)inlineLayer {
+    [self takeOverFromCell:cellNode richMediaNode:richMediaNode videoNode:videoNode player:player];
+    if (!self.active || self.player != player) return;
+    self.pinned = YES;
+    self.pinnedHomeLeftScreen = NO;
+    if (!self.pinnedHiddenLayers) self.pinnedHiddenLayers = [NSHashTable weakObjectsHashTable];
+    [self hidePinnedInlineLayer:inlineLayer];
+    [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
+    ApolloLog(@"[PiP] Pinned takeover of player %p (inline layers hidden: %lu)",
+              player, (unsigned long)self.pinnedHiddenLayers.count);
+    // Diagnostic: confirm nothing (Texture state sync, Apollo's layer sharing)
+    // un-hid the layers right after we hid them.
+    __weak __typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        __typeof(self) strongSelf = weakSelf;
+        if (!strongSelf.pinned) return;
+        for (AVPlayerLayer *layer in strongSelf.pinnedHiddenLayers.allObjects) {
+            ApolloLog(@"[PiP] Pinned check: layer %p hidden=%d opacity=%.1f player-match=%d inWindow=%d",
+                      layer, layer.hidden, layer.opacity, layer.player == strongSelf.player,
+                      layer.superlayer != nil);
+        }
+    });
+}
+
+// Hide the node's own playerLayer plus any other layer drawing our player
+// inside the media node (or, without one, the video node's view).
+- (void)hidePinnedLayersOfVideoNode:(id)videoNode richMediaNode:(id)richMediaNode {
+    [self hidePinnedInlineLayer:PiPInlinePlayerLayerForVideoNode(videoNode)];
+    UIView *root = PiPViewForNode(richMediaNode) ?: PiPViewForNode(videoNode);
+    if (!root) return;
+    NSMutableArray<AVPlayerLayer *> *found = [NSMutableArray array];
+    PiPCollectPlayerLayers(root.layer, self.player, found, 12);
+    for (AVPlayerLayer *layer in found) {
+        if (![self.pinnedHiddenLayers containsObject:layer]) {
+            ApolloLog(@"[PiP] Pinned: hiding extra player layer %p (super=%@, hidden=%d)",
+                      layer, NSStringFromClass([layer.superlayer class]), layer.hidden);
+        }
+        [self hidePinnedInlineLayer:layer];
+    }
+}
+
+- (void)hidePinnedInlineLayer:(AVPlayerLayer *)layer {
+    if (!layer || layer == self.playerView.playerLayer) return;
+    if (layer.player != self.player) return; // reused for another video
+    if (!layer.hidden || layer.opacity != 0.0f) PiPSetPinnedLayerSuppressed(layer, YES);
+    [self.pinnedHiddenLayers addObject:layer];
+}
+
+- (void)unpin {
+    if (!self.pinned && self.pinnedHiddenLayers.count == 0) return;
+    self.pinned = NO;
+    self.pinnedHomeLeftScreen = NO;
+    for (AVPlayerLayer *layer in self.pinnedHiddenLayers.allObjects) PiPSetPinnedLayerSuppressed(layer, NO);
+    [self.pinnedHiddenLayers removeAllObjects];
+    ApolloLog(@"[PiP] Unpinned — inline layers visible again");
+}
+
+// The pinned card's home scrolled off screen: from now on a visible home means
+// the user scrolled BACK to it, so the ordinary hand-back applies. Ignores
+// background churn and back-swipes (their spurious events aren't real scrolls).
+- (void)notePinnedHomeOffscreen {
+    if (!self.pinned || self.pinnedHomeLeftScreen) return;
+    if ([UIApplication sharedApplication].applicationState != UIApplicationStateActive) return;
+    if (ApolloVideoUnmute_IsNavigatingBack()) return;
+    self.pinnedHomeLeftScreen = YES;
+    ApolloLog(@"[PiP] Pinned card's home left the screen — scroll-back will restore inline");
+}
+
+// YES while a pinned card must keep floating over its still-visible home. Re-
+// hides the node's layer each time: ASVideoNode can build a fresh playerLayer
+// when the cell re-enters the display range.
+- (BOOL)pinnedHoldsVisibleHomeForVideoNode:(id)videoNode {
+    if (!self.pinned || self.pinnedHomeLeftScreen) return NO;
+    [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:self.richMediaNode];
+    return YES;
+}
+
+// A hidden layer whose node now shows a different player (cell reuse) must
+// not stay hidden for the new video.
+- (void)releasePinnedLayerOfVideoNode:(id)videoNode {
+    if (self.pinnedHiddenLayers.count == 0) return;
+    AVPlayerLayer *layer = PiPInlinePlayerLayerForVideoNode(videoNode);
+    if (!layer || ![self.pinnedHiddenLayers containsObject:layer]) return;
+    if (layer.player == self.player) return;
+    PiPSetPinnedLayerSuppressed(layer, NO);
+    [self.pinnedHiddenLayers removeObject:layer];
+    ApolloLog(@"[PiP] Reused cell no longer shows the pinned player — unhiding its layer");
+}
+
 - (void)restoreInline {
     if (!self.active || self.restoring) return;
+    [self unpin];
 
     ApolloLog(@"[PiP] Restoring inline (fade out)");
 
@@ -1145,6 +1306,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     PiPRewindIfStoppedAtEnd(player);
 
     self.generation++;
+    [self unpin];
     [self removePlayerObservers];
     [self destroyNativePiP];
     [self.controlsTimer invalidate];
@@ -2218,8 +2380,12 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 
 - (void)closeTapped {
     if (self.restoring) return;
+    // A pinned card whose home never left the screen is closed over that very
+    // home: hand the video back playing (as feed autoplay would) instead of
+    // leaving a paused, muted video in a visible cell.
+    BOOL keepPlaying = self.pinned && !self.pinnedHomeLeftScreen;
     if (!self.cardRevealed) {
-        [self teardownKeepPlaying:NO];
+        [self teardownKeepPlaying:keepPlaying];
         return;
     }
     // Quick shrink-and-fade before teardown — reuse the restoring guards so
@@ -2237,7 +2403,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
             weakSelf.card.transform = CGAffineTransformMakeScale(0.85, 0.85);
         }];
     [animator addCompletion:^(UIViewAnimatingPosition finalPosition) {
-        [weakSelf teardownKeepPlaying:NO];
+        [weakSelf teardownKeepPlaying:keepPlaying];
     }];
     self.animator = animator;
     [animator startAnimation];
@@ -3191,10 +3357,14 @@ static BOOL PiPHandleFeedVisibilityEvent(id cellNode, unsigned long long event) 
                                                  videoNode:videoNode];
             }
         }
+        [controller releasePinnedLayerOfVideoNode:videoNode];
         return NO;
     }
 
     if (PiPIsVideoMidpointVisible(videoNode, cellNode)) {
+        // Pinned (explicit entry): keep floating over the visible home until
+        // it has left the screen once; suppress the feed's play/pause meanwhile.
+        if ([controller pinnedHoldsVisibleHomeForVideoNode:videoNode]) return YES;
         // The video's feed cell is on screen — never double-display; hand back.
         // EXCEPT mid back-swipe: the feed slides in behind comments and fires this
         // before the pop commits, so restoring here tears the card down early (and
@@ -3205,6 +3375,7 @@ static BOOL PiPHandleFeedVisibilityEvent(id cellNode, unsigned long long event) 
         [controller restoreInline];
         return NO; // %orig's [player play] is harmless
     }
+    [controller notePinnedHomeOffscreen];
     return YES; // suppress the feed handler's pause of our player
 }
 
@@ -3247,8 +3418,14 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
     // while a fullscreen→PiP resolution from the same dismissal is in flight —
     // the modal dismissal fires this feed VC's viewDidAppear, whose ordering
     // against MediaPageViewController.viewDidDisappear is undefined.
+    // Pinned cards (explicit entry) likewise float while their home has not
+    // left the screen yet — the walk's dismiss branches would close one the
+    // user just asked for. Once the home has left, a pinned card is ordinary:
+    // the walk must still restore it after a back-pop (the mid-pop visibility
+    // event deliberately deferred that restore to here).
     if (controller.active
         && (controller.cardFromFullscreen
+            || (controller.pinned && !controller.pinnedHomeLeftScreen)
             || sFSPiPPending
             || CFAbsoluteTimeGetCurrent() - sFSPiPResolvedAt < 1.5)) {
         return;
@@ -3367,6 +3544,45 @@ static BOOL PiPPagerIsURLOpened(id pageVC) {
     return pageVC && ApolloObjectIvar(pageVC, "link") == nil;
 }
 
+// The original (owned-player) entry gate: no inline autoplay can be running,
+// and the page owns its player.
+static BOOL PiPFullscreenOwnedPathAllowed(id pageVC) {
+    return PiPOwnedPlayerFromMediaPageVC(pageVC) != nil
+        && (ApolloNativeAutoplayEffectivelyOff() || PiPPagerIsURLOpened(pageVC)
+            || PiPPagerLinkNeverAutoplays(pageVC));
+}
+
+// The current page's ADOPTED shared player (autoplay on: the viewer borrowed
+// the inline AVPlayerLayer via playerLayerContainerView). Only when the page
+// owns no player of its own — the two are disjoint in Apollo's viewer.
+static AVPlayer *PiPSharedPlayerFromMediaPageVC(id pageVC, AVPlayerLayer **outLayer) {
+    if (outLayer) *outLayer = nil;
+    if (![pageVC respondsToSelector:@selector(viewControllers)]) return nil;
+    id mediaVC = [[(UIPageViewController *)pageVC viewControllers] firstObject];
+    if (!mediaVC || (sPiPMediaViewerClass && ![mediaVC isMemberOfClass:sPiPMediaViewerClass])) return nil;
+    if (ApolloObjectIvar(mediaVC, "player")) return nil;
+    id container = ApolloObjectIvar(mediaVC, "playerLayerContainerView");
+    id layer = ApolloObjectIvar(container, "playerLayer");
+    if (![layer isKindOfClass:[AVPlayerLayer class]]) return nil;
+    AVPlayer *player = [(AVPlayerLayer *)layer player];
+    if (!player.currentItem) return nil;
+    if (outLayer) *outLayer = layer;
+    return player;
+}
+
+// Shared-player entry (E1): any adopted player with a loaded item; GIF
+// content still needs "All Videos & GIFs", like every other PiP entry. The
+// explicit tap bypasses the Unmuted-Only activation mode for real videos.
+static AVPlayer *PiPFullscreenSharedCandidate(id pageVC, AVPlayerLayer **outLayer) {
+    AVPlayer *player = PiPSharedPlayerFromMediaPageVC(pageVC, outLayer);
+    if (!player) return nil;
+    if (PiPNodeIsGifContent(nil, player) && !PiPGifsActivated()) {
+        if (outLayer) *outLayer = nil;
+        return nil;
+    }
+    return player;
+}
+
 // Restore the user's fullscreen playback state on the card after the native
 // dismissal's mute dance settles (T+0 force-mute, T+50ms Ambient downgrade,
 // T+100ms setMuted:YES — relative to viewDidDisappear).
@@ -3422,6 +3638,8 @@ static void PiPResolveFullscreenPiPRequest(void) {
     BOOL wasMuted = sFSPiPWasMuted;
     BOOL wasPlaying = sFSPiPWasPlaying;
     id link = sFSPiPLink;
+    BOOL shared = sFSPiPShared;
+    AVPlayerLayer *sharedLayer = sFSPiPSharedLayer;
     // Consume on the next runloop turn: ApolloVideoUnmute's own
     // viewDidDisappear hook (order against ours is undefined) must still see
     // the pending flag and skip its "Remember from Full Screen" re-unmute.
@@ -3432,11 +3650,27 @@ static void PiPResolveFullscreenPiPRequest(void) {
         sFSPiPPending = NO;
         sFSPiPPlayer = nil;
         sFSPiPLink = nil;
+        sFSPiPShared = NO;
+        sFSPiPSharedLayer = nil;
     });
     if (!player) return;
     sFSPiPResolvedAt = CFAbsoluteTimeGetCurrent();
 
     ApolloPiPController *controller = [ApolloPiPController sharedController];
+    if (shared) {
+        // Adopted shared player: the dismissal hands the layer back to its
+        // inline home (feed cell / comments header), so pin the card and hide
+        // that layer — the user asked for PiP while looking at that home.
+        ApolloLog(@"[PiP] Fullscreen PiP: pinned card takeover on shared player %p", player);
+        [controller pinnedTakeOverFromCell:nil richMediaNode:nil videoNode:nil
+                                    player:player inlineLayer:sharedLayer];
+        if (controller.active && controller.player == player) {
+            controller.ownedNonShareable = NO; // nil node reads as non-shareable
+            if (!controller.link && link) controller.link = link;
+        }
+        PiPScheduleFullscreenFixup(player, wasMuted, wasPlaying, controller);
+        return;
+    }
     ApolloLog(@"[PiP] Fullscreen PiP: card takeover on owned player");
     [controller takeOverFromCell:nil richMediaNode:nil videoNode:nil player:player];
     if (controller.active) {
@@ -3497,15 +3731,15 @@ static void PiPRefreshFullscreenPiPButton(id pageVC) {
                                  closeFrame.origin.y,
                                  closeFrame.size.width, closeFrame.size.height);
     pipButton.alpha = closeButton.alpha;
-    // Only when the video can't be autoplaying inline (setting off, a
-    // spoiler/NSFW post — those never autoplay — or a URL-opened viewer,
-    // which has no inline home at all) AND the page has a fullscreen-OWNED
-    // player (image pages and adopted shared-layer pages keep the X alone).
-    // Live checks — every layout/page-swipe pass re-evaluates.
+    // Two paths. Owned: the video can't be autoplaying inline (setting off, a
+    // spoiler/NSFW post — those never autoplay — or a URL-opened viewer, which
+    // has no inline home at all) AND the page has a fullscreen-OWNED player.
+    // Shared: the page adopted the inline player (autoplay on) — resolved as a
+    // pinned takeover that hides the inline layer. Image pages keep the X
+    // alone. Live checks — every layout/page-swipe pass re-evaluates.
     pipButton.hidden = closeButton.hidden
-        || (PiPOwnedPlayerFromMediaPageVC(pageVC) == nil)
-        || !(ApolloNativeAutoplayEffectivelyOff() || PiPPagerIsURLOpened(pageVC)
-             || PiPPagerLinkNeverAutoplays(pageVC));
+        || !(PiPFullscreenOwnedPathAllowed(pageVC)
+             || PiPFullscreenSharedCandidate(pageVC, NULL) != nil);
 }
 
 // Consulted by ApolloVideoUnmute.xm's MediaPageViewController.viewDidDisappear
@@ -3689,7 +3923,12 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
     }
     if (!fullscreenPlayer) return;
 
-    if (controller.active && fullscreenPlayer == controller.player) {
+    if (controller.active && fullscreenPlayer == controller.player
+        && controller.pinned && !((UIViewController *)self).viewIfLoaded.window) {
+        // A viewer that is already off screen (the dismissal that CREATED a
+        // pinned card from the fullscreen button) lays out once more on its
+        // way out — it isn't adopting anything.
+    } else if (controller.active && fullscreenPlayer == controller.player) {
         ApolloLog(@"[PiP] Fullscreen viewer adopted our player — yielding");
         [controller teardownKeepPlaying:YES];
     } else if (controller.active && controller.link) {
@@ -3765,19 +4004,24 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
     // Re-check the gate at tap time: visibility only re-evaluates on layout
     // passes, so a reachability flip while the viewer sits open can leave the
     // button stale-visible. Hide and stand down instead of acting.
-    if (!ApolloNativeAutoplayEffectivelyOff() && !PiPPagerIsURLOpened(self)
-        && !PiPPagerLinkNeverAutoplays(self)) {
+    AVPlayer *player = nil;
+    AVPlayerLayer *sharedLayer = nil;
+    BOOL shared = NO;
+    if (PiPFullscreenOwnedPathAllowed(self)) {
+        player = PiPOwnedPlayerFromMediaPageVC(self);
+    } else {
+        player = PiPFullscreenSharedCandidate(self, &sharedLayer);
+        shared = player != nil;
+    }
+    if (!player) {
         ApolloLog(@"[PiP] Fullscreen PiP tapped but the gate closed — hiding button");
         PiPRefreshFullscreenPiPButton(self);
         return;
     }
-    AVPlayer *player = PiPOwnedPlayerFromMediaPageVC(self);
-    if (!player) {
-        PiPRefreshFullscreenPiPButton(self); // same stale-visible recovery
-        return;
-    }
     sFSPiPPending = YES;
     sFSPiPPlayer = player; // strong — must outlive the viewer (it owns the player)
+    sFSPiPShared = shared;
+    sFSPiPSharedLayer = sharedLayer;
     // Deliberate audibility, NOT raw player.muted: a preference-muted
     // fullscreen player reads muted == NO under an Ambient session, and
     // restoring "unmuted" from that would claim the exclusive Playback session
@@ -3786,8 +4030,8 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
     sFSPiPWasPlaying = player.rate != 0;
     sFSPiPLink = ApolloObjectIvar(self, "link");
     NSUInteger token = ++sFSPiPRequestToken;
-    ApolloLog(@"[PiP] Fullscreen PiP button tapped (muted=%d, playing=%d) — dismissing viewer",
-              sFSPiPWasMuted, sFSPiPWasPlaying);
+    ApolloLog(@"[PiP] Fullscreen PiP button tapped (muted=%d, playing=%d, shared=%d) — dismissing viewer",
+              sFSPiPWasMuted, sFSPiPWasPlaying, shared);
     // Failsafe: if the dismissal never completes, drop the request so stale
     // state can't hijack a later dismissal. Token-keyed — a second request can
     // legitimately start within this window, which the first request's expiry
@@ -3799,10 +4043,154 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
             sFSPiPPending = NO;
             sFSPiPPlayer = nil;
             sFSPiPLink = nil;
+            sFSPiPShared = NO;
+            sFSPiPSharedLayer = nil;
         }
     });
     // The native X path: haptic + closeMethod=0 + dismissViewControllerAnimated.
     [(id)self close];
+}
+
+%end
+
+// ---------------------------------------------------------------------------
+// Feed long-press → "Picture in Picture" (explicit entry, E2). A large feed
+// cell's context menu (PostCellActionTaker) gains a first item when the press
+// lands on a playing inline video; choosing it pins the card over the visible
+// cell (see `pinned`). Comments headers keep their own media menu
+// (ApolloFeedAlbumMenus replaces it wholesale), and compact cells have no
+// inline player, so only LargePostCellNode qualifies. Same build-time static +
+// provider wrap + run-after-dismiss pattern as ApolloMediaDownloadActions.xm.
+// ---------------------------------------------------------------------------
+
+@interface ApolloPiPLongPressContext : NSObject
+@property (nonatomic, weak) id cellNode;
+@property (nonatomic, weak) id richMediaNode;
+@property (nonatomic, weak) id videoNode;
+@property (nonatomic, weak) AVPlayer *player;
+@property (nonatomic, strong) id link;
+@property (nonatomic) BOOL ended;
+@property (nonatomic, copy) dispatch_block_t pending;
+@end
+@implementation ApolloPiPLongPressContext
+@end
+
+static char kPiPLongPressContextKey;
+static ApolloPiPLongPressContext *sPiPLongPressBuilding;
+
+static ApolloPiPLongPressContext *PiPLongPressContextFor(UIContextMenuInteraction *interaction, CGPoint location) {
+    if (!sPiPEnabled || !ApolloClassLargePostCellNode) return nil;
+    UIView *source = interaction.view;
+    id cell = ApolloSendObject(source, @selector(asyncdisplaykit_node)) ?: ApolloSendObject(source, @selector(node));
+    if (![cell isKindOfClass:ApolloClassLargePostCellNode]) return nil;
+    id richMediaNode = PiPRichMediaNodeFromCell(cell);
+    id videoNode = PiPVideoNodeFromRichMedia(richMediaNode);
+    UIView *videoView = PiPViewForNode(videoNode);
+    if (!videoView.window || videoView.window != source.window) return nil;
+    if (!CGRectContainsPoint(videoView.bounds, [videoView convertPoint:location fromView:source])) return nil;
+    AVPlayer *player = ApolloVideoUnmute_GetPlayerFromVideoNode(videoNode);
+    if (!player.currentItem) return nil;
+    if (PiPNodeIsGifContent(videoNode, player) && !PiPGifsActivated()) return nil;
+    ApolloPiPController *controller = sPiPSharedController;
+    if (controller.active && controller.player == player) return nil; // already in the card
+
+    ApolloPiPLongPressContext *context = [ApolloPiPLongPressContext new];
+    context.cellNode = cell;
+    context.richMediaNode = richMediaNode;
+    context.videoNode = videoNode;
+    context.player = player;
+    context.link = ApolloObjectIvar(richMediaNode, "link");
+    return context;
+}
+
+static void PiPRunLongPressTakeover(ApolloPiPLongPressContext *context) {
+    id videoNode = context.videoNode;
+    AVPlayer *player = context.player;
+    // The cell may have been reused or its player swapped while the menu was up.
+    if (!videoNode || !player || ApolloVideoUnmute_GetPlayerFromVideoNode(videoNode) != player) {
+        ApolloLog(@"[PiP] Long-press PiP: player changed under the menu — skipping");
+        return;
+    }
+    id link = ApolloObjectIvar(context.richMediaNode, "link");
+    if (context.link && link != context.link && ![link isEqual:context.link]) {
+        ApolloLog(@"[PiP] Long-press PiP: cell reused for another post — skipping");
+        return;
+    }
+    ApolloPiPController *controller = [ApolloPiPController sharedController];
+    if (controller.active && controller.player == player) return;
+    PiPRewindIfStoppedAtEnd(player);
+    if (player.rate == 0) [player play];
+    ApolloLog(@"[PiP] Long-press PiP: pinned takeover of feed player %p", player);
+    [controller pinnedTakeOverFromCell:context.cellNode richMediaNode:context.richMediaNode
+                             videoNode:videoNode player:player inlineLayer:nil];
+}
+
+static UIMenu *PiPLongPressAddItem(UIMenu *menu, ApolloPiPLongPressContext *context) {
+    if (!menu) return menu;
+    __weak ApolloPiPLongPressContext *weakContext = context;
+    UIAction *action = [UIAction actionWithTitle:@"Picture in Picture"
+                                           image:[UIImage systemImageNamed:@"pip.enter"]
+                                      identifier:nil
+                                         handler:^(__unused UIAction *a) {
+        ApolloPiPLongPressContext *selection = weakContext;
+        if (!selection) return;
+        dispatch_block_t run = ^{ PiPRunLongPressTakeover(selection); };
+        // Run once the menu has finished dismissing — the card's reveal and the
+        // menu's dismissal animation would otherwise fight over the cell.
+        if (selection.ended) dispatch_async(dispatch_get_main_queue(), run);
+        else selection.pending = run;
+    }];
+    NSMutableArray *children = [menu.children mutableCopy] ?: [NSMutableArray array];
+    [children insertObject:action atIndex:0];
+    return [menu menuByReplacingChildren:children];
+}
+
+%hook _TtC6Apollo19PostCellActionTaker
+
+- (UIContextMenuConfiguration *)contextMenuInteraction:(UIContextMenuInteraction *)interaction configurationForMenuAtLocation:(CGPoint)location {
+    ApolloPiPLongPressContext *context = PiPLongPressContextFor(interaction, location);
+    ApolloPiPLongPressContext *previous = sPiPLongPressBuilding;
+    sPiPLongPressBuilding = context;
+    UIContextMenuConfiguration *configuration = nil;
+    @try {
+        configuration = %orig;
+    } @finally {
+        sPiPLongPressBuilding = previous;
+    }
+    return configuration;
+}
+
+- (void)contextMenuInteraction:(UIContextMenuInteraction *)interaction willEndForConfiguration:(UIContextMenuConfiguration *)configuration animator:(id<UIContextMenuInteractionAnimating>)animator {
+    %orig;
+    ApolloPiPLongPressContext *context = objc_getAssociatedObject(configuration, &kPiPLongPressContextKey);
+    if (!context) return;
+    // Read pending at completion, not willEnd: UIKit can select the action
+    // after willEnd has started. The animator keeps this snapshot alive.
+    dispatch_block_t finish = ^{
+        context.ended = YES;
+        dispatch_block_t pending = context.pending;
+        context.pending = nil;
+        if (pending) pending();
+    };
+    if (animator) [animator addCompletion:finish];
+    else dispatch_async(dispatch_get_main_queue(), finish);
+}
+
+%end
+
+%hook UIContextMenuConfiguration
+
++ (instancetype)configurationWithIdentifier:(id)identifier previewProvider:(id)previewProvider actionProvider:(UIMenu *(^)(NSArray<UIMenuElement *> *))actionProvider {
+    ApolloPiPLongPressContext *context = sPiPLongPressBuilding;
+    if (!context || !actionProvider) return %orig;
+    sPiPLongPressBuilding = nil; // one configuration per press
+    UIMenu *(^nativeProvider)(NSArray *) = [actionProvider copy];
+    UIMenu *(^provider)(NSArray *) = ^UIMenu *(NSArray *suggested) {
+        return PiPLongPressAddItem(nativeProvider(suggested), context);
+    };
+    id configuration = %orig(identifier, previewProvider, provider);
+    objc_setAssociatedObject(configuration, &kPiPLongPressContextKey, context, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return configuration;
 }
 
 %end
