@@ -56,11 +56,12 @@ BOOL ApolloPiPHeaderMutedAfterCardClose(NSInteger unmuteCommentsMode, BOOL cardM
     }
 }
 
-// PiP return-to-post design: a still-visible pinned home always holds; else
-// hold only when not returning to the post, and a comments-header video only
-// counts if it is the card's own home node.
+// PiP return-to-post design: a comments-header video only counts if it is the
+// card's own home node (tapping into comments moves the video into the header
+// with either setting); otherwise a still-visible pinned home always holds, and
+// an unpinned card holds only when not returning to the post.
 BOOL ApolloPiPShouldHoldOverVisibleHome(BOOL returnToPost, BOOL pinnedHomeStillOnScreen, BOOL inCommentsHeader, BOOL isCardsOwnHomeNode) {
-    return pinnedHomeStillOnScreen || (!returnToPost && (!inCommentsHeader || isCardsOwnHomeNode));
+    return (!inCommentsHeader || isCardsOwnHomeNode) && (pinnedHomeStillOnScreen || !returnToPost);
 }
 
 // Design doc "Settings" > 1: stored 0/1 map to their case, anything else
