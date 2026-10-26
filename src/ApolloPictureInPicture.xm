@@ -671,6 +671,9 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // 0.3 s when the card stops holding it — a looping card passes through rate 0
 // at the end of every loop and must not hand the feed its sound for a moment.
 @property (nonatomic, assign) BOOL lastReportedHoldsSound;
+// Bumped by every debounced release that -noteSoundHoldingChanged schedules;
+// a pending release acts only while its token is still the newest.
+@property (nonatomic, assign) NSUInteger releaseToken;
 
 // UI
 @property (nonatomic, strong) ApolloPiPWindow *window;
@@ -1440,10 +1443,19 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 // MARK: Holding the sound (design doc, "Settings" > 1)
 // =============================================================================
 
+// "Unmuted" means deliberately audible, not raw player.muted: a fresh comments
+// or fullscreen player keeps muted == NO while Apollo's Ambient session
+// silences it (see PiPPlayerIsDeliberatelyAudible), and a silent card must not
+// hold the feed silent. Every genuinely audible card sets one of the two:
+// sessionClaimedAudibly at takeover (an audible feed video or comments
+// header), in -muteTapped, and in the fullscreen fixup; or the exclusive
+// Playback session a native unmute claims (PiPPlayerIsDeliberatelyAudible).
 - (BOOL)cardHoldsSound {
     AVPlayer *player = self.player;
+    BOOL audible = player && !player.muted
+        && (self.sessionClaimedAudibly || PiPPlayerIsDeliberatelyAudible(player));
     return ApolloPiPCardHoldsSound(self.active && !self.restoring,
-                                   player.muted,
+                                   !audible,
                                    player.rate != 0,
                                    self.cardIsGifContent);
 }
@@ -1475,12 +1487,17 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     ApolloLog(@"[PiP] Card stopped holding the sound (muted=%d, rate=%.1f) — releasing in 0.3 s unless it resumes",
               (int)self.player.muted, self.player.rate);
     NSUInteger generation = self.generation;
+    // Only the newest scheduled release may act: a later KVO change in the
+    // window schedules a fresh one, which voids this.
+    NSUInteger releaseToken = ++self.releaseToken;
     __weak __typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         ApolloPiPController *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.generation != generation) return;
-        // An earlier debounced block already released it.
+        if (!strongSelf || strongSelf.generation != generation
+            || strongSelf.releaseToken != releaseToken) {
+            return;
+        }
         if (!strongSelf.lastReportedHoldsSound) return;
         if ([strongSelf cardHoldsSound]) {
             ApolloLog(@"[PiP] Card holds the sound again (loop restart or resume) — keeping it");
@@ -2466,8 +2483,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         [session setCategory:AVAudioSessionCategoryPlayback
                         mode:AVAudioSessionModeDefault options:0 error:nil];
         [session setActive:YES withOptions:0 error:nil];
-        [player setMuted:NO];
+        // Before the unmute, so the muted KVO's -noteSoundHoldingChanged
+        // already sees a deliberately audible card (see -cardHoldsSound).
         self.sessionClaimedAudibly = YES;
+        [player setMuted:NO];
         if (self.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(self.richMediaNode, NO);
     } else {
         BOOL wasPlaying = player.rate != 0;
@@ -3760,6 +3779,9 @@ static void PiPScheduleFullscreenFixup(AVPlayer *player, BOOL wasMuted, BOOL was
                 [fixupPlayer setMuted:NO];
             }
             card.sessionClaimedAudibly = YES;
+            // A player that was already unmuted and playing sends no muted or
+            // rate KVO, so report the (now deliberately audible) card here.
+            [card noteSoundHoldingChanged];
         }
         if (wasPlaying && fixupPlayer.rate == 0) {
             PiPRewindIfStoppedAtEnd(fixupPlayer);

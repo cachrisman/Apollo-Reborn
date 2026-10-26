@@ -2347,7 +2347,7 @@ BOOL ApolloVideoUnmute_IsPlayerPresentedFullscreen(AVPlayer *player) {
 
 // The PiP card started holding the sound (audible and playing; a GIF card
 // never does). Silence the feed's audible video so the card is the only sound.
-// Mode-independent: whatever "When Another Video Wants Sound" says, the card
+// Mode-independent: whatever "When Another Video Gets Sound" says, the card
 // taking the sound always silences the feed once; the setting only decides
 // what later requests do. Never writes the Remember memory: the card muted
 // this video, not the user.
@@ -2396,13 +2396,13 @@ void ApolloVideoUnmute_PiPClaimedSound(void) {
 // Never stays silent, Remember follows the memory, and a video the user muted
 // stays muted. Closing a card never unmutes a feed the user muted.
 void ApolloVideoUnmute_PiPReleasedSound(void) {
+    // Synchronous part: state only, never -visibleCells. This can run inside a
+    // feed visibility tick (tick → ApplyFeedUnmuteIfNeeded → UnmuteRichMediaNode
+    // → ApolloPiP_YieldAudioToPlayer → card teardown → release), where touching
+    // the table's visible cells mutates ASTableView's visibility hash table
+    // mid-enumeration (see ScheduleFeedSoundHandoff).
     UITableView *table = sPiPHeldFeedTableView;
     sPiPHeldFeedTableView = nil;
-    if (table) {
-        EnumerateVisibleRichMediaNodes(table, ^(id richMediaNode) {
-            SetPiPSoundBadge(richMediaNode, NO);
-        });
-    }
     // The card muted these, not the user: lift the Always-mode mark. A player
     // the user muted with its own button since the claim was removed from the
     // set by the button hook, so its mark stays.
@@ -2413,39 +2413,50 @@ void ApolloVideoUnmute_PiPReleasedSound(void) {
     }
     [sPiPSilencedFeedPlayers removeAllObjects];
 
-    // The card let go because the user gave another feed video the sound (its
-    // speaker button): re-applying must not take the sound off that video.
-    if (FeedAudibleVideoHoldingSound()) {
-        ApolloLog(@"[VideoUnmute] PiP released the sound - a feed video already has it, nothing to re-apply (cleared %lu mark(s))",
-                  (unsigned long)cleared);
-        return;
-    }
     if (!table) {
         ApolloLog(@"[VideoUnmute] PiP released the sound - no feed table was held back, nothing to re-apply (cleared %lu mark(s))",
                   (unsigned long)cleared);
         return;
     }
+    ApolloLog(@"[VideoUnmute] PiP released the sound - cleared %lu mark(s), re-applying the feed on the next turn",
+              (unsigned long)cleared);
 
-    // Next main-queue turn, never inside a visibility tick (see
-    // ScheduleFeedSoundHandoff: -visibleCells can mutate ASTableView's
-    // visibility hash table mid-enumeration).
+    // Next main-queue turn, never inside a visibility tick.
     __weak UITableView *weakTable = table;
     dispatch_async(dispatch_get_main_queue(), ^{
         UITableView *strongTable = weakTable;
+        if (!strongTable) {
+            ApolloLog(@"[VideoUnmute] PiP released the sound - the held feed is gone");
+            return;
+        }
+        // Badges first, so they clear even when the re-apply bails below —
+        // unless a new card already holds the sound and is holding this same
+        // feed back again (its ticks re-mark them anyway).
+        if (!(ApolloPiP_CardHoldsSound() && sPiPHeldFeedTableView == strongTable)) {
+            EnumerateVisibleRichMediaNodes(strongTable, ^(id richMediaNode) {
+                SetPiPSoundBadge(richMediaNode, NO);
+            });
+        }
         if (sPresentedMediaPageVC != nil) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - fullscreen viewer is up, the feed re-applies after dismissal");
             return;
         }
-        if (!strongTable || !strongTable.window) {
-            ApolloLog(@"[VideoUnmute] PiP released the sound - the held feed is gone or off screen, its next tick re-applies");
+        if (!strongTable.window) {
+            ApolloLog(@"[VideoUnmute] PiP released the sound - the held feed is off screen, its next tick re-applies");
             return;
         }
-        if (ApolloPiP_HoldsBackAutomaticUnmute()) {
+        // Any card holding the sound, whatever the mode: under Close PiP or
+        // Other Video Takes Sound, re-applying would close or mute a card that
+        // claimed the sound in the meantime.
+        if (ApolloPiP_CardHoldsSound()) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - a card holds it again, nothing to re-apply");
             return;
         }
+        // The card let go because the user gave another feed video the sound
+        // (its speaker button), or a feed video took it meanwhile: re-applying
+        // must not take the sound off that video.
         if (FeedAudibleVideoHoldingSound()) {
-            ApolloLog(@"[VideoUnmute] PiP released the sound - a feed video took it meanwhile, nothing to re-apply");
+            ApolloLog(@"[VideoUnmute] PiP released the sound - a feed video already has it, nothing to re-apply");
             return;
         }
         __block id taker = nil;
