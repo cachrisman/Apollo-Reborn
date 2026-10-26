@@ -18,20 +18,36 @@ static void TestCardHoldsSound(void) {
     CHECK(!ApolloPiPCardHoldsSound(NO, NO, YES, NO), "inactive card does not");
 }
 
+// Pins every cell of mode (3) x request (3) x cardHoldsSound (2) = 18.
+// Close PiP is today's behaviour: Yield closed the card without checking its mute state.
 static void TestConflictTable(void) {
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictKeepSound, ApolloPiPSoundRequestAutomatic, YES) == ApolloPiPConflictActionHoldBack, "keep: automatic held back");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictKeepSound, ApolloPiPSoundRequestManualTap, YES) == ApolloPiPConflictActionPauseCard, "keep: tap pauses card");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictKeepSound, ApolloPiPSoundRequestFullscreen, YES) == ApolloPiPConflictActionPauseCard, "keep: fullscreen pauses card");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestAutomatic, YES) == ApolloPiPConflictActionMuteCard, "other: automatic mutes card");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestManualTap, YES) == ApolloPiPConflictActionMuteCard, "other: tap mutes card");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestFullscreen, YES) == ApolloPiPConflictActionMuteCard, "other: fullscreen mutes card");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictKeepSound, ApolloPiPSoundRequestAutomatic, NO) == ApolloPiPConflictActionAllow, "keep: silent card never blocks");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestManualTap, NO) == ApolloPiPConflictActionAllow, "other: silent card untouched");
-    // Close PiP is today's behaviour: Yield closed the card without checking its mute state.
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictClosePiP, ApolloPiPSoundRequestAutomatic, NO) == ApolloPiPConflictActionCloseCard, "close: automatic closes even if muted");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictClosePiP, ApolloPiPSoundRequestManualTap, NO) == ApolloPiPConflictActionCloseCard, "close: tap closes even if muted");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictClosePiP, ApolloPiPSoundRequestFullscreen, YES) == ApolloPiPConflictActionCloseCard, "close: fullscreen closes an audible card");
-    CHECK(ApolloPiPConflictActionFor(ApolloPiPSoundConflictClosePiP, ApolloPiPSoundRequestFullscreen, NO) == ApolloPiPConflictActionAllow, "close: fullscreen leaves a silent card");
+    typedef struct {
+        ApolloPiPSoundConflict mode;
+        ApolloPiPSoundRequest request;
+        ApolloPiPConflictAction holding;    // expected when the card holds sound
+        ApolloPiPConflictAction silent;     // expected when it does not
+    } Cell;
+    static const Cell cells[] = {
+        { ApolloPiPSoundConflictKeepSound,       ApolloPiPSoundRequestAutomatic,  ApolloPiPConflictActionHoldBack,  ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictKeepSound,       ApolloPiPSoundRequestManualTap,  ApolloPiPConflictActionPauseCard, ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictKeepSound,       ApolloPiPSoundRequestFullscreen, ApolloPiPConflictActionPauseCard, ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestAutomatic,  ApolloPiPConflictActionMuteCard,  ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestManualTap,  ApolloPiPConflictActionMuteCard,  ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestFullscreen, ApolloPiPConflictActionMuteCard,  ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestAutomatic,  ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionCloseCard },
+        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestManualTap,  ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionCloseCard },
+        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestFullscreen, ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionAllow },
+    };
+    for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {
+        for (int holds = 1; holds >= 0; holds--) {
+            ApolloPiPConflictAction expected = holds ? cells[i].holding : cells[i].silent;
+            ApolloPiPConflictAction actual = ApolloPiPConflictActionFor(cells[i].mode, cells[i].request, holds ? YES : NO);
+            char name[160];
+            snprintf(name, sizeof(name), "conflict cell mode=%ld request=%ld cardHoldsSound=%d: expected action %ld, got %ld",
+                     (long)cells[i].mode, (long)cells[i].request, holds, (long)expected, (long)actual);
+            CHECK(actual == expected, name);
+        }
+    }
 }
 
 static void TestUnmuteOnOpen(void) {
@@ -56,6 +72,13 @@ static void TestHeaderAfterCardClose(void) {
 }
 
 static void TestStoredValues(void) {
+    CHECK(ApolloPiPSoundConflictFromStored(0) == ApolloPiPSoundConflictKeepSound, "stored 0 → Keep Sound");
+    CHECK(ApolloPiPSoundConflictFromStored(1) == ApolloPiPSoundConflictOtherTakesSound, "stored 1 → Other Takes Sound");
+    CHECK(ApolloPiPSoundConflictFromStored(2) == ApolloPiPSoundConflictClosePiP, "stored 2 → Close PiP");
+    CHECK(ApolloPiPUnmuteOnOpenFromStored(0) == ApolloPiPUnmuteOnOpenAlways, "stored 0 → Always");
+    CHECK(ApolloPiPUnmuteOnOpenFromStored(1) == ApolloPiPUnmuteOnOpenExplicitOnly, "stored 1 → Explicit Only");
+    CHECK(ApolloPiPUnmuteOnOpenFromStored(2) == ApolloPiPUnmuteOnOpenNever, "stored 2 → Never");
+    CHECK(ApolloPiPUnmuteOnOpenFromStored(-1) == ApolloPiPUnmuteOnOpenNever, "negative unmute value → default");
     CHECK(ApolloPiPSoundConflictFromStored(7) == ApolloPiPSoundConflictClosePiP && ApolloPiPSoundConflictFromStored(-1) == ApolloPiPSoundConflictClosePiP, "bad conflict value → default");
     CHECK(ApolloPiPUnmuteOnOpenFromStored(9) == ApolloPiPUnmuteOnOpenNever, "bad unmute value → default");
 }
