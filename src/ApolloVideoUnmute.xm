@@ -629,9 +629,24 @@ static void SetPiPSoundBadge(id richMediaNode, BOOL shown) {
     if (!richMediaNode) return;
     if (![NSThread isMainThread]) {
         // Hides arrive off the main thread from SyncMuteButtonIcon(…, NO)
-        // callers elsewhere (swipe fix, PiP module); a badge is only ever
-        // added on main, so there is nothing to report for them.
-        if (shown) ApolloLog(@"[PiP] Sound badge show skipped for %p: not on the main thread", richMediaNode);
+        // callers elsewhere (swipe fix, PiP module). A badge is only ever
+        // added on main, so a show from here is logged and dropped. A hide
+        // must not be dropped (the video now has sound, so a node badged on
+        // main would keep a stale "card holds the sound" badge): it hops to
+        // main, where the not-in-sPiPBadgedNodes check below makes the common
+        // no-badge case cheap. The node is held weakly so a queued hide never
+        // keeps a dead cell alive, and there is deliberately no generation
+        // check: a hide landing after a fresh show is corrected by the next
+        // held-back tick.
+        if (shown) {
+            ApolloLog(@"[PiP] Sound badge show skipped for %p: not on the main thread", richMediaNode);
+        } else {
+            __weak id weakNode = richMediaNode;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                id node = weakNode;
+                if (node) SetPiPSoundBadge(node, NO);
+            });
+        }
         return;
     }
 
