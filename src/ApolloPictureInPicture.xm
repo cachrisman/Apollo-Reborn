@@ -1631,7 +1631,18 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode {
     if (!videoNode || self.pinnedHiddenLayers.count == 0) return;
     AVPlayerLayer *ownLayer = PiPInlinePlayerLayerForVideoNode(videoNode);
-    if (ownLayer && self.player && ownLayer.player == self.player) return; // still the card's home
+    if (ownLayer && self.player && ownLayer.player == self.player) {
+        // Still the card's home by its canonical layer, but an extra layer
+        // hidden under it may have been rebound to another player since: that
+        // one draws a different video now and must come back. Detached and
+        // card-player layers stay hidden (the home still has the card's video).
+        NSUInteger reboundRestored = [self restoreStaleLayersOfHome:videoNode includeDetached:NO];
+        if (reboundRestored > 0) {
+            ApolloLog(@"[PiP] Card's home still shows its player — unhiding %lu extra layer(s) rebound to another player",
+                      (unsigned long)reboundRestored);
+        }
+        return;
+    }
     NSUInteger restored = [self restoreStaleLayersOfHome:videoNode includeDetached:YES];
     // The node's own layer hidden without a recorded home (the fullscreen
     // shared path passes the layer alone).
@@ -4438,10 +4449,28 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
             if (![cell respondsToSelector:holdNodeSelector]) continue;
             id cellNode = ((id (*)(id, SEL))objc_msgSend)(cell, holdNodeSelector);
             id richMediaNode = PiPRichMediaNodeFromCell(cellNode);
+            if (!richMediaNode) continue;
             id videoNode = PiPVideoNodeFromRichMedia(richMediaNode);
-            if (!videoNode) continue;
-            AVPlayer *player = ApolloVideoUnmute_GetPlayerFromVideoNode(videoNode);
-            if (!player) continue;
+            AVPlayer *player = videoNode ? ApolloVideoUnmute_GetPlayerFromVideoNode(videoNode) : nil;
+            if (!player) {
+                // Our post's cell with no player yet: Apollo may attach and
+                // start a fresh one after viewDidAppear:, with no visibility
+                // event of its own, and the card would play alongside it.
+                // Poll with the same-link recheck the visibility handlers use
+                // (it reads only this rich media node, never visibleCells, and
+                // re-derives the video node at fire time).
+                id cellLink = controller.link ? ApolloObjectIvar(richMediaNode, "link") : nil;
+                BOOL sameLink = cellLink
+                    && (cellLink == controller.link || [cellLink isEqual:controller.link]);
+                if (sameLink) {
+                    ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our post's cell has no player yet (videoNode=%p) — scheduling the same-link recheck",
+                              appearReason, videoNode);
+                    [controller scheduleSameLinkRecheckForCell:cellNode
+                                                 richMediaNode:richMediaNode
+                                                     videoNode:videoNode];
+                }
+                continue;
+            }
             if (player != controller.player) {
                 id cellLink = controller.link ? ApolloObjectIvar(richMediaNode, "link") : nil;
                 BOOL sameLink = cellLink
