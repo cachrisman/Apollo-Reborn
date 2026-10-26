@@ -1,6 +1,7 @@
 #import "PictureInPictureViewController.h"
 #import "ApolloState.h"
 #import "UserDefaultConstants.h"
+#import "ApolloPiPPolicy.h"
 
 extern NSString *const ApolloPictureInPictureChangedNotification;
 NSString *const ApolloPictureInPictureChangedNotification = @"ApolloPictureInPictureChangedNotification";
@@ -14,6 +15,7 @@ NSString *const ApolloPictureInPictureChangedNotification = @"ApolloPictureInPic
 // Sections, in order (the form model has no section IDs; these names are the
 // ones other code refers to in comments):
 //   miniplayer "In-App PiP":          pipEnabled, startPosition, startHidden
+//   sound      "In-App PiP Sound":    soundConflict, unmuteOnOpen
 //   controls   "In-App PiP Controls": skipButtons, skipSeconds, progressBar
 //   system     "System PiP":          nativeEnabled
 //   global     "Global Options":      activation, loop
@@ -116,6 +118,24 @@ NSString *const ApolloPictureInPictureChangedNotification = @"ApolloPictureInPic
     }
 }
 
+// Option titles for the two sound pickers, indexed by the policy enum's raw
+// value (so picker index == stored value).
+static NSArray<NSString *> *PiPSoundConflictTitles(void) {
+    return @[ @"PiP Keeps Sound", @"Other Video Takes Sound", @"Close PiP" ];
+}
+
+static NSArray<NSString *> *PiPUnmuteOnOpenTitles(void) {
+    return @[ @"Always", @"Only When I Open It", @"Never" ];
+}
+
+- (NSString *)soundConflictText {
+    return PiPSoundConflictTitles()[(NSUInteger)ApolloPiPSoundConflictFromStored(sPiPSoundConflict)];
+}
+
+- (NSString *)unmuteOnOpenText {
+    return PiPUnmuteOnOpenTitles()[(NSUInteger)ApolloPiPUnmuteOnOpenFromStored(sPiPUnmuteOnOpen)];
+}
+
 - (NSString *)skipSecondsText {
     return [NSString stringWithFormat:@"%ld Seconds", (long)sPiPSkipSeconds];
 }
@@ -160,6 +180,26 @@ NSString *const ApolloPictureInPictureChangedNotification = @"ApolloPictureInPic
                       enabled:inAppEnabled
                        action:@selector(startHiddenChanged:)];
     startHidden.visible = ^BOOL { return sPiPStartPosition != ApolloPiPStartPositionLastPosition; };
+
+    // sound: "In-App PiP Sound". Both pickers have no icons and stay live
+    // while the in-app miniplayer is on.
+    ApolloSettingsRow *soundConflict =
+        [self valueRowWithID:@"soundConflict"
+                       title:@"When Another Video Gets Sound"
+                      detail:^NSString * { return [weakSelf soundConflictText]; }
+                     enabled:inAppEnabled
+                    onSelect:^{
+        [weakSelf presentSoundConflictPicker];
+    }];
+
+    ApolloSettingsRow *unmuteOnOpen =
+        [self valueRowWithID:@"unmuteOnOpen"
+                       title:@"Unmute When Opened"
+                      detail:^NSString * { return [weakSelf unmuteOnOpenText]; }
+                     enabled:inAppEnabled
+                    onSelect:^{
+        [weakSelf presentUnmuteOnOpenPicker];
+    }];
 
     // controls: "In-App PiP Controls"
     ApolloSettingsRow *skipButtons =
@@ -222,6 +262,10 @@ NSString *const ApolloPictureInPictureChangedNotification = @"ApolloPictureInPic
         [ApolloSettingsSection sectionWithTitle:@"In-App PiP"
                                          footer:nil
                                            rows:@[ pipEnabled, startPosition, startHidden ]],
+        // sound: placed by order, right after the miniplayer section.
+        [ApolloSettingsSection sectionWithTitle:@"In-App PiP Sound"
+                                         footer:@"Applies to the in-app miniplayer only."
+                                           rows:@[ soundConflict, unmuteOnOpen ]],
         [ApolloSettingsSection sectionWithTitle:@"In-App PiP Controls"
                                          footer:nil
                                            rows:@[ skipButtons, skipSeconds, progressBar ]],
@@ -326,6 +370,26 @@ static void PiPSetSheetActionIcon(UIAlertAction *action, NSArray<NSString *> *sy
     [self presentViewController:sheet animated:YES completion:nil];
 }
 
+- (void)presentSoundConflictPicker {
+    __weak __typeof(self) weakSelf = self;
+    ApolloSettingsPresentPicker(self, [self cellForRowID:@"soundConflict"], @"When Another Video Gets Sound",
+                                PiPSoundConflictTitles(),
+                                (NSInteger)ApolloPiPSoundConflictFromStored(sPiPSoundConflict),
+                                ^(NSInteger picked) {
+        [weakSelf setSoundConflict:picked];
+    });
+}
+
+- (void)presentUnmuteOnOpenPicker {
+    __weak __typeof(self) weakSelf = self;
+    ApolloSettingsPresentPicker(self, [self cellForRowID:@"unmuteOnOpen"], @"Unmute When Opened",
+                                PiPUnmuteOnOpenTitles(),
+                                (NSInteger)ApolloPiPUnmuteOnOpenFromStored(sPiPUnmuteOnOpen),
+                                ^(NSInteger picked) {
+        [weakSelf setUnmuteOnOpen:picked];
+    });
+}
+
 - (void)presentSkipSecondsSheetFromSourceView:(UIView *)sourceView {
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"Skip Amount"
                                                                    message:nil
@@ -362,7 +426,8 @@ static void PiPSetSheetActionIcon(UIAlertAction *action, NSArray<NSString *> *sy
     // Refresh dependent enabled-states: every other in-app row, plus the
     // Global Options rows. The toggle row itself is not reloaded (that would
     // interrupt the switch animation); reloadRowWithID: skips hidden rows.
-    for (NSString *rowID in @[ @"startPosition", @"startHidden", @"skipButtons", @"skipSeconds",
+    for (NSString *rowID in @[ @"startPosition", @"startHidden", @"soundConflict", @"unmuteOnOpen",
+                               @"skipButtons", @"skipSeconds",
                                @"progressBar", @"activation", @"loop" ]) {
         [self reloadRowWithID:rowID];
     }
@@ -416,6 +481,22 @@ static void PiPSetSheetActionIcon(UIAlertAction *action, NSArray<NSString *> *sy
     [[NSUserDefaults standardUserDefaults] setInteger:mode forKey:UDKeyPictureInPictureActivation];
     [self postChange];
     [self reloadRowWithID:@"activation"];
+}
+
+// The picker index is the enum's raw value; the mapper clamps anything odd so
+// only 0-2 can ever reach the global or the default.
+- (void)setSoundConflict:(NSInteger)picked {
+    sPiPSoundConflict = ApolloPiPSoundConflictFromStored(picked);
+    [[NSUserDefaults standardUserDefaults] setInteger:sPiPSoundConflict forKey:UDKeyPictureInPictureSoundConflict];
+    [self postChange];
+    [self reloadRowWithID:@"soundConflict"];
+}
+
+- (void)setUnmuteOnOpen:(NSInteger)picked {
+    sPiPUnmuteOnOpen = ApolloPiPUnmuteOnOpenFromStored(picked);
+    [[NSUserDefaults standardUserDefaults] setInteger:sPiPUnmuteOnOpen forKey:UDKeyPictureInPictureUnmuteOnOpen];
+    [self postChange];
+    [self reloadRowWithID:@"unmuteOnOpen"];
 }
 
 - (void)setStartPosition:(NSInteger)position {
