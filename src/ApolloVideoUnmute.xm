@@ -1952,9 +1952,13 @@ static Class sTouchHintVideoNodeClass = nil;
 // ---------------------------------------------------------------------------
 // A PiP video playing audibly needs the same session protection as an
 // auto-unmuted one: other videos' mute dances (T+50ms) downgrade the session
-// to Ambient + inactive GLOBALLY, which would silence PiP audio.
+// to Ambient + inactive GLOBALLY, which would silence PiP audio. The same goes
+// for YouTube's system PiP (ApolloYouTubePiP.xm), whose Playback session a
+// scrolling feed video would otherwise drop to Ambient.
+extern BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void);
 static BOOL ShouldProtectAudioSession(void) {
-    return sAutoUnmutedPlayer != nil || ApolloPiP_ShouldBlockAudioSessionDowngrade();
+    return sAutoUnmutedPlayer != nil || ApolloPiP_ShouldBlockAudioSessionDowngrade()
+        || ApolloYTPiP_ShouldBlockAudioSessionDowngrade();
 }
 
 %hook AVAudioSession

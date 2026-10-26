@@ -47,10 +47,24 @@ static const NSTimeInterval kYTPiPModeSettleDelay = 0.6;
 // one global is enough. Reset to inline whenever a new YouTube player is built.
 static NSString *sYTPiPMode = @"inline";
 
-// Apollo's window-hidden teardown, held back while the video is in PiP.
+// Apollo's window-hidden teardown for one controller. It goes into the map the
+// moment the notification arrives (so a new player starting inside the settle
+// window still sees and runs it) and is "decided" once the settle delay has
+// confirmed the video is in PiP. The presentation-mode events only act on
+// decided entries: a transient mode report while PiP is still starting must
+// not run the teardown that PiP depends on being held.
+@interface ApolloYTPiPHeldTeardown : NSObject
+@property (nonatomic, copy) dispatch_block_t block;
+@property (nonatomic, assign) BOOL decided;
+@end
+
+@implementation ApolloYTPiPHeldTeardown
+@end
+
 // Weak controller keys (a controller that goes away drops its entry) to strong
-// blocks. Only touched on the main thread.
-static NSMapTable<id, dispatch_block_t> *sYTPiPHeld;
+// entries. At most one per controller, the FIRST kept (the spike's device-proven
+// behaviour). Only touched on the main thread.
+static NSMapTable<id, ApolloYTPiPHeldTeardown *> *sYTPiPHeld;
 
 // YES while we have raised the audio session to Playback for PiP, so we only
 // restore Ambient if we changed it.
@@ -88,11 +102,14 @@ static void ApolloYTPiPRaiseSession(void) {
 }
 
 // Back to Apollo's Ambient default, but only if we raised it. The call goes
-// through ApolloVideoUnmute's AVAudioSession hook, which vetoes Ambient only
-// while it protects an auto-unmuted feed player (sAutoUnmutedPlayer); in that
-// case that path owns the session, the veto stands, and the log shows it.
+// through ApolloVideoUnmute's AVAudioSession hook, which vetoes Ambient while it
+// protects an auto-unmuted feed player (sAutoUnmutedPlayer); in that case that
+// path owns the session, the veto stands, and the log shows it.
 static void ApolloYTPiPRestoreSession(NSString *reason) {
     if (!sYTPiPSessionRaised) return;
+    // Cleared BEFORE the Ambient call: ApolloVideoUnmute's AVAudioSession hook
+    // consults ApolloYTPiP_ShouldBlockAudioSessionDowngrade(), which would
+    // otherwise veto this very restore.
     sYTPiPSessionRaised = NO;
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSString *before = session.category;
@@ -103,19 +120,39 @@ static void ApolloYTPiPRestoreSession(NSString *reason) {
 
 #pragma mark - Held teardown bookkeeping
 
-// Removes every held teardown, and runs them when `run` is YES. Each block is
-// taken out of the map before any runs, so a block runs at most once however
-// the entry points interleave. Returns how many were held.
-static NSUInteger ApolloYTPiPFlushHeld(BOOL run, NSString *reason) {
-    NSArray<dispatch_block_t> *blocks = sYTPiPHeld.objectEnumerator.allObjects;
-    [sYTPiPHeld removeAllObjects];
-    if (blocks.count == 0) return 0;
-    ApolloLog(@"[YTPiP] %@ — %@ %lu held teardown(s)", reason, run ? @"running" : @"dropping", (unsigned long)blocks.count);
+// Removes held teardowns, and runs them when `run` is YES. `decidedOnly` limits
+// it to entries the settle delay confirmed as in PiP (what the presentation-mode
+// events act on); a new player flushes everything, pending entries included.
+// Each entry is taken out of the map before any block runs, so a block runs at
+// most once however the entry points interleave. Returns how many were flushed.
+static NSUInteger ApolloYTPiPFlushHeld(BOOL run, BOOL decidedOnly, NSString *reason) {
+    NSMutableArray<id> *keys = [NSMutableArray array];
+    NSMutableArray<dispatch_block_t> *blocks = [NSMutableArray array];
+    for (id key in sYTPiPHeld.keyEnumerator.allObjects) {
+        ApolloYTPiPHeldTeardown *entry = [sYTPiPHeld objectForKey:key];
+        if (!entry || (decidedOnly && !entry.decided)) continue;
+        [keys addObject:key];
+        if (entry.block) [blocks addObject:entry.block];
+    }
+    for (id key in keys) [sYTPiPHeld removeObjectForKey:key];
+    if (keys.count == 0) return 0;
+    ApolloLog(@"[YTPiP] %@ — %@ %lu held teardown(s)", reason, run ? @"running" : @"dropping", (unsigned long)keys.count);
     if (run) {
         for (dispatch_block_t block in blocks) block();
         ApolloYTPiPRestoreSession(reason);
     }
-    return blocks.count;
+    return keys.count;
+}
+
+// Consulted by ApolloVideoUnmute's AVAudioSession hooks. Apollo's mute dance for
+// a feed video leaving the screen sets Ambient then deactivates the session,
+// which would silence the Playback session YouTube's PiP needs (and the ring/
+// silent switch then mutes it). Vetoed only while we have raised the session
+// and the video is in PiP; the restore clears sYTPiPSessionRaised first.
+BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
+    if (!sYTPiPSessionRaised || ![sYTPiPMode isEqualToString:@"picture-in-picture"]) return NO;
+    ApolloLog(@"[YTPiP] audio session downgrade vetoed while YouTube is in PiP");
+    return YES;
 }
 
 #pragma mark - Message handler
@@ -140,13 +177,16 @@ static NSUInteger ApolloYTPiPFlushHeld(BOOL run, NSString *reason) {
     } else if ([mode isEqualToString:@"inline"]) {
         // PiP closed straight back to inline: run the teardown Apollo wanted
         // when its fullscreen window hid.
-        ApolloYTPiPFlushHeld(YES, @"PiP ended inline");
+        ApolloYTPiPFlushHeld(YES, YES, @"PiP ended inline");
+        // Even with nothing held, a PiP that ends must not leave the session
+        // at Playback.
+        ApolloYTPiPRestoreSession(@"PiP ended inline");
     } else if ([mode isEqualToString:@"fullscreen"]) {
         // PiP restored to the fullscreen player: Apollo's window is visible
         // again, so the held teardown no longer applies. Drop it without
         // running; the later exit from fullscreen hides the window again and
         // takes Apollo's normal path.
-        ApolloYTPiPFlushHeld(NO, @"PiP restored to fullscreen");
+        ApolloYTPiPFlushHeld(NO, YES, @"PiP restored to fullscreen");
     }
 }
 
@@ -167,7 +207,7 @@ static NSUInteger ApolloYTPiPFlushHeld(BOOL run, NSString *reason) {
     // A new player starts: a previous player still in PiP has to be torn down
     // first. Done regardless of the setting, since it only ever acts on a
     // teardown we held earlier.
-    ApolloYTPiPFlushHeld(YES, @"new YouTube player — ending the previous PiP");
+    ApolloYTPiPFlushHeld(YES, NO, @"new YouTube player — ending the previous PiP");
 
     if (!sPiPNativeEnabled) return %orig;
 
@@ -199,7 +239,9 @@ static NSUInteger ApolloYTPiPFlushHeld(BOOL run, NSString *reason) {
         %orig;
         return;
     }
-    ApolloLog(@"[YTPiP] windowBecameHidden (mode=%@)", sYTPiPMode);
+    id notificationObject = notification.object;
+    ApolloLog(@"[YTPiP] windowBecameHidden (mode=%@, object=%@ %p)", sYTPiPMode,
+              NSStringFromClass([notificationObject class]), notificationObject);
 
     // The controller is only ever held weakly: a controller that goes away
     // while we wait or hold is simply not torn down (it already is). `self` in
@@ -220,21 +262,51 @@ static NSUInteger ApolloYTPiPFlushHeld(BOOL run, NSString *reason) {
         %orig(capturedNotification);
     };
 
+    // Register the teardown right away so a new player starting inside the
+    // settle window below still finds and runs it. The notification can fire
+    // more than once per PiP session: the FIRST entry per controller is kept
+    // (the spike's device-proven behaviour) and later ones are dropped, so the
+    // teardown runs exactly once.
+    id existing = nil;
+    id existingKey = nil;
+    {
+        __strong id controllerNow = weakController;
+        existingKey = controllerNow;
+        existing = controllerNow ? [sYTPiPHeld objectForKey:controllerNow] : nil;
+        if (controllerNow && !existing) {
+            ApolloYTPiPHeldTeardown *entry = [ApolloYTPiPHeldTeardown new];
+            entry.block = teardown;
+            [sYTPiPHeld setObject:entry forKey:controllerNow];
+            ApolloLog(@"[YTPiP] teardown registered, deciding in %.1fs (object=%@ %p)", kYTPiPModeSettleDelay,
+                      NSStringFromClass([notificationObject class]), notificationObject);
+        } else if (existing) {
+            ApolloLog(@"[YTPiP] duplicate windowBecameHidden dropped; keeping the first teardown (object=%@ %p)",
+                      NSStringFromClass([notificationObject class]), notificationObject);
+        }
+    }
+    if (!existingKey) {
+        ApolloLog(@"[YTPiP] windowBecameHidden ignored: controller already gone");
+        return;
+    }
+
     // WebKit's presentation-mode event may arrive after the window hides, so
-    // decide a beat later.
+    // decide a beat later. In PiP the entry stays held (and is marked decided so
+    // the mode events may act on it); otherwise the teardown runs now.
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kYTPiPModeSettleDelay * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         __strong id controller = weakController;
-        if (!controller) return;
+        if (!controller) {
+            ApolloLog(@"[YTPiP] settle decision skipped: controller already gone");
+            return;
+        }
+        ApolloYTPiPHeldTeardown *entry = [sYTPiPHeld objectForKey:controller];
+        if (!entry) return;  // already flushed (new player, or PiP ended)
         if ([sYTPiPMode isEqualToString:@"picture-in-picture"]) {
-            // The notification can fire more than once per PiP session; one
-            // entry per controller keeps the teardown to a single run.
-            BOOL replacing = [sYTPiPHeld objectForKey:controller] != nil;
-            ApolloLog(@"[YTPiP] video is in PiP — %@ Apollo's teardown until PiP closes",
-                      replacing ? @"still holding (replacing the earlier entry for)" : @"holding");
-            [sYTPiPHeld setObject:teardown forKey:controller];
+            entry.decided = YES;
+            ApolloLog(@"[YTPiP] video is in PiP — holding Apollo's teardown until PiP closes");
         } else {
-            teardown();
+            [sYTPiPHeld removeObjectForKey:controller];
+            entry.block();
             ApolloYTPiPRestoreSession(@"window hidden outside PiP");
         }
     });
