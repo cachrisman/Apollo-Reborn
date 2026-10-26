@@ -1621,6 +1621,13 @@ static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
 
         sCommentsRichMediaNode = nil;
         sCommentsVideoNode = nil;
+        // The header left its surface: a button-unmute the user gave it no
+        // longer describes anything on screen (under the fullscreen viewer the
+        // viewer's own record covers the shared player).
+        if (sHeaderUserUnmutedPlayer && sHeaderUserUnmutedPlayer == player) {
+            ApolloLog(@"[VideoUnmute] %@ cell invisible — dropping the header's deliberate-unmute record", contextLabel);
+            sHeaderUserUnmutedPlayer = nil;
+        }
         return;
     }
 
@@ -2087,6 +2094,20 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
         && ![playerForResume isMuted]
         && [playerForResume rate] > 0.0f;
 
+    // A comments header the user mutes with its button loses its
+    // deliberate-unmute record (sHeaderUserUnmutedPlayer) before %orig: the
+    // direction comes from the pre-tap state, because Apollo's mute dance
+    // applies the mute asynchronously (T+100ms) and a post-%orig read of
+    // isMuted can still say "unmuted" for a mute tap. Dropping it first also
+    // means the YouTube raise-time pass never sees a stale record on a player
+    // whose mute is in flight.
+    if (!isFeedVideo && playerForResume && !wasMutedBeforeTap
+        && sHeaderUserUnmutedPlayer == playerForResume) {
+        ApolloLog(@"[VideoUnmute] User muted the comments header video with its mute button - dropping its deliberate-unmute record (%p)",
+                  playerForResume);
+        sHeaderUserUnmutedPlayer = nil;
+    }
+
     %orig;
 
     // "Unmute Videos in Feed" → Remember: this tap is the user telling us how
@@ -2116,16 +2137,16 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
 
     // A comments header the user unmutes with its button goes through Apollo's
     // native unmute, which this module never records as sAutoUnmutedPlayer:
-    // keep the deliberate-unmute record here (PlayerIsDeliberatelyAudible), and
-    // drop it when the user mutes it again.
-    if (!isFeedVideo && playerForResume) {
-        if (![playerForResume isMuted]) {
-            sHeaderUserUnmutedPlayer = playerForResume;
-            ApolloLog(@"[VideoUnmute] User unmuted a comments header video with its mute button - recording %p as deliberately audible",
-                      playerForResume);
-        } else if (sHeaderUserUnmutedPlayer == playerForResume) {
-            sHeaderUserUnmutedPlayer = nil;
-        }
+    // keep the deliberate-unmute record here (PlayerIsDeliberatelyAudible).
+    // Keyed on the pre-tap state (the tap toggles, so muted-before means an
+    // unmute tap), not on isMuted after %orig, which the asynchronous mute
+    // dance leaves unreliable; the mute tap's clear sits above %orig. The
+    // record is dropped again when the header leaves its surface (the
+    // comments cell going invisible, the CommentsVC disappearing).
+    if (!isFeedVideo && playerForResume && wasMutedBeforeTap) {
+        sHeaderUserUnmutedPlayer = playerForResume;
+        ApolloLog(@"[VideoUnmute] User unmuted a comments header video with its mute button - recording %p as deliberately audible",
+                  playerForResume);
     }
 
     // If the tap just unmuted a force-paused video, resume playback.
@@ -2686,6 +2707,12 @@ static BOOL ShouldProtectAudioSession(void) {
         sCommentsRichMediaNode = nil;
         sCommentsVideoNode = nil;
         sCommentsVCOwner = nil;
+        // Leaving the post takes its header's button-unmute record with it.
+        if (sHeaderUserUnmutedPlayer) {
+            ApolloLog(@"[VideoUnmute] CommentsVC viewDidDisappear — dropping the header's deliberate-unmute record (%p)",
+                      sHeaderUserUnmutedPlayer);
+            sHeaderUserUnmutedPlayer = nil;
+        }
         // Leaving the post: a PiP hand-back its header was still waiting for
         // (closed card, or a release that found it off screen) must not fire
         // if this screen is ever shown again with the same header.
