@@ -1827,22 +1827,27 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 }
 
 - (void)resolveSessionReturn:(NSString *)why afterMediaReset:(BOOL)afterMediaReset {
-    // (a) Inactive, or the session was never lost: nothing to resolve.
-    if (!self.active || !self.sessionLost) return;
+    if (!self.active) return;
     AVPlayer *player = self.player;
     AVPlayerItem *item = player.currentItem;
     // A media-services reset can kill the player: nil, failed, or left with no
     // item or a failed one. Nothing can play that again, so the card closes
-    // (the teardown clears the lost mark, releases the hold and hands the
-    // session back if this card claimed it) rather than staying up dead.
+    // rather than staying up dead. Checked before the lost mark: an
+    // interruption end or the user's play may already have cleared it.
     BOOL playerDead = !player || player.status == AVPlayerStatusFailed
         || !item || item.status == AVPlayerItemStatusFailed;
     if (afterMediaReset && playerDead) {
         ApolloLog(@"[PiP] Session back (%@) — the card's player is dead (player=%p status=%ld item=%p status=%ld), closing the card",
                   why, player, (long)(player ? player.status : 0), item, (long)(item ? item.status : 0));
+        // The reset rebuilt the audio session, so the card owns no claim on
+        // it: the teardown must not hand Playback back to Ambient under
+        // whichever video claimed the new session.
+        self.sessionClaimedAudibly = NO;
         [self teardownKeepPlaying:NO];
         return;
     }
+    // (a) The session was never lost: nothing to resolve.
+    if (!self.sessionLost) return;
     // On interruption end a nil player or item is a paused card (branch d)
     // and nothing else is read.
     BOOL playerUsable = player && item;
