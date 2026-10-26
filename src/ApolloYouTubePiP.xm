@@ -104,9 +104,13 @@ static void ApolloYTPiPRaiseSession(void) {
     [session setCategory:AVAudioSessionCategoryPlayback error:&error];
     NSError *activeError = nil;
     [session setActive:YES error:&activeError];
-    sYTPiPSessionRaised = YES;
-    ApolloLog(@"[YTPiP] audio session %@ -> %@ for PiP (setCategory error=%@, setActive error=%@)",
-              before, session.category, error, activeError);
+    // A restore is needed exactly when we changed the category, so the flag
+    // follows the category, not setActive: a failed setActive with a
+    // successful category still needs the restore, and a failed setCategory
+    // leaves nothing to restore.
+    sYTPiPSessionRaised = [session.category isEqualToString:AVAudioSessionCategoryPlayback];
+    ApolloLog(@"[YTPiP] audio session %@ -> %@ for PiP (setCategory error=%@, setActive error=%@, raised=%d)",
+              before, session.category, error, activeError, (int)sYTPiPSessionRaised);
 }
 
 // Back to Apollo's Ambient default, but only if we raised it. The call goes
@@ -129,8 +133,9 @@ static void ApolloYTPiPRestoreSession(NSString *reason) {
 #pragma mark - Held teardown bookkeeping
 
 // Removes held teardowns, and runs them when `run` is YES. `decidedOnly` limits
-// it to entries the settle delay confirmed as in PiP (what the presentation-mode
-// events act on); a new player flushes everything, pending entries included.
+// it to entries the settle delay confirmed as in PiP (what the inline event
+// acts on); the fullscreen event and a new player flush everything, pending
+// entries included.
 // Each entry is taken out of the map before any block runs, so a block runs at
 // most once however the entry points interleave. Returns how many were flushed.
 static NSUInteger ApolloYTPiPFlushHeld(BOOL run, BOOL decidedOnly, NSString *reason) {
@@ -198,11 +203,18 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
         // at Playback.
         ApolloYTPiPRestoreSession(@"PiP ended inline");
     } else if ([mode isEqualToString:@"fullscreen"]) {
-        // PiP restored to the fullscreen player: Apollo's window is visible
-        // again, so the held teardown no longer applies. Drop it without
-        // running; the later exit from fullscreen hides the window again and
+        // PiP restored to the fullscreen player: Apollo's window is showing
+        // again, so no held teardown applies, decided or not. Drop every entry
+        // without running it (decidedOnly NO): an undecided entry still inside
+        // its settle window would otherwise run Apollo's teardown against the
+        // restored player; its settle callback now finds the entry gone and
+        // skips. The later exit from fullscreen hides the window again and
         // takes Apollo's normal path.
-        ApolloYTPiPFlushHeld(NO, YES, @"PiP restored to fullscreen");
+        // The session is deliberately left at Playback while the restored
+        // fullscreen video plays: it keeps its sound (the downgrade veto only
+        // applies in PiP mode), and the later exit from fullscreen goes through
+        // the settle path, which restores it.
+        ApolloYTPiPFlushHeld(NO, NO, @"PiP restored to fullscreen");
     }
 }
 
