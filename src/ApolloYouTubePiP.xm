@@ -117,9 +117,16 @@ static NSString *const kYTPiPScript = @""
 // window.__apolloYTPiPPause() in the main frame; each frame pauses its own
 // <video> elements and forwards the request to its iframes (YouTube's player
 // lives one iframe down). Pausing a PiP video keeps the PiP window up, paused.
+// Conditional at execution time, not at request time: evaluateJavaScript is
+// asynchronous, so a request made while the video was in PiP can land after
+// PiP ended, when the same element (or a new video) plays inline or
+// fullscreen again. Only a video still in picture-in-picture is paused; the
+// mode read is the one the mode reports above use.
 "  function pauseAll() {"
 "    var n = 0; var vs = document.getElementsByTagName('video');"
-"    for (var i = 0; i < vs.length; i++) { try { if (!vs[i].paused) { vs[i].pause(); n++; } } catch (e) {} }"
+"    for (var i = 0; i < vs.length; i++) {"
+"      try { if (!vs[i].paused && vs[i].webkitPresentationMode === 'picture-in-picture') { vs[i].pause(); n++; } } catch (e) {}"
+"    }"
 "    var fs = document.getElementsByTagName('iframe');"
 "    for (var j = 0; j < fs.length; j++) { try { fs[j].contentWindow.postMessage('apolloYTPiP:pause', '*'); } catch (e) {} }"
 "    return n;"
@@ -249,7 +256,10 @@ BOOL ApolloYTPiP_SessionRaised(void) {
 // Only while the video is actually in PiP; a fullscreen or inline YouTube
 // player is on screen, where the user is looking, and keeps its own controls.
 // The page script's pause runs in the main frame and fans out to the iframes
-// (see kYTPiPScript). No setting: the ruling is fixed (design doc).
+// (see kYTPiPScript). The request is asynchronous, so the script itself checks
+// at execution time that each video is still in picture-in-picture: a request
+// that lands after PiP ended must not pause a video playing inline or
+// fullscreen again. No setting: the ruling is fixed (design doc).
 void ApolloYTPiP_PauseForAppAudio(NSString *why) {
     if (![sYTPiPMode isEqualToString:@"picture-in-picture"]) return;
     WKWebView *webView = sYTPiPCurrentWebView;
@@ -259,9 +269,13 @@ void ApolloYTPiP_PauseForAppAudio(NSString *why) {
     }
     ApolloLog(@"[YTPiP] %@ — pausing the YouTube PiP", why);
     NSString *script = @"(function(){ try { return window.__apolloYTPiPPause ? window.__apolloYTPiPPause() : -1; } catch (e) { return -2; } })();";
+    // The mode at request time, for the log: a completion that reports no
+    // paused video while the mode has moved on is the stale case the script
+    // guards against, not a missing player.
+    NSString *modeAtRequest = sYTPiPMode;
     [webView evaluateJavaScript:script completionHandler:^(id result, NSError *error) {
-        ApolloLog(@"[YTPiP] pause for app audio: main-frame videos paused=%@ (error=%@; -1 = script missing)",
-                  result, error);
+        ApolloLog(@"[YTPiP] pause for app audio: main-frame videos paused=%@ (error=%@; -1 = script missing; mode %@ -> %@)",
+                  result, error, modeAtRequest, sYTPiPMode);
     }];
 }
 

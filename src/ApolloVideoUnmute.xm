@@ -132,6 +132,12 @@ static BOOL sIsNavigatingBack = NO;
 static __weak id sCommentsRichMediaNode = nil;
 static __weak id sCommentsVideoNode = nil;
 
+// The comments header player the user unmuted with its own mute button (the
+// native unmute, not ours, so sAutoUnmutedPlayer does not record it). A
+// deliberate-unmute record for PlayerIsDeliberatelyAudible: cleared when the
+// user mutes it again with the button; __weak so it drops with the player.
+static __weak AVPlayer *sHeaderUserUnmutedPlayer = nil;
+
 // Tracks which CommentsVC instance owns the saved refs above. When navigating
 // CommentsVC #1 → CommentsVC #2 (via tapping a link), CommentsVC #2's
 // cellNodeVisibilityEvent saves refs BEFORE CommentsVC #1's viewDidDisappear
@@ -535,19 +541,46 @@ static void SetVideoNodeMutedFlag(id videoNode, BOOL muted) {
     if ([videoNode respondsToSelector:@selector(setMuted:)]) [videoNode setMuted:muted];
 }
 
+// The one place that answers "did someone deliberately turn this player's
+// sound on?" from this module's records, with no reference to the audio
+// session's category (which YouTube PiP's raise makes meaningless — see
+// ApolloYTPiP_SessionRaised). YES for an unmuted player that is:
+//   - the auto-unmuted player (sAutoUnmutedPlayer: feed/comments auto-unmute,
+//     the re-unmute after fullscreen, the feed adopting the card's video),
+//   - the feed's audible video (sFeedAudibleVideoNode: a feed player the user
+//     unmuted with its mute button is recorded there but not as
+//     sAutoUnmutedPlayer),
+//   - the comments header player the user unmuted with its button
+//     (sHeaderUserUnmutedPlayer),
+//   - the player Apollo's fullscreen viewer presents (the viewer's own
+//     controls set its sound; a shared player can also sit in a tracked
+//     inline node, which must not mute it from under the viewer).
+// A muted player is never deliberately audible, whatever its record. Exported
+// as ApolloVideoUnmute_IsDeliberatelyAudiblePlayer for the PiP module's
+// PiPPlayerIsDeliberatelyAudible and its card-side YouTube mute pass.
+BOOL ApolloVideoUnmute_IsPlayerPresentedFullscreen(AVPlayer *player);  // defined with the exports below
+static BOOL PlayerIsDeliberatelyAudible(AVPlayer *player) {
+    if (!player || [player isMuted]) return NO;
+    if (player == sAutoUnmutedPlayer) return YES;
+    if (player == sHeaderUserUnmutedPlayer) return YES;
+    id feedAudibleVideoNode = sFeedAudibleVideoNode;
+    if (feedAudibleVideoNode && GetPlayerFromVideoNode(feedAudibleVideoNode) == player) return YES;
+    return ApolloVideoUnmute_IsPlayerPresentedFullscreen(player);
+}
+
 // While YouTube's system PiP holds the session at non-mixable Playback, an
 // Apollo player that reads muted == NO without a deliberate-unmute record is
 // audible by accident (Apollo relies on Ambient to keep e.g. a fresh comments
 // header player silent). Mute it, flag and icon included, so it reads the way
-// it sounds. Players with a record keep their sound: the auto-unmuted player
-// (sAutoUnmutedPlayer) and the PiP card's own player (the card decides for
-// itself in ApolloPiP_MuteSilentCardForYouTubePiP). Cheap when YouTube PiP is
-// not running: one BOOL read. Returns YES when it muted.
+// it sounds. Players with a record (PlayerIsDeliberatelyAudible) keep their
+// sound, and so does the PiP card's own player (the card decides for itself in
+// ApolloPiP_MuteSilentCardForYouTubePiP). Cheap when YouTube PiP is not
+// running: one BOOL read. Returns YES when it muted.
 static BOOL MuteSilentPlayerForYouTubePiP(id richMediaNode, id videoNode, NSString *label) {
     if (!ApolloYTPiP_SessionRaised()) return NO;
     AVPlayer *player = videoNode ? GetPlayerFromVideoNode(videoNode) : nil;
     if (!player || [player isMuted]) return NO;
-    if (player == sAutoUnmutedPlayer || ApolloPiP_IsOwnedPlayer(player)) return NO;
+    if (PlayerIsDeliberatelyAudible(player) || ApolloPiP_IsOwnedPlayer(player)) return NO;
     ApolloLog(@"[VideoUnmute] YouTube PiP holds the Playback session - muting %@ player %p that Ambient alone kept silent",
               label, player);
     [player setMuted:YES];
@@ -2081,6 +2114,20 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
         }
     }
 
+    // A comments header the user unmutes with its button goes through Apollo's
+    // native unmute, which this module never records as sAutoUnmutedPlayer:
+    // keep the deliberate-unmute record here (PlayerIsDeliberatelyAudible), and
+    // drop it when the user mutes it again.
+    if (!isFeedVideo && playerForResume) {
+        if (![playerForResume isMuted]) {
+            sHeaderUserUnmutedPlayer = playerForResume;
+            ApolloLog(@"[VideoUnmute] User unmuted a comments header video with its mute button - recording %p as deliberately audible",
+                      playerForResume);
+        } else if (sHeaderUserUnmutedPlayer == playerForResume) {
+            sHeaderUserUnmutedPlayer = nil;
+        }
+    }
+
     // If the tap just unmuted a force-paused video, resume playback.
     if (wasMutedAndPaused && playerForResume && ![playerForResume isMuted]) {
         ApolloLog(@"[VideoUnmute] Mute button unmuted a force-paused video — resuming playback");
@@ -2812,46 +2859,52 @@ void ApolloVideoUnmute_ClearProtectionIfPlayer(AVPlayer *player) {
     }
 }
 
-// YES when this player carries this module's deliberate-unmute record (it is
-// the auto-unmuted player). ApolloPictureInPicture.xm's deliberately-audible
+// YES when someone deliberately turned this player's sound on, by this
+// module's records alone (see PlayerIsDeliberatelyAudible): the auto-unmuted
+// player, the feed's audible video, a header the user unmuted, or the
+// fullscreen viewer's player. ApolloPictureInPicture.xm's deliberately-audible
 // read uses it in place of the Playback category while YouTube PiP has raised
 // the session, when the category says nothing about who unmuted what.
-BOOL ApolloVideoUnmute_IsProtectedPlayer(AVPlayer *player) {
-    return player && player == sAutoUnmutedPlayer;
+BOOL ApolloVideoUnmute_IsDeliberatelyAudiblePlayer(AVPlayer *player) {
+    return PlayerIsDeliberatelyAudible(player);
 }
 
-// YES while this module still needs the Playback session: an auto-unmuted
-// player is live, or Apollo's fullscreen viewer is up with an audible player
-// (the user unmuted it there; Apollo's own unmute claimed Playback for it).
-// Read by the PiP card's keep-playing hand-back and by YouTube PiP's restore
-// before either hands the session back to Ambient.
+// A player that is making sound right now: has an item, unmuted, playing.
+static BOOL PlayerIsLiveAudible(AVPlayer *player) {
+    return player && player.currentItem && ![player isMuted] && [player rate] != 0.0f;
+}
+
+// YES while this module still needs the Playback session: the auto-unmuted
+// player is live and audible, or Apollo's fullscreen viewer is up with a live
+// audible player (the user unmuted it there; Apollo's own unmute claimed
+// Playback for it). A record alone is not enough — an auto-unmuted video that
+// ran to its end, or sits paused, protects nothing, and treating it as a
+// protector would leave Playback stuck and the user's interrupted audio
+// without its resume cue. Read by the PiP card's keep-playing hand-back and by
+// YouTube PiP's restore before either hands the session back to Ambient.
 BOOL ApolloVideoUnmute_ProtectsAudioSession(void) {
-    if (sAutoUnmutedPlayer != nil) return YES;
-    AVPlayer *fullscreenPlayer = PresentedFullscreenPlayer();
-    return fullscreenPlayer && ![fullscreenPlayer isMuted] && [fullscreenPlayer rate] != 0.0f;
+    if (PlayerIsLiveAudible(sAutoUnmutedPlayer)) return YES;
+    return PlayerIsLiveAudible(PresentedFullscreenPlayer());
 }
 
 // YouTube PiP just raised the session to non-mixable Playback: mute the
-// tracked inline players that read muted == NO without a deliberate-unmute
-// record (see MuteSilentPlayerForYouTubePiP). The tracked nodes only — the
-// comments header and the feed's audible video — not a -visibleCells walk:
-// feed autoplay players are muted == YES by default (this module unmutes them
-// explicitly), so the header's fresh muted == NO player is the real case, and
-// any other player that attaches while the session stays raised is muted by
-// its own visibility event. Apollo's fullscreen viewer is left alone: its
-// player's mute state is the user's, shown by its own controls.
+// tracked inline player that reads muted == NO without a deliberate-unmute
+// record (see MuteSilentPlayerForYouTubePiP). The tracked comments header
+// only — not a -visibleCells walk: feed autoplay players are muted == YES by
+// default (this module unmutes them explicitly, and the feed's audible video
+// is deliberately audible by definition), so the header's fresh muted == NO
+// player is the real case, and any other player that attaches while the
+// session stays raised is muted by its own visibility event. Apollo's
+// fullscreen viewer's player is deliberately audible (its own controls set its
+// sound) and is left alone, including when a tracked inline node shares it.
 void ApolloVideoUnmute_MuteSilentPlayersForYouTubePiP(void) {
     NSUInteger muted = 0;
     if (sCommentsRichMediaNode && sCommentsVideoNode
         && MuteSilentPlayerForYouTubePiP(sCommentsRichMediaNode, sCommentsVideoNode, @"comments header")) {
         muted++;
     }
-    if (sFeedAudibleRichMediaNode && sFeedAudibleVideoNode
-        && MuteSilentPlayerForYouTubePiP(sFeedAudibleRichMediaNode, sFeedAudibleVideoNode, @"feed audible")) {
-        muted++;
-    }
-    ApolloLog(@"[VideoUnmute] YouTube PiP raised the session - muted %lu tracked inline player(s) that had no deliberate-unmute record (auto-unmuted player=%p)",
-              (unsigned long)muted, sAutoUnmutedPlayer);
+    ApolloLog(@"[VideoUnmute] YouTube PiP raised the session - muted %lu tracked inline player(s) that had no deliberate-unmute record (auto-unmuted player=%p, header user-unmuted=%p)",
+              (unsigned long)muted, sAutoUnmutedPlayer, sHeaderUserUnmutedPlayer);
 }
 
 // YES while a CommentsVC is being popped back to its feed (set in

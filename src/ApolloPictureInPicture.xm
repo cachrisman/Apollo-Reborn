@@ -93,11 +93,13 @@ extern void ApolloVideoUnmute_ReapplyFeedAfterPiPClose(void);
 // The user unmuted the card with its speaker button: their choice for this
 // video, so a feed "muted by the user" mark on its player no longer applies.
 extern void ApolloVideoUnmute_NoteCardUnmutedByUser(AVPlayer *player);
-// This player is the auto-unmuted player (a deliberate-unmute record that does
-// not depend on the audio session's category), and whether that module still
-// needs the Playback session at all (auto-unmuted player, audible fullscreen
-// player) — read before a hand-back releases the session.
-extern BOOL ApolloVideoUnmute_IsProtectedPlayer(AVPlayer *player);
+// Someone deliberately turned this player's sound on, by that module's records
+// alone (auto-unmuted player, the feed's audible video, a header the user
+// unmuted, the fullscreen viewer's player — none of it read from the audio
+// session's category), and whether that module still needs the Playback
+// session at all (a live audible auto-unmuted or fullscreen player) — read
+// before a hand-back releases the session.
+extern BOOL ApolloVideoUnmute_IsDeliberatelyAudiblePlayer(AVPlayer *player);
 extern BOOL ApolloVideoUnmute_ProtectsAudioSession(void);
 // Exported from ApolloYouTubePiP.xm (YouTube's system PiP shares this process
 // and its audio session). SessionRaised is YES from its raise to Playback
@@ -373,15 +375,17 @@ static void PiPClaimMixablePlaybackSession(void) {
 // While YouTube's system PiP has raised the session (ApolloYTPiP_SessionRaised),
 // Playback is YouTube's and says nothing about Apollo's players: every one of
 // them would read as deliberate. Only an explicit unmute record counts then —
-// the auto-unmuted player (ApolloVideoUnmute_IsProtectedPlayer) or the card's
-// own player under a claim (sessionClaimedAudibly). The raise mutes the
-// players that have neither (ApolloPiP_MuteSilentCardForYouTubePiP and its
-// ApolloVideoUnmute twin), so the two reads agree.
+// ApolloVideoUnmute's records (ApolloVideoUnmute_IsDeliberatelyAudiblePlayer:
+// the auto-unmuted player, the feed's audible video, a header the user
+// unmuted, the fullscreen viewer's player) or the card's own player under a
+// claim (sessionClaimedAudibly). The raise mutes the players that have neither
+// (ApolloPiP_MuteSilentCardForYouTubePiP and its ApolloVideoUnmute twin, which
+// consult the same records), so the two reads agree.
 static BOOL PiPCardClaimedSessionForPlayer(AVPlayer *player);  // defined with the exports below
 static BOOL PiPPlayerIsDeliberatelyAudible(AVPlayer *player) {
     if (!player || player.muted) return NO;
     if (ApolloYTPiP_SessionRaised()) {
-        return ApolloVideoUnmute_IsProtectedPlayer(player) || PiPCardClaimedSessionForPlayer(player);
+        return ApolloVideoUnmute_IsDeliberatelyAudiblePlayer(player) || PiPCardClaimedSessionForPlayer(player);
     }
     AVAudioSession *session = [AVAudioSession sharedInstance];
     return [session.category isEqualToString:AVAudioSessionCategoryPlayback]
@@ -4185,7 +4189,9 @@ void ApolloPiP_MuteSilentCardForYouTubePiP(void) {
     ApolloPiPController *controller = sPiPSharedController;
     AVPlayer *player = controller.active ? controller.player : nil;
     if (!player || player.muted || controller.sessionClaimedAudibly || controller.cardIsGifContent) return;
-    if (ApolloVideoUnmute_IsProtectedPlayer(player)) return;
+    // The card may share its player with a home that has a record of its own
+    // (an auto-unmuted header, the fullscreen viewer): that record stands.
+    if (ApolloVideoUnmute_IsDeliberatelyAudiblePlayer(player)) return;
     ApolloLog(@"[PiP] YouTube PiP raised the session to Playback — muting the card's player %p, which Ambient alone kept silent (no claim)",
               player);
     // The muted KVO re-syncs the card's own control icons and re-evaluates
