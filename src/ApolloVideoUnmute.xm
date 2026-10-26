@@ -2400,6 +2400,14 @@ static void SilenceAutoUnmutedPlayerForPiPClaim(void) {
     SilencePlayerForPiPClaim(sAutoUnmutedPlayer, @"auto-unmuted video");
 }
 
+// A speaker tap on a feed-origin PiP card (ApolloPiPController -muteTapped):
+// the user's choice, so it counts toward Remember like a feed mute-button tap.
+// Gated on Remember mode inside NoteFeedMuteButtonChoice. Only user taps may
+// call this; the card's automatic "Unmute When Opened" never does.
+void ApolloVideoUnmute_NoteFeedMuteButtonChoice(BOOL nowAudible) {
+    NoteFeedMuteButtonChoice(nowAudible);
+}
+
 // The card took the sound back (play on a card paused for another video, or
 // unmuting a card muted for one) from the video it had yielded to: a
 // fullscreen viewer's player or a comments header the user unmuted. Neither
