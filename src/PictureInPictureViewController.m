@@ -191,6 +191,9 @@ static NSArray<NSString *> *PiPUnmuteOnOpenTitles(void) {
                     onSelect:^{
         [weakSelf presentSoundConflictPicker];
     }];
+    // The title is long, so the value goes on a subtitle line instead of
+    // being truncated beside it.
+    soundConflict.detailAsSubtitle = YES;
 
     ApolloSettingsRow *unmuteOnOpen =
         [self valueRowWithID:@"unmuteOnOpen"
@@ -200,6 +203,7 @@ static NSArray<NSString *> *PiPUnmuteOnOpenTitles(void) {
                     onSelect:^{
         [weakSelf presentUnmuteOnOpenPicker];
     }];
+    unmuteOnOpen.detailAsSubtitle = YES; // matches Sound Conflict above
 
     // controls: "In-App PiP Controls"
     ApolloSettingsRow *skipButtons =
