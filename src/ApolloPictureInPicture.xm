@@ -866,6 +866,14 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // over a visible home (-holdsVisibleHomeForVideoNode:...). Created on first
 // use; -unpin unhides and empties it.
 @property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *pinnedHiddenLayers; // weak members
+// The same layers grouped by the home video node they were hidden under (weak
+// node keys by pointer, weak layer members). A hold or pin hides the node's own
+// playerLayer plus any extra layer PiPCollectPlayerLayers finds drawing the
+// card's player in that home; a reused cell or an ended hold restores every
+// one of them that no longer draws the card's player, not only the node's own
+// layer. Layers hidden with no known node (fullscreen shared path) live only in
+// pinnedHiddenLayers and come back at -unpin.
+@property (nonatomic, strong) NSMapTable<id, NSHashTable<AVPlayerLayer *> *> *hiddenLayersByHome;
 // Design doc "Settings" > 3, Return Video to Post When Scrolled Back: YES while
 // the card holds over a visible home (pinned, or the toggle is OFF), with that
 // home's inline layers hidden so Apollo's poster shows. Set by each visible
@@ -926,6 +934,11 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 - (BOOL)holdsVisibleHomeForVideoNode:(id)videoNode richMediaNode:(id)richMediaNode
                     inCommentsHeader:(BOOL)inCommentsHeader;
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode;
+// Hide a layer under the card, recorded under homeVideoNode when one is known.
+- (void)hidePinnedInlineLayer:(AVPlayerLayer *)layer home:(id)homeVideoNode;
+// Unhide every layer hidden under this home that no longer draws the card's
+// player. Returns how many came back.
+- (NSUInteger)restoreStaleLayersOfHome:(id)homeVideoNode includeDetached:(BOOL)includeDetached;
 
 @end
 
@@ -1421,7 +1434,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.pinned = YES;
     self.pinnedHomeLeftScreen = NO;
     if (!self.pinnedHiddenLayers) self.pinnedHiddenLayers = [NSHashTable weakObjectsHashTable];
-    [self hidePinnedInlineLayer:inlineLayer];
+    [self hidePinnedInlineLayer:inlineLayer home:videoNode];
     [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
     ApolloLog(@"[PiP] Pinned takeover of player %p (inline layers hidden: %lu)",
               player, (unsigned long)self.pinnedHiddenLayers.count);
@@ -1441,23 +1454,25 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 }
 
 // Hide the node's own playerLayer plus any other layer drawing our player
-// inside the media node (or, without one, the video node's view).
+// inside the media node (or, without one, the video node's view). Every one is
+// recorded under videoNode, so a reused cell gets all of them back.
 - (void)hidePinnedLayersOfVideoNode:(id)videoNode richMediaNode:(id)richMediaNode {
-    [self hidePinnedInlineLayer:PiPInlinePlayerLayerForVideoNode(videoNode)];
+    [self hidePinnedInlineLayer:PiPInlinePlayerLayerForVideoNode(videoNode) home:videoNode];
     UIView *root = PiPViewForNode(richMediaNode) ?: PiPViewForNode(videoNode);
     if (!root) return;
     NSMutableArray<AVPlayerLayer *> *found = [NSMutableArray array];
     PiPCollectPlayerLayers(root.layer, self.player, found, 12);
     for (AVPlayerLayer *layer in found) {
         if (![self.pinnedHiddenLayers containsObject:layer]) {
-            ApolloLog(@"[PiP] Pinned: hiding extra player layer %p (super=%@, hidden=%d)",
-                      layer, NSStringFromClass([layer.superlayer class]), layer.hidden);
+            ApolloLog(@"[PiP] Hiding extra player layer %p under the card (pinned=%d, holding=%d, super=%@, hidden=%d)",
+                      layer, (int)self.pinned, (int)self.homeVisibleUnderCard,
+                      NSStringFromClass([layer.superlayer class]), layer.hidden);
         }
-        [self hidePinnedInlineLayer:layer];
+        [self hidePinnedInlineLayer:layer home:videoNode];
     }
 }
 
-- (void)hidePinnedInlineLayer:(AVPlayerLayer *)layer {
+- (void)hidePinnedInlineLayer:(AVPlayerLayer *)layer home:(id)homeVideoNode {
     if (!layer || layer == self.playerView.playerLayer) return;
     if (layer.player != self.player) return; // reused for another video
     // A hold over a visible home (toggle OFF) hides layers on a card that was
@@ -1465,6 +1480,42 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     if (!self.pinnedHiddenLayers) self.pinnedHiddenLayers = [NSHashTable weakObjectsHashTable];
     if (!layer.hidden || layer.opacity != 0.0f) PiPSetPinnedLayerSuppressed(layer, YES);
     [self.pinnedHiddenLayers addObject:layer];
+    if (!homeVideoNode) return;
+    if (!self.hiddenLayersByHome) {
+        self.hiddenLayersByHome = [[NSMapTable alloc]
+            initWithKeyOptions:(NSPointerFunctionsWeakMemory | NSPointerFunctionsObjectPointerPersonality)
+                  valueOptions:NSPointerFunctionsStrongMemory
+                      capacity:4];
+    }
+    NSHashTable<AVPlayerLayer *> *homeLayers = [self.hiddenLayersByHome objectForKey:homeVideoNode];
+    if (!homeLayers) {
+        homeLayers = [NSHashTable weakObjectsHashTable];
+        [self.hiddenLayersByHome setObject:homeLayers forKey:homeVideoNode];
+    }
+    [homeLayers addObject:layer];
+}
+
+// A layer that still draws the card's player stays hidden (unhiding it would
+// show the video twice); the rest come back. includeDetached also restores a
+// layer bound to no player: a reused cell does (its layers belong to the new
+// video now), an ended hold does not (a detached layer of a home that still
+// has the card's video can rebind to it when the cell comes back). Cheap when
+// nothing was hidden under this home, so the per-tick callers can run it.
+- (NSUInteger)restoreStaleLayersOfHome:(id)homeVideoNode includeDetached:(BOOL)includeDetached {
+    if (!homeVideoNode) return 0;
+    NSHashTable<AVPlayerLayer *> *homeLayers = [self.hiddenLayersByHome objectForKey:homeVideoNode];
+    if (!homeLayers) return 0;
+    NSUInteger restored = 0;
+    for (AVPlayerLayer *layer in homeLayers.allObjects) {
+        if (self.player && layer.player == self.player) continue;
+        if (!layer.player && !includeDetached) continue;
+        PiPSetPinnedLayerSuppressed(layer, NO);
+        [homeLayers removeObject:layer];
+        [self.pinnedHiddenLayers removeObject:layer];
+        restored++;
+    }
+    if (homeLayers.allObjects.count == 0) [self.hiddenLayersByHome removeObjectForKey:homeVideoNode];
+    return restored;
 }
 
 // Unhide every layer hidden under the card and drop the pin and the hold.
@@ -1478,6 +1529,8 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.heldHomeRichMediaNode = nil;
     self.heldHomeVideoNode = nil;
     self.heldHomeIsCommentsHeader = NO;
+    // Every per-home layer is also in pinnedHiddenLayers, unhidden below.
+    [self.hiddenLayersByHome removeAllObjects];
     // The table alone decides whether there is anything to unhide: a hold with
     // Return Video to Post OFF hides layers on a card that was never pinned.
     if (self.pinnedHiddenLayers.count == 0) return;
@@ -1528,9 +1581,15 @@ static BOOL sPiPSessionHandbackInProgress = NO;
                                             inCommentsHeader, isCardsOwnHomeNode)) {
         return NO;
     }
+    // The hold moves to another home: the previous one is unheld, so whatever
+    // was hidden there and no longer draws the card's player comes back.
+    id previousHeld = self.heldHomeVideoNode;
+    if (self.homeVisibleUnderCard && previousHeld && previousHeld != videoNode) {
+        [self restoreStaleLayersOfHome:previousHeld includeDetached:NO];
+    }
     [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
     // Log on a new hold only: visibility events arrive on every scroll tick.
-    BOOL newHold = !self.homeVisibleUnderCard || self.heldHomeVideoNode != videoNode
+    BOOL newHold = !self.homeVisibleUnderCard || previousHeld != videoNode
                 || self.heldHomeIsCommentsHeader != inCommentsHeader;
     self.homeVisibleUnderCard = YES;
     self.heldHomeRichMediaNode = richMediaNode;
@@ -1547,8 +1606,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 // The held home's owned video is no longer midpoint-visible (scrolled away, or
 // the screen went away). Only the held node clears the hold: another view of
 // the same player (a comments header leaving during a back-pop) must not clear
-// a hold over the feed cell. Its layers stay hidden: the card still has the
-// video, and -unpin or a reused cell unhides them.
+// a hold over the feed cell. Unholding restores every layer hidden under that
+// home that now draws another player; one still drawing the card's player, or
+// none, stays hidden (the cell may be half on screen, and the card still has
+// the video) until a reused cell or -unpin brings it back.
 - (void)noteHeldHomeOffscreenForVideoNode:(id)videoNode {
     if (!self.homeVisibleUnderCard) return;
     id held = self.heldHomeVideoNode;
@@ -1557,19 +1618,28 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.heldHomeRichMediaNode = nil;
     self.heldHomeVideoNode = nil;
     self.heldHomeIsCommentsHeader = NO;
-    ApolloLog(@"[PiP] Held home left the screen — no longer holding over it");
+    NSUInteger restored = [self restoreStaleLayersOfHome:videoNode includeDetached:NO];
+    ApolloLog(@"[PiP] Held home left the screen — no longer holding over it (stale layers restored=%lu)",
+              (unsigned long)restored);
 }
 
-// A hidden layer whose node now shows a different player (cell reuse) must
-// not stay hidden for the new video. Runs from both handlers' not-owned
-// branch, for pinned cards and holds alike.
+// Hidden layers whose node now shows a different player (cell reuse) must not
+// stay hidden for the new video: every layer hidden under that home comes
+// back, the node's own playerLayer and any extra one alike. Runs from both
+// handlers' not-owned branch, for pinned cards and holds alike, on every tick:
+// it returns at once when nothing is hidden.
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode {
-    if (self.pinnedHiddenLayers.count == 0) return;
-    AVPlayerLayer *layer = PiPInlinePlayerLayerForVideoNode(videoNode);
-    if (!layer || ![self.pinnedHiddenLayers containsObject:layer]) return;
-    if (layer.player == self.player) return;
-    PiPSetPinnedLayerSuppressed(layer, NO);
-    [self.pinnedHiddenLayers removeObject:layer];
+    if (!videoNode || self.pinnedHiddenLayers.count == 0) return;
+    AVPlayerLayer *ownLayer = PiPInlinePlayerLayerForVideoNode(videoNode);
+    if (ownLayer && self.player && ownLayer.player == self.player) return; // still the card's home
+    NSUInteger restored = [self restoreStaleLayersOfHome:videoNode includeDetached:YES];
+    // The node's own layer hidden without a recorded home (the fullscreen
+    // shared path passes the layer alone).
+    if (ownLayer && [self.pinnedHiddenLayers containsObject:ownLayer]) {
+        PiPSetPinnedLayerSuppressed(ownLayer, NO);
+        [self.pinnedHiddenLayers removeObject:ownLayer];
+        restored++;
+    }
     // That node was the held home: it shows another video now, so the card
     // no longer floats over its home.
     BOOL wasHeldHome = self.homeVisibleUnderCard && self.heldHomeVideoNode == videoNode;
@@ -1579,8 +1649,9 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         self.heldHomeVideoNode = nil;
         self.heldHomeIsCommentsHeader = NO;
     }
-    ApolloLog(@"[PiP] Reused cell no longer shows the card's player — unhiding its layer (pinned=%d heldHome=%d)",
-              (int)self.pinned, (int)wasHeldHome);
+    if (restored == 0 && !wasHeldHome) return;
+    ApolloLog(@"[PiP] Reused cell no longer shows the card's player — unhiding its layers (restored=%lu pinned=%d heldHome=%d)",
+              (unsigned long)restored, (int)self.pinned, (int)wasHeldHome);
 }
 
 // Whether the card's video is deliberately audible right now — not raw
@@ -4208,13 +4279,21 @@ static BOOL PiPHandleFeedVisibilityEvent(id cellNode, unsigned long long event) 
         // through interactive back-swipes — these events fire mid-gesture even
         // when the gesture is cancelled, mirroring the owned path's deferral
         // below.
-        if (controller.cardFromFullscreen && !controller.restoring && controller.link) {
+        // Return Video to Post OFF widens it to every card: the card stays up
+        // over its post (feed- and comments-origin alike), so a recreated
+        // player for that post in a feed cell would render (and could sound)
+        // alongside it. OFF never leaves two players: the stale card closes,
+        // as the ON back-pop closes it. No visibleCells walk: this tick only
+        // reads the cell it was given.
+        if ((controller.cardFromFullscreen || !sPiPReturnToPost)
+            && !controller.restoring && controller.link) {
             id cellLink = ApolloObjectIvar(richMediaNode, "link");
             BOOL sameLink = cellLink
                 && (cellLink == controller.link || [cellLink isEqual:controller.link]);
             if (sameLink && player && player.rate != 0
                 && !ApolloVideoUnmute_IsNavigatingBack()) {
-                ApolloLog(@"[PiP] Feed cell playing our post with a different player — closing card");
+                ApolloLog(@"[PiP] Feed cell playing our post with a different player %p — closing card (fullscreen=%d returnToPost=%d)",
+                          player, (int)controller.cardFromFullscreen, (int)sPiPReturnToPost);
                 [controller teardownKeepPlaying:NO];
             } else if (sameLink) {
                 // Playerless/paused at event time (async attach, or the mute
@@ -4341,10 +4420,20 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
     // closes the card. A pinned card whose home is still on screen returned
     // above. viewDidAppear:, not a visibility tick, so walking visibleCells is
     // safe here.
+    //
+    // One exception: OFF never leaves two players. A visible cell of the
+    // card's post with a RECREATED player (compact fresh player, or the shared
+    // layer released while comments were up) would render, and could sound,
+    // alongside the card once Apollo starts it. The ON back-pop closes the
+    // card in that case (its walk finds no cell with the card's player); OFF
+    // closes it too. teardownKeepPlaying:NO, not -closeTapped: a hold still
+    // recorded would make the close keep the stale player playing.
     if (controller.active && !sPiPReturnToPost) {
         if (controller.restoring) return;
         UITableView *holdTable = PiPFindFeedTableView(feedVC.view, 4);
         SEL holdNodeSelector = @selector(node);
+        id holdRichMediaNode = nil;
+        id holdVideoNode = nil;
         for (UITableViewCell *cell in holdTable.visibleCells) {
             if (![cell respondsToSelector:holdNodeSelector]) continue;
             id cellNode = ((id (*)(id, SEL))objc_msgSend)(cell, holdNodeSelector);
@@ -4352,14 +4441,33 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
             id videoNode = PiPVideoNodeFromRichMedia(richMediaNode);
             if (!videoNode) continue;
             AVPlayer *player = ApolloVideoUnmute_GetPlayerFromVideoNode(videoNode);
-            if (!player || player != controller.player
-                || !PiPIsVideoMidpointVisible(videoNode, cellNode)) {
+            if (!player) continue;
+            if (player != controller.player) {
+                id cellLink = controller.link ? ApolloObjectIvar(richMediaNode, "link") : nil;
+                BOOL sameLink = cellLink
+                    && (cellLink == controller.link || [cellLink isEqual:controller.link]);
+                if (sameLink) {
+                    ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our post's cell has a new player %p (card's %p) — closing the stale card, never two players",
+                              appearReason, player, controller.player);
+                    [controller teardownKeepPlaying:NO];
+                    return;
+                }
                 continue;
             }
-            BOOL held = [controller holdsVisibleHomeForVideoNode:videoNode richMediaNode:richMediaNode
-                                                inCommentsHeader:NO];
-            ApolloLog(@"[PiP] Feed appeared (%@) with our video visible, return-to-post off — %@, restore and dismissals skipped",
-                      appearReason, held ? @"card holds over it" : @"policy declined the hold (card stays)");
+            // Keep scanning after the first match: a later cell may hold the
+            // post's recreated player, which closes the card instead.
+            if (!holdVideoNode && PiPIsVideoMidpointVisible(videoNode, cellNode)) {
+                holdRichMediaNode = richMediaNode;
+                holdVideoNode = videoNode;
+            }
+        }
+        if (holdVideoNode) {
+            // The policy always holds here: toggle OFF, a feed cell, and
+            // inCommentsHeader:NO make ApolloPiPShouldHoldOverVisibleHome YES.
+            [controller holdsVisibleHomeForVideoNode:holdVideoNode richMediaNode:holdRichMediaNode
+                                    inCommentsHeader:NO];
+            ApolloLog(@"[PiP] Feed appeared (%@) with our video visible, return-to-post off — card holds over it, restore and dismissals skipped",
+                      appearReason);
             return;
         }
         ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our video's cell not on screen — card stays, dismissals skipped (nonShareable=%d)",
