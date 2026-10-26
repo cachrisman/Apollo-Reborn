@@ -118,7 +118,11 @@ static void ApolloYTPiPRaiseSession(void) {
     // something else to Playback. A category that was already Playback belongs
     // to whoever set it, and a failed setCategory changed nothing. A failed
     // setActive with a successful category still needs the restore.
-    sYTPiPCategoryChanged = nowPlayback && !error && ![before isEqualToString:AVAudioSessionCategoryPlayback];
+    // Sticky until the restore runs: PiP restored to fullscreen deliberately
+    // keeps Playback (and this flag), so re-entering PiP finds Playback already
+    // set, and that must not hand ownership away and leave Playback stuck.
+    sYTPiPCategoryChanged = sYTPiPCategoryChanged
+        || (nowPlayback && !error && ![before isEqualToString:AVAudioSessionCategoryPlayback]);
     ApolloLog(@"[YTPiP] audio session %@ -> %@ for PiP (setCategory error=%@, setActive error=%@, raised=%d, categoryChanged=%d)",
               before, session.category, error, activeError, (int)sYTPiPSessionRaised, (int)sYTPiPCategoryChanged);
 }
