@@ -265,6 +265,11 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
     // first. Done regardless of the setting, since it only ever acts on a
     // teardown we held earlier.
     ApolloYTPiPFlushHeld(YES, NO, @"new YouTube player — ending the previous PiP");
+    // The flush restores the session only when it ran a held teardown. A previous
+    // player that left with nothing held (e.g. restored to fullscreen, then
+    // dismissed) would otherwise keep Playback and the sticky ownership flag for
+    // this one. A no-op when the session was never raised.
+    ApolloYTPiPRestoreSession(@"new YouTube player");
 
     // A new player starts inline, whatever the setting: a stale mode from the
     // previous player must not survive turning the setting off.
