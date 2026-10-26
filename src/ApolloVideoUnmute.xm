@@ -2382,19 +2382,40 @@ BOOL ApolloVideoUnmute_IsPlayerPresentedFullscreen(AVPlayer *player) {
 // dropped first (our AVPlayer.setMuted: hook would veto the mute). It is not
 // the user's choice: no Remember memory, no user-muted mark. Never enumerates
 // visible cells (the claim can run inside a takeover from a visibility tick).
-static void SilenceAutoUnmutedPlayerForPiPClaim(void) {
-    AVPlayer *player = sAutoUnmutedPlayer;
+static void SilencePlayerForPiPClaim(AVPlayer *player, NSString *what) {
     if (!player || ApolloPiP_IsOwnedPlayer(player) || [player isMuted]) return;
     id richMediaNode = InlineRichMediaNodeForAudiblePlayer(player);
-    sAutoUnmutedPlayer = nil;
+    if (sAutoUnmutedPlayer == player) sAutoUnmutedPlayer = nil;  // our setMuted: hook would veto the mute
     [player setMuted:YES];
     if (richMediaNode) {
         SetVideoNodeMutedFlag(GetVideoNodeFromRichMediaNode(richMediaNode), YES);
         SyncMuteButtonIcon(richMediaNode, YES);
     }
-    ApolloLog(@"[PiP] Card took the sound - silenced the auto-unmuted video %p (%@)", player,
+    ApolloLog(@"[PiP] Card took the sound - silenced the %@ %p (%@)", what, player,
               richMediaNode == nil ? @"no tracked node"
               : ObjectsMatch(richMediaNode, sCommentsRichMediaNode) ? @"comments header" : @"feed video");
+}
+
+static void SilenceAutoUnmutedPlayerForPiPClaim(void) {
+    SilencePlayerForPiPClaim(sAutoUnmutedPlayer, @"auto-unmuted video");
+}
+
+// The card took the sound back (play on a card paused for another video, or
+// unmuting a card muted for one) from the video it had yielded to: a
+// fullscreen viewer's player or a comments header the user unmuted. Neither
+// is necessarily the feed holder or the auto-unmuted player, so the claim
+// alone may leave it audible. The feed holder itself is left to
+// ApolloVideoUnmute_PiPClaimedSound, which also marks it for restore on
+// release. Not the user's choice: no Remember memory, no user-muted mark.
+// Never enumerates visible cells.
+void ApolloVideoUnmute_SilenceYieldedPlayerForPiPClaim(AVPlayer *player) {
+    if (!player) return;
+    id feedVideoNode = sFeedAudibleVideoNode;
+    if (feedVideoNode && GetPlayerFromVideoNode(feedVideoNode) == player) {
+        ApolloLog(@"[PiP] Yielded-to video %p is the feed holder - the card's claim silences it", player);
+        return;
+    }
+    SilencePlayerForPiPClaim(player, @"video it had yielded to");
 }
 
 void ApolloVideoUnmute_PiPClaimedSound(void) {
