@@ -19,7 +19,8 @@ static void TestCardHoldsSound(void) {
 }
 
 // Pins every cell of mode (3) x request (3) x cardHoldsSound (2) = 18.
-// Close PiP is today's behaviour: Yield closed the card without checking its mute state.
+// Every mode is a no-op (Allow) when the card does not hold the sound; Close
+// PiP closes the card for every request kind only when it does.
 static void TestConflictTable(void) {
     typedef struct {
         ApolloPiPSoundConflict mode;
@@ -34,8 +35,8 @@ static void TestConflictTable(void) {
         { ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestAutomatic,  ApolloPiPConflictActionMuteCard,  ApolloPiPConflictActionAllow },
         { ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestManualTap,  ApolloPiPConflictActionMuteCard,  ApolloPiPConflictActionAllow },
         { ApolloPiPSoundConflictOtherTakesSound, ApolloPiPSoundRequestFullscreen, ApolloPiPConflictActionMuteCard,  ApolloPiPConflictActionAllow },
-        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestAutomatic,  ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionCloseCard },
-        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestManualTap,  ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionCloseCard },
+        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestAutomatic,  ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionAllow },
+        { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestManualTap,  ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionAllow },
         { ApolloPiPSoundConflictClosePiP,        ApolloPiPSoundRequestFullscreen, ApolloPiPConflictActionCloseCard, ApolloPiPConflictActionAllow },
     };
     for (size_t i = 0; i < sizeof(cells) / sizeof(cells[0]); i++) {

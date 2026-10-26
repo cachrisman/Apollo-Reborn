@@ -21,10 +21,10 @@ ApolloPiPConflictAction ApolloPiPConflictActionFor(ApolloPiPSoundConflict mode, 
             return cardHoldsSound ? ApolloPiPConflictActionMuteCard : ApolloPiPConflictActionAllow;
         case ApolloPiPSoundConflictClosePiP:
         default:
-            // Today's behaviour: Yield closed the card without checking its mute
-            // state. Only a fullscreen open is gated on the card holding sound.
-            if (request == ApolloPiPSoundRequestFullscreen && !cardHoldsSound) return ApolloPiPConflictActionAllow;
-            return ApolloPiPConflictActionCloseCard;
+            // The card closes only when it holds the sound, for every request
+            // kind (design doc: "This only applies while the card holds the
+            // sound"). A muted, paused or finished card stays up.
+            return cardHoldsSound ? ApolloPiPConflictActionCloseCard : ApolloPiPConflictActionAllow;
     }
 }
 
