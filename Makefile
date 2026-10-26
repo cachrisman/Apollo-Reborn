@@ -305,6 +305,7 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloVideoPlaybackSpeed.xm \
     $(SRC_DIR)/ApolloVideoHoldSpeed.xm \
     $(SRC_DIR)/ApolloYouTubeCaptions.xm \
+    $(SRC_DIR)/ApolloYouTubePiP.xm \
     $(SRC_DIR)/ApolloPictureInPicture.xm \
     $(SRC_DIR)/ApolloPiPPolicy.m \
     $(SRC_DIR)/ApolloScrollToTop.xm \
