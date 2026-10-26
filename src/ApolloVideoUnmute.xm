@@ -611,11 +611,27 @@ static CGRect PiPSoundBadgeFrame(id buttonNode, CALayer *hostLayer) {
 // safe inside a feed visibility tick. Showing puts the muted icon up first.
 // A button that isn't loaded or laid out yet is skipped: the next held-back
 // tick tries again.
+// The skip lines below can recur on every visibility tick of a held-back
+// video: log each reason once per node per hold, keyed on sPiPHoldBackSession
+// like the hold-back's own log line.
+static const void *kPiPSoundBadgeNoButtonLoggedKey = &kPiPSoundBadgeNoButtonLoggedKey;
+static const void *kPiPSoundBadgeNotLoadedLoggedKey = &kPiPSoundBadgeNotLoadedLoggedKey;
+static const void *kPiPSoundBadgeNotLaidOutLoggedKey = &kPiPSoundBadgeNotLaidOutLoggedKey;
+
+static BOOL PiPSoundBadgeSkipFirstThisHold(id richMediaNode, const void *key) {
+    NSNumber *loggedFor = objc_getAssociatedObject(richMediaNode, key);
+    if (loggedFor && loggedFor.unsignedIntegerValue == sPiPHoldBackSession) return NO;
+    objc_setAssociatedObject(richMediaNode, key, @(sPiPHoldBackSession), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YES;
+}
+
 static void SetPiPSoundBadge(id richMediaNode, BOOL shown) {
     if (!richMediaNode) return;
     if (![NSThread isMainThread]) {
-        ApolloLog(@"[PiP] Sound badge %@ skipped for %p: not on the main thread",
-                  shown ? @"show" : @"hide", richMediaNode);
+        // Hides arrive off the main thread from SyncMuteButtonIcon(…, NO)
+        // callers elsewhere (swipe fix, PiP module); a badge is only ever
+        // added on main, so there is nothing to report for them.
+        if (shown) ApolloLog(@"[PiP] Sound badge show skipped for %p: not on the main thread", richMediaNode);
         return;
     }
 
@@ -636,20 +652,30 @@ static void SetPiPSoundBadge(id richMediaNode, BOOL shown) {
         return;
     }
 
-    SyncMuteButtonIcon(richMediaNode, YES);
-
-    id buttonNode = GetIvarObject(richMediaNode, "muteUnmuteButtonNode");
+    // Silent lookup (GetIvarObject's own diagnostic would repeat every tick);
+    // a missing button is reported once per hold below. No button, no icon to
+    // sync either.
+    id buttonNode = ApolloObjectIvar(richMediaNode, "muteUnmuteButtonNode");
     if (!buttonNode) {
-        ApolloLog(@"[PiP] Sound badge skipped for %p: no mute button", richMediaNode);
+        if (PiPSoundBadgeSkipFirstThisHold(richMediaNode, kPiPSoundBadgeNoButtonLoggedKey)) {
+            ApolloLog(@"[PiP] Sound badge skipped for %p: no mute button", richMediaNode);
+        }
         return;
     }
+
+    SyncMuteButtonIcon(richMediaNode, YES);
+
     if (!NodeIsLoaded(buttonNode)) {
-        ApolloLog(@"[PiP] Sound badge skipped for %p: mute button not loaded yet, next tick retries", richMediaNode);
+        if (PiPSoundBadgeSkipFirstThisHold(richMediaNode, kPiPSoundBadgeNotLoadedLoggedKey)) {
+            ApolloLog(@"[PiP] Sound badge skipped for %p: mute button not loaded yet, next tick retries", richMediaNode);
+        }
         return;
     }
     CALayer *hostLayer = ((CALayer *(*)(id, SEL))objc_msgSend)(buttonNode, @selector(layer));
     if (!hostLayer || CGRectIsEmpty(hostLayer.bounds)) {
-        ApolloLog(@"[PiP] Sound badge skipped for %p: mute button not laid out yet, next tick retries", richMediaNode);
+        if (PiPSoundBadgeSkipFirstThisHold(richMediaNode, kPiPSoundBadgeNotLaidOutLoggedKey)) {
+            ApolloLog(@"[PiP] Sound badge skipped for %p: mute button not laid out yet, next tick retries", richMediaNode);
+        }
         return;
     }
     UIImage *image = PiPSoundBadgeImage();
@@ -665,14 +691,19 @@ static void SetPiPSoundBadge(id richMediaNode, BOOL shown) {
         badge.zPosition = 1000.0;  // above the icon subnode's layer
         objc_setAssociatedObject(buttonNode, kPiPSoundBadgeLayerKey, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+    if (!sPiPBadgedNodes) sPiPBadgedNodes = [NSHashTable weakObjectsHashTable];
+    [sPiPBadgedNodes addObject:richMediaNode];
+
+    // Steady state on every held-back tick: already up, same place.
+    CGRect frame = PiPSoundBadgeFrame(buttonNode, hostLayer);
+    if (alreadyShown && CGRectEqualToRect(badge.frame, frame)) return;
+
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
     if (!alreadyShown) [hostLayer addSublayer:badge];
-    badge.frame = PiPSoundBadgeFrame(buttonNode, hostLayer);
+    badge.frame = frame;
     [CATransaction commit];
 
-    if (!sPiPBadgedNodes) sPiPBadgedNodes = [NSHashTable weakObjectsHashTable];
-    [sPiPBadgedNodes addObject:richMediaNode];
     if (!alreadyShown) ApolloLog(@"[PiP] Sound badge shown on %p", richMediaNode);
 }
 
