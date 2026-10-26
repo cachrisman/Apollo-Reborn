@@ -730,6 +730,16 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // holding" report releases at once instead of waiting out the 0.3 s loop-end
 // debounce. Cleared by every claim and by the release it triggers.
 @property (nonatomic, assign) BOOL explicitSoundStop;
+// Bumped by every -noteExplicitSoundStop:; its 1 s expiry clears the mark only
+// while its token is still the newest, so a stale timer cannot clear a newer
+// mark.
+@property (nonatomic, assign) NSUInteger explicitStopToken;
+// The card lost its audio session (an interruption began, or media services
+// were lost). It does not hold the sound, whatever its player's rate and muted
+// read at that instant (-cardHoldsSound). Cleared by the user's play or unmute
+// on the card (which re-claims the session), by the interruption ending, and
+// by teardown.
+@property (nonatomic, assign) BOOL sessionLost;
 // YES when this card holds GIF content — silent inline content with no audio
 // track. Such a card must never claim the Playback session audibly (it would
 // interrupt the user's music for a silent GIF) nor block Apollo's Ambient
@@ -867,6 +877,9 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // The card went quiet for a non-transient reason (user mute or pause, session
 // interruption or loss): the release skips the loop-end debounce.
 - (void)noteExplicitSoundStop:(NSString *)why;
+// The card lost its audio session: mark it (-sessionLost) and release the
+// hold at once, independent of the player's rate/muted readings.
+- (void)noteSessionLost:(NSString *)why;
 // Pure read: is the card's video deliberately audible right now (unmuted, not
 // GIF content, not paused for another video, and either the card claimed the
 // session audibly or the session is exclusive Playback)? No side effects.
@@ -936,13 +949,22 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         // player's rate/muted state (immediately if it is already quiet).
         [center addObserverForName:AVAudioSessionInterruptionNotification object:nil
                              queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
+            ApolloPiPController *strongSelf = weakSelf;
+            if (!strongSelf) return;
             NSNumber *type = note.userInfo[AVAudioSessionInterruptionTypeKey];
-            if (type.unsignedIntegerValue != AVAudioSessionInterruptionTypeBegan) return;
-            [weakSelf noteExplicitSoundStop:@"audio session interrupted"];
+            if (type.unsignedIntegerValue == AVAudioSessionInterruptionTypeBegan) {
+                [strongSelf noteSessionLost:@"audio session interrupted"];
+            } else if (strongSelf.sessionLost) {
+                // Interruption over: the card may claim again, but only through
+                // its normal path (the user's play or unmute, or the player's
+                // next rate/muted change), not from this notification.
+                strongSelf.sessionLost = NO;
+                ApolloLog(@"[PiP] Audio session interruption ended — the card can claim the sound again on play or unmute");
+            }
         }];
         [center addObserverForName:AVAudioSessionMediaServicesWereLostNotification object:nil
                              queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
-            [weakSelf noteExplicitSoundStop:@"media services lost"];
+            [weakSelf noteSessionLost:@"media services lost"];
         }];
         [center addObserverForName:ApolloPictureInPictureChangedNotification object:nil
                              queue:[NSOperationQueue mainQueue] usingBlock:^(NSNotification *note) {
@@ -1574,6 +1596,8 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.viewerDecisionPending = NO;
     self.soundHeldWhenViewerOpened = NO;
     self.explicitSoundStop = NO;
+    ++self.explicitStopToken;
+    self.sessionLost = NO;
     self.yieldedToPlayer = nil;
     self.player = nil;
     self.playerItem = nil;
@@ -1670,6 +1694,9 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 // Playback session a native unmute claims (PiPPlayerIsDeliberatelyAudible).
 - (BOOL)cardHoldsSound {
     AVPlayer *player = self.player;
+    // A card that lost its session holds nothing, even if its player still
+    // reads playing and unmuted (-noteSessionLost:).
+    if (self.sessionLost) return NO;
     BOOL audible = player && !player.muted
         && (self.sessionClaimedAudibly || PiPPlayerIsDeliberatelyAudible(player));
     return ApolloPiPCardHoldsSound(self.active && !self.restoring,
@@ -1750,19 +1777,41 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     // Otherwise the muted/rate KVO that follows releases at once.
     [self noteSoundHoldingChanged];
     if (!self.explicitSoundStop) return;
-    // Still sounding (e.g. an interruption the player rode out): the mark
-    // must not linger and turn a later loop-end blip into an instant release.
+    // Still sounding (its mute or pause has not landed yet): the mark must not
+    // linger and turn a later loop-end blip into an instant release. Only the
+    // newest mark's timer may clear it.
     NSUInteger generation = self.generation;
+    NSUInteger stopToken = ++self.explicitStopToken;
     __weak __typeof(self) weakSelf = self;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         ApolloPiPController *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.generation != generation) return;
+        if (!strongSelf || strongSelf.generation != generation
+            || strongSelf.explicitStopToken != stopToken) {
+            return;
+        }
         if (strongSelf.explicitSoundStop) {
             ApolloLog(@"[PiP] Card kept its sound after the deliberate stop — back to the debounced release");
             strongSelf.explicitSoundStop = NO;
         }
     });
+}
+
+- (void)noteSessionLost:(NSString *)why {
+    if (!self.active) return;
+    // An audible card owns its session claim (as on the user's pause), so the
+    // user's play after the interruption re-raises Playback (-playPauseTapped).
+    if ([self cardIsDeliberatelyAudible]) self.sessionClaimedAudibly = YES;
+    self.sessionLost = YES;
+    // -cardHoldsSound now reads NO regardless of the player's rate/muted at
+    // this instant, so the explicit stop releases at once (no debounce, no
+    // expiry timer needed: the hold is already gone).
+    if (self.lastReportedHoldsSound) {
+        ApolloLog(@"[PiP] Card lost its audio session (%@) — releasing the sound now", why);
+        [self noteExplicitSoundStop:why];
+    } else {
+        ApolloLog(@"[PiP] Card lost its audio session (%@) — it was not holding the sound", why);
+    }
 }
 
 - (void)cancelAnimator {
@@ -2739,6 +2788,12 @@ static BOOL sPiPSessionHandbackInProgress = NO;
             ApolloLog(@"[PiP] Play on an audible card the user paused — re-claiming the Playback session");
             [self unmuteCardClaimingSessionAboutToPlay:YES];
         }
+        // The user's play is a fresh start after a lost session: the rate KVO
+        // that follows may claim the sound again through -cardHoldsSound.
+        if (self.sessionLost) {
+            self.sessionLost = NO;
+            ApolloLog(@"[PiP] Play after a lost audio session — the card can claim the sound again");
+        }
         [player play];
     }
     [self restartControlsTimer];
@@ -2781,8 +2836,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
                     mode:AVAudioSessionModeDefault options:0 error:nil];
     [session setActive:YES withOptions:0 error:nil];
     // Before the unmute, so the muted KVO's -noteSoundHoldingChanged already
-    // sees a deliberately audible card (see -cardHoldsSound).
+    // sees a deliberately audible card (see -cardHoldsSound). The session was
+    // just re-activated, so a lost-session mark no longer applies.
     self.sessionClaimedAudibly = YES;
+    self.sessionLost = NO;
     BOOL wasMuted = player.muted;
     [player setMuted:NO];
     if (self.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(self.richMediaNode, NO);
