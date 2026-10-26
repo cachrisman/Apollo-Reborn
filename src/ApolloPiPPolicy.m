@@ -1,0 +1,68 @@
+#import "ApolloPiPPolicy.h"
+
+// Design doc "Settings" > 1: the card holds the sound only while it is the
+// active card, unmuted, playing, and has an audio track worth protecting (GIFs
+// have none). A muted, paused or finished card lets the feed behave normally.
+BOOL ApolloPiPCardHoldsSound(BOOL active, BOOL muted, BOOL playing, BOOL gifContent) {
+    return active && !muted && playing && !gifContent;
+}
+
+// Design doc "Settings" > 1 and "Tapping the speaker on another video...".
+ApolloPiPConflictAction ApolloPiPConflictActionFor(ApolloPiPSoundConflict mode, ApolloPiPSoundRequest request, BOOL cardHoldsSound) {
+    switch (mode) {
+        case ApolloPiPSoundConflictKeepSound:
+            if (!cardHoldsSound) return ApolloPiPConflictActionAllow;
+            // Automatic unmutes are held back; a deliberate tap or fullscreen
+            // open takes the sound and the card pauses (play takes it back).
+            return request == ApolloPiPSoundRequestAutomatic ? ApolloPiPConflictActionHoldBack
+                                                             : ApolloPiPConflictActionPauseCard;
+        case ApolloPiPSoundConflictOtherTakesSound:
+            // The card keeps playing but gives up its sound, for every request kind.
+            return cardHoldsSound ? ApolloPiPConflictActionMuteCard : ApolloPiPConflictActionAllow;
+        case ApolloPiPSoundConflictClosePiP:
+        default:
+            // Today's behaviour: Yield closed the card without checking its mute
+            // state. Only a fullscreen open is gated on the card holding sound.
+            if (request == ApolloPiPSoundRequestFullscreen && !cardHoldsSound) return ApolloPiPConflictActionAllow;
+            return ApolloPiPConflictActionCloseCard;
+    }
+}
+
+// Design doc "Settings" > 2. GIFs have no sound and no mute button, so never.
+BOOL ApolloPiPShouldUnmuteOnOpen(ApolloPiPUnmuteOnOpen mode, BOOL explicitEntry, BOOL gifContent) {
+    if (gifContent) return NO;
+    switch (mode) {
+        case ApolloPiPUnmuteOnOpenAlways: return YES;
+        case ApolloPiPUnmuteOnOpenExplicitOnly: return explicitEntry;
+        case ApolloPiPUnmuteOnOpenNever:
+        default: return NO;
+    }
+}
+
+// Design doc "Remember: your taps count...": only feed-origin cards write the
+// feed memory; comments- and fullscreen-origin taps do not.
+BOOL ApolloPiPTapCountsTowardFeedRemember(ApolloPiPCardOrigin origin) {
+    return origin == ApolloPiPCardOriginFeed;
+}
+
+// Design doc "Closing the card": 2 Always -> unmuted, 1 Remember from Full
+// Screen -> copy the card's mute state, 0 Default (and anything else) -> muted.
+BOOL ApolloPiPHeaderMutedAfterCardClose(NSInteger unmuteCommentsMode, BOOL cardMuted) {
+    switch (unmuteCommentsMode) {
+        case 2: return NO;
+        case 1: return cardMuted;
+        case 0:
+        default: return YES;
+    }
+}
+
+// Design doc "Settings" > 1: stored 0/1 map to their case, anything else
+// (including negatives) falls back to the default, Close PiP.
+ApolloPiPSoundConflict ApolloPiPSoundConflictFromStored(NSInteger stored) {
+    return (stored == 0 || stored == 1) ? (ApolloPiPSoundConflict)stored : ApolloPiPSoundConflictClosePiP;
+}
+
+// Design doc "Settings" > 2: same shape, default is Never.
+ApolloPiPUnmuteOnOpen ApolloPiPUnmuteOnOpenFromStored(NSInteger stored) {
+    return (stored == 0 || stored == 1) ? (ApolloPiPUnmuteOnOpen)stored : ApolloPiPUnmuteOnOpenNever;
+}
