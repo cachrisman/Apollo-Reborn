@@ -427,6 +427,36 @@ static NSString *PiPCardOriginName(ApolloPiPCardOrigin origin) {
     return @"unknown";
 }
 
+// Log names for the "When Another Video Gets Sound" decision.
+static NSString *PiPSoundConflictName(ApolloPiPSoundConflict mode) {
+    switch (mode) {
+        case ApolloPiPSoundConflictKeepSound: return @"PiP Keeps Sound";
+        case ApolloPiPSoundConflictOtherTakesSound: return @"Other Video Takes Sound";
+        case ApolloPiPSoundConflictClosePiP: return @"Close PiP";
+    }
+    return @"unknown";
+}
+
+static NSString *PiPSoundRequestName(ApolloPiPSoundRequest request) {
+    switch (request) {
+        case ApolloPiPSoundRequestAutomatic: return @"automatic";
+        case ApolloPiPSoundRequestManualTap: return @"manual tap";
+        case ApolloPiPSoundRequestFullscreen: return @"fullscreen";
+    }
+    return @"unknown";
+}
+
+static NSString *PiPConflictActionName(ApolloPiPConflictAction action) {
+    switch (action) {
+        case ApolloPiPConflictActionAllow: return @"allow";
+        case ApolloPiPConflictActionHoldBack: return @"hold back";
+        case ApolloPiPConflictActionMuteCard: return @"mute card";
+        case ApolloPiPConflictActionPauseCard: return @"pause card";
+        case ApolloPiPConflictActionCloseCard: return @"close card";
+    }
+    return @"unknown";
+}
+
 // YES when the fullscreen pager sits over a comments screen: presenting VC →
 // tab bar's selected VC → navigation stack's top VC is a CommentsViewController.
 static BOOL PiPViewerPresentedOverComments(UIViewController *pager) {
@@ -674,6 +704,19 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // Bumped by every debounced release that -noteSoundHoldingChanged schedules;
 // a pending release acts only while its token is still the newest.
 @property (nonatomic, assign) NSUInteger releaseToken;
+// "When Another Video Gets Sound" = PiP Keeps Sound: a deliberate request
+// (a speaker tap on another video, or another video opened fullscreen) paused
+// the card and gave that video the sound. Play on the card takes it back
+// (-playPauseTapped). Cleared by teardown and by the card's mute button.
+@property (nonatomic, assign) BOOL pausedForOtherVideo;
+// A fullscreen viewer of a DIFFERENT post is opening (MediaPageViewController
+// viewWillAppear:). The conflict decision waits for the viewer's player
+// (MediaViewerController viewDidLayoutSubviews): a viewer that adopts the
+// card's own player is not "another video" (Review Focus 5).
+@property (nonatomic, assign) BOOL viewerDecisionPending;
+// -cardHoldsSound when that viewer started opening, before Apollo's
+// fullscreen unmute could mute the card through activeAudioPlayer.
+@property (nonatomic, assign) BOOL soundHeldWhenViewerOpened;
 
 // UI
 @property (nonatomic, strong) ApolloPiPWindow *window;
@@ -771,6 +814,12 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // Report a change of -cardHoldsSound to ApolloVideoUnmute (claim at once,
 // release debounced and re-checked; synchronous once the card is gone).
 - (void)noteSoundHoldingChanged;
+// The card's unmute: exclusive Playback session first, then unmute (shared by
+// the mute button and play-takes-the-sound-back).
+- (void)unmuteCardClaimingSession;
+// Safety net after muting a playing card: if anything (an interruption, mute
+// dance stragglers) pauses it ~150 ms later, resume it.
+- (void)resumeIfPausedShortlyAfterMute;
 - (BOOL)pinnedHoldsVisibleHomeForVideoNode:(id)videoNode;
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode;
 
@@ -1392,6 +1441,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.resumeOnForeground = NO;
     self.sessionClaimedAudibly = NO;
     self.cardIsGifContent = NO;
+    // Conflict state belongs to this card only.
+    self.pausedForOtherVideo = NO;
+    self.viewerDecisionPending = NO;
+    self.soundHeldWhenViewerOpened = NO;
     self.player = nil;
     self.playerItem = nil;
     self.link = nil;
@@ -2459,9 +2512,55 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         if ((!sPiPLoop && PiPPlayerStoppedAtEnd(player)) || PiPPlayerParkedAtExactEnd(player)) {
             [player seekToTime:kCMTimeZero toleranceBefore:kCMTimeZero toleranceAfter:kCMTimeZero];
         }
+        if (self.pausedForOtherVideo) {
+            // PiP Keeps Sound: another video took the sound and paused the
+            // card. Play takes it back — the card comes back audible, and the
+            // rate/muted KVO then reports the claim, which silences the feed.
+            self.pausedForOtherVideo = NO;
+            ApolloLog(@"[PiP] Play on a card paused for another video — taking the sound back");
+            [self unmuteCardClaimingSession];
+        }
         [player play];
     }
     [self restartControlsTimer];
+}
+
+- (void)unmuteCardClaimingSession {
+    AVPlayer *player = self.player;
+    if (!player) return;
+    // Session must be Playback + active first — Apollo's default Ambient
+    // silences AVPlayer audio even with muted == NO (mirrors the native unmute
+    // sub_100341894).
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    [session setCategory:AVAudioSessionCategoryPlayback
+                    mode:AVAudioSessionModeDefault options:0 error:nil];
+    [session setActive:YES withOptions:0 error:nil];
+    // Before the unmute, so the muted KVO's -noteSoundHoldingChanged already
+    // sees a deliberately audible card (see -cardHoldsSound).
+    self.sessionClaimedAudibly = YES;
+    BOOL wasMuted = player.muted;
+    [player setMuted:NO];
+    if (self.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(self.richMediaNode, NO);
+    // An already-unmuted player sends no muted KVO; the claimed session alone
+    // may have made it hold the sound.
+    if (!wasMuted) [self noteSoundHoldingChanged];
+}
+
+- (void)resumeIfPausedShortlyAfterMute {
+    NSUInteger generation = self.generation;
+    __weak __typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        ApolloPiPController *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.active || strongSelf.generation != generation) return;
+        // A deliberate pause since then (PiP Keeps Sound) must stick.
+        if (strongSelf.pausedForOtherVideo) return;
+        AVPlayer *current = strongSelf.player;
+        if (current && current.rate == 0) {
+            ApolloLog(@"[PiP] Player got paused ~150ms after mute — resuming");
+            [current play];
+        }
+    });
 }
 
 // Opens General → Media → Picture-in-Picture via the route registry. The card
@@ -2475,19 +2574,11 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 - (void)muteTapped {
     AVPlayer *player = self.player;
     if (!player) return;
+    // The user set the card's sound themselves: a pause for another video no
+    // longer decides what play does.
+    self.pausedForOtherVideo = NO;
     if (player.muted) {
-        // Unmute: session must be Playback + active first — Apollo's default
-        // Ambient silences AVPlayer audio even with muted == NO (mirrors the
-        // native unmute sub_100341894).
-        AVAudioSession *session = [AVAudioSession sharedInstance];
-        [session setCategory:AVAudioSessionCategoryPlayback
-                        mode:AVAudioSessionModeDefault options:0 error:nil];
-        [session setActive:YES withOptions:0 error:nil];
-        // Before the unmute, so the muted KVO's -noteSoundHoldingChanged
-        // already sees a deliberately audible card (see -cardHoldsSound).
-        self.sessionClaimedAudibly = YES;
-        [player setMuted:NO];
-        if (self.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(self.richMediaNode, NO);
+        [self unmuteCardClaimingSession];
     } else {
         BOOL wasPlaying = player.rate != 0;
         ApolloVideoUnmute_ClearProtectionIfPlayer(player);
@@ -2501,18 +2592,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         if (wasPlaying) {
             // Safety net: if anything (interruption, dance stragglers) paused
             // the player right after the mute, resume it.
-            NSUInteger generation = self.generation;
-            __weak __typeof(self) weakSelf = self;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                __typeof(self) strongSelf = weakSelf;
-                if (!strongSelf || !strongSelf.active || strongSelf.generation != generation) return;
-                AVPlayer *current = strongSelf.player;
-                if (current && current.rate == 0) {
-                    ApolloLog(@"[PiP] muteTapped: player got paused ~150ms after mute — resuming");
-                    [current play];
-                }
-            });
+            [self resumeIfPausedShortlyAfterMute];
         }
     }
     [self restartControlsTimer];
@@ -3399,22 +3479,83 @@ void ApolloPiP_NoteInlinePlayerMuted(AVPlayer *player) {
 }
 
 // Audio arbitration: a DIFFERENT video is about to play audibly (the user
-// unmuted a feed/comments video, or auto-unmute fired on entering another
-// post). The user has moved on to other content, so dismiss the PiP entirely
-// rather than leaving a now-muted card floating.
+// unmuted a feed/comments video, auto-unmute fired on entering another post,
+// or another video opened fullscreen). "When Another Video Gets Sound"
+// (ApolloPiPConflictActionFor) decides what the card does:
+//   - Allow: nothing to resolve (the card did not hold the sound).
+//   - HoldBack: PiP Keeps Sound + an automatic unmute. The callers already
+//     declined to unmute (UnmuteRichMediaNode's hold-back gate), so nothing
+//     to do here.
+//   - MuteCard: Other Video Takes Sound — the card keeps playing, muted.
+//   - PauseCard: PiP Keeps Sound + a deliberate request — the card pauses and
+//     stays; play on it takes the sound back (-playPauseTapped).
+//   - CloseCard: Close PiP (today's behaviour) — dismiss the card entirely.
 //
-// Deliberately does NOT gate on owned.muted: when the new video is unmuted via
-// Apollo's native handler, VideoSharingManager.setActiveAudioPlayer
-// (sub_1005e6124) has ALREADY muted the previous active audio player — our
-// PiP's player — by the time we run (we're called after %orig). Bailing on
-// owned.muted there would leave the card floating muted, the exact symptom
-// being fixed. Same content (the PiP's own video / its shared inline
-// counterpart) is the same AVPlayer object and never matches.
-void ApolloPiP_YieldAudioToPlayer(AVPlayer *newAudiblePlayer) {
+// cardHeldSound is the caller's reading of "the card holds the sound", taken
+// BEFORE the request could change it: Apollo's native unmute
+// (VideoSharingManager.setActiveAudioPlayer, sub_1005e6124) has ALREADY muted
+// our player by the time the mute-button hook calls this after %orig, so a
+// reading taken here would say the card never had the sound (Review Focus 2).
+// The close path likewise does not gate on owned.muted, for the same reason.
+// Same content (the PiP's own video / its shared inline counterpart) is the
+// same AVPlayer object and never matches.
+void ApolloPiP_YieldAudioToPlayer(AVPlayer *newAudiblePlayer, ApolloPiPSoundRequest request, BOOL cardHeldSound) {
     ApolloPiPController *controller = sPiPSharedController;
     if (!controller || !controller.active || controller.restoring) return;
     AVPlayer *owned = controller.player;
     if (!owned || owned == newAudiblePlayer) return;
+
+    ApolloPiPSoundConflict mode = ApolloPiPSoundConflictFromStored(sPiPSoundConflict);
+    ApolloPiPConflictAction action = ApolloPiPConflictActionFor(mode, request, cardHeldSound);
+    ApolloLog(@"[PiP] Another video gets sound (%p): mode=%@, request=%@, cardHeldSound=%d → %@",
+              newAudiblePlayer, PiPSoundConflictName(mode), PiPSoundRequestName(request),
+              (int)cardHeldSound, PiPConflictActionName(action));
+
+    switch (action) {
+        case ApolloPiPConflictActionAllow:
+        case ApolloPiPConflictActionHoldBack:
+            return;
+
+        case ApolloPiPConflictActionMuteCard: {
+            // The card keeps playing, muted. Our own AVPlayer.setMuted: hook
+            // blocks mutes on a protected player; drop that protection first.
+            BOOL wasMuted = owned.muted;
+            BOOL wasPlaying = owned.rate != 0;
+            ApolloVideoUnmute_ClearProtectionIfPlayer(owned);
+            [owned setMuted:YES];
+            if (controller.richMediaNode) ApolloVideoUnmute_SyncMuteButtonIcon(controller.richMediaNode, YES);
+            // The other video owns the Playback session now: never hand it
+            // back to Ambient from here, and don't let a later close of this
+            // (muted) card do it either — that would silence the other video.
+            // The card's mute button re-claims it if the user unmutes.
+            controller.sessionClaimedAudibly = NO;
+            // Same safety net as the card's mute button: a pause that lands
+            // right after the mute (interruption, dance stragglers) is undone.
+            if (wasPlaying) [controller resumeIfPausedShortlyAfterMute];
+            // Already muted (the native unmute did it): no muted KVO will
+            // fire, so report that the card no longer holds the sound here.
+            if (wasMuted) [controller noteSoundHoldingChanged];
+            ApolloLog(@"[PiP] Card keeps playing, muted — the other video has the sound");
+            return;
+        }
+
+        case ApolloPiPConflictActionPauseCard: {
+            BOOL wasPlaying = owned.rate != 0;
+            [owned pause];
+            controller.pausedForOtherVideo = YES;
+            // The other video owns the Playback session now; a later close of
+            // this card must not hand it back to Ambient. Play on the card
+            // re-claims it (-unmuteCardClaimingSession).
+            controller.sessionClaimedAudibly = NO;
+            // Already paused: no rate KVO will fire, so report the change here.
+            if (!wasPlaying) [controller noteSoundHoldingChanged];
+            ApolloLog(@"[PiP] Card paused and stays up — the other video has the sound; play on the card takes it back");
+            return;
+        }
+
+        case ApolloPiPConflictActionCloseCard:
+            break;
+    }
 
     ApolloLog(@"[PiP] Different video unmuted — dismissing PiP");
     // Clear sessionClaimedAudibly FIRST so the teardown does NOT downgrade the
@@ -4132,6 +4273,24 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
             [controller teardownKeepPlaying:NO];
         }
     }
+    // "When Another Video Gets Sound" for a fullscreen viewer of a different
+    // post (armed by MediaPageViewController viewWillAppear:). Decided only now
+    // that the viewer's player is known: a viewer that adopted the card's own
+    // player (a nil-link card's own video) is not another video, and pausing
+    // it here would open fullscreen stopped (Review Focus 5). The branches
+    // above run first, so an adopted or same-content card is already gone
+    // (teardown clears the flag) and never reaches the decision.
+    if (controller.viewerDecisionPending) {
+        controller.viewerDecisionPending = NO;
+        if (controller.active && fullscreenPlayer != controller.player) {
+            ApolloLog(@"[PiP] Fullscreen viewer of another video has its player %p (card held the sound when it opened: %d)",
+                      fullscreenPlayer, (int)controller.soundHeldWhenViewerOpened);
+            ApolloPiP_YieldAudioToPlayer(fullscreenPlayer, ApolloPiPSoundRequestFullscreen,
+                                         controller.soundHeldWhenViewerOpened);
+        } else {
+            ApolloLog(@"[PiP] Fullscreen viewer adopted the card's player — no sound decision");
+        }
+    }
     // Fullscreen creates its own (dormant) AVPictureInPictureController on the
     // shared layer — retire our inline one to avoid two controllers on it.
     if (fullscreenPlayer == controller.inlineNativePlayer) {
@@ -4153,8 +4312,42 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
     PiPRefreshFullscreenPiPButton(self);
 }
 
+// "When Another Video Gets Sound": a fullscreen viewer of a DIFFERENT post is
+// another video getting the sound (operator's decision; design doc, "Tapping
+// the speaker on another video..."). Record whether the card holds the sound
+// now, before the viewer's player exists and Apollo's fullscreen unmute
+// (VideoSharingManager.activeAudioPlayer) can mute the card; the decision
+// itself waits for MediaViewerController viewDidLayoutSubviews, where the
+// viewer's player is known. Apollo's fullscreen unmute is left alone.
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    ApolloPiPController *controller = sPiPSharedController;
+    if (!controller || !controller.active || controller.restoring) return;
+    // The fullscreen→PiP button's own dismissal round trip, not a new viewer.
+    if (sFSPiPPending) return;
+    // Missing ivar → nil, never a crash (ApolloObjectIvar, not MSHookIvar).
+    id pageLink = ApolloObjectIvar(self, "link");
+    if (!pageLink) {
+        ApolloLog(@"[PiP] Fullscreen viewer opening, but its link can't be read — no sound decision");
+        return;
+    }
+    id cardLink = controller.link;
+    if (cardLink && (pageLink == cardLink || [pageLink isEqual:cardLink])) return;  // the card's own post
+    controller.soundHeldWhenViewerOpened = [controller cardHoldsSound];
+    controller.viewerDecisionPending = YES;
+    ApolloLog(@"[PiP] Fullscreen viewer of another post opening (card holds the sound: %d) — deciding once its player is known",
+              (int)controller.soundHeldWhenViewerOpened);
+}
+
 - (void)viewDidDisappear:(BOOL)animated {
     %orig; // native force-mute + mute dance scheduling happen in here
+    // An image page never produces a player: drop an undecided fullscreen
+    // decision with its viewer, so it can't act on a later one.
+    ApolloPiPController *controller = sPiPSharedController;
+    if (controller.viewerDecisionPending) {
+        ApolloLog(@"[PiP] Fullscreen viewer closed before its player was known — dropping the sound decision");
+        controller.viewerDecisionPending = NO;
+    }
     PiPResolveFullscreenPiPRequest();
 }
 
