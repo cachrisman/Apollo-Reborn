@@ -150,9 +150,11 @@ static NSUInteger ApolloYTPiPFlushHeld(BOOL run, BOOL decidedOnly, NSString *rea
 // silent switch then mutes it). Vetoed only while we have raised the session
 // and the video is in PiP; the restore clears sYTPiPSessionRaised first.
 BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
-    if (!sYTPiPSessionRaised || ![sYTPiPMode isEqualToString:@"picture-in-picture"]) return NO;
-    ApolloLog(@"[YTPiP] audio session downgrade vetoed while YouTube is in PiP");
-    return YES;
+    // Deliberately silent: the caller evaluates this before it looks at the
+    // category, so it runs for non-downgrades too (including our own re-raise
+    // to Playback). ApolloVideoUnmute's existing "Blocking setCategory:Ambient"
+    // logs mark the actual vetoes.
+    return sYTPiPSessionRaised && [sYTPiPMode isEqualToString:@"picture-in-picture"];
 }
 
 #pragma mark - Message handler
@@ -267,26 +269,26 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
     // more than once per PiP session: the FIRST entry per controller is kept
     // (the spike's device-proven behaviour) and later ones are dropped, so the
     // teardown runs exactly once.
-    id existing = nil;
-    id existingKey = nil;
+    ApolloYTPiPHeldTeardown *registeredEntry = nil;
     {
         __strong id controllerNow = weakController;
-        existingKey = controllerNow;
-        existing = controllerNow ? [sYTPiPHeld objectForKey:controllerNow] : nil;
-        if (controllerNow && !existing) {
-            ApolloYTPiPHeldTeardown *entry = [ApolloYTPiPHeldTeardown new];
-            entry.block = teardown;
-            [sYTPiPHeld setObject:entry forKey:controllerNow];
-            ApolloLog(@"[YTPiP] teardown registered, deciding in %.1fs (object=%@ %p)", kYTPiPModeSettleDelay,
-                      NSStringFromClass([notificationObject class]), notificationObject);
-        } else if (existing) {
+        if (!controllerNow) {
+            ApolloLog(@"[YTPiP] windowBecameHidden ignored: controller already gone");
+            return;
+        }
+        if ([sYTPiPHeld objectForKey:controllerNow]) {
+            // A dropped duplicate schedules no settle decision of its own: the
+            // first entry's settle covers it, and a stale one could otherwise
+            // act on a later entry for the same controller.
             ApolloLog(@"[YTPiP] duplicate windowBecameHidden dropped; keeping the first teardown (object=%@ %p)",
                       NSStringFromClass([notificationObject class]), notificationObject);
+            return;
         }
-    }
-    if (!existingKey) {
-        ApolloLog(@"[YTPiP] windowBecameHidden ignored: controller already gone");
-        return;
+        registeredEntry = [ApolloYTPiPHeldTeardown new];
+        registeredEntry.block = teardown;
+        [sYTPiPHeld setObject:registeredEntry forKey:controllerNow];
+        ApolloLog(@"[YTPiP] teardown registered, deciding in %.1fs (object=%@ %p)", kYTPiPModeSettleDelay,
+                  NSStringFromClass([notificationObject class]), notificationObject);
     }
 
     // WebKit's presentation-mode event may arrive after the window hides, so
@@ -299,8 +301,14 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
             ApolloLog(@"[YTPiP] settle decision skipped: controller already gone");
             return;
         }
-        ApolloYTPiPHeldTeardown *entry = [sYTPiPHeld objectForKey:controller];
-        if (!entry) return;  // already flushed (new player, or PiP ended)
+        // Act only on the entry this notification registered. If it was flushed
+        // meanwhile (new player, PiP ended or restored) and the controller has
+        // since registered a different one, that one belongs to its own settle.
+        ApolloYTPiPHeldTeardown *entry = registeredEntry;
+        if ([sYTPiPHeld objectForKey:controller] != entry) {
+            ApolloLog(@"[YTPiP] settle decision skipped: its teardown was already flushed or replaced");
+            return;
+        }
         if ([sYTPiPMode isEqualToString:@"picture-in-picture"]) {
             entry.decided = YES;
             ApolloLog(@"[YTPiP] video is in PiP — holding Apollo's teardown until PiP closes");
