@@ -92,6 +92,7 @@ static void TestShouldHoldOverVisibleHome(void) {
     CHECK(!ApolloPiPShouldHoldOverVisibleHome(YES, NO, NO, YES), "return-to-post, pinned home gone: returns, does not hold");
     CHECK(!ApolloPiPShouldHoldOverVisibleHome(YES, NO, YES, YES), "return-to-post, comments header, own home node: does not hold");
     CHECK(ApolloPiPShouldHoldOverVisibleHome(NO, NO, NO, NO), "no return-to-post, not a comments header: holds");
+    CHECK(ApolloPiPShouldHoldOverVisibleHome(NO, NO, NO, YES), "no return-to-post, feed cell that is the card's own node: holds");
     CHECK(ApolloPiPShouldHoldOverVisibleHome(NO, NO, YES, YES), "no return-to-post, comments header but the card's own home node: holds");
     CHECK(!ApolloPiPShouldHoldOverVisibleHome(NO, NO, YES, NO), "no return-to-post, comments header of another node: does not hold");
     CHECK(!ApolloPiPShouldHoldOverVisibleHome(NO, YES, YES, NO), "pinned, new header, OFF: returns");

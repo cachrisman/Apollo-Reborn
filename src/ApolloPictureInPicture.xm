@@ -862,13 +862,34 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // teardownKeepPlaying:) unpins and unhides it.
 @property (nonatomic, assign) BOOL pinned;
 @property (nonatomic, assign) BOOL pinnedHomeLeftScreen;
+// Every inline layer hidden under the card, by a pinned takeover or by a hold
+// over a visible home (-holdsVisibleHomeForVideoNode:...). Created on first
+// use; -unpin unhides and empties it.
 @property (nonatomic, strong) NSHashTable<AVPlayerLayer *> *pinnedHiddenLayers; // weak members
+// Design doc "Settings" > 3, Return Video to Post When Scrolled Back: YES while
+// the card holds over a visible home (pinned, or the toggle is OFF), with that
+// home's inline layers hidden so Apollo's poster shows. Set by each visible
+// event that holds, cleared by the owning handler's offscreen branch, by a
+// reused home cell, and by -unpin. A hold is not a hand-back: the card keeps
+// the player and its sound state. -closeTapped reads it: closing over a held
+// home hands the video back to it still playing.
+@property (nonatomic, assign) BOOL homeVisibleUnderCard;
+// Where that hold is: the home's nodes (weak; a reused or freed cell must not
+// be kept alive) and whether it is a comments header rather than a feed cell.
+// Closing over a held feed home uses the feed's close routing whatever the
+// card's origin (a comments-origin card held over its feed cell after a
+// back-pop goes back to the feed, not to its popped header).
+@property (nonatomic, weak) id heldHomeRichMediaNode;
+@property (nonatomic, weak) id heldHomeVideoNode;
+@property (nonatomic, assign) BOOL heldHomeIsCommentsHeader;
 
 - (void)pinnedTakeOverFromCell:(id)cellNode richMediaNode:(id)richMediaNode
                      videoNode:(id)videoNode player:(AVPlayer *)player
                    inlineLayer:(AVPlayerLayer *)inlineLayer
                         origin:(ApolloPiPCardOrigin)origin;
 - (void)notePinnedHomeOffscreen;
+// The held home (homeVisibleUnderCard) is no longer visible: clear the hold.
+- (void)noteHeldHomeOffscreenForVideoNode:(id)videoNode;
 // Design doc, "Settings" > 1: active, unmuted, playing and not GIF content.
 - (BOOL)cardHoldsSound;
 // Report a change of -cardHoldsSound to ApolloVideoUnmute (claim at once,
@@ -899,7 +920,11 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // Safety net after muting a playing card: if anything (an interruption, mute
 // dance stragglers) pauses it ~150 ms later, resume it.
 - (void)resumeIfPausedShortlyAfterMute;
-- (BOOL)pinnedHoldsVisibleHomeForVideoNode:(id)videoNode;
+// YES when the card stays up over this visible home video (policy:
+// ApolloPiPShouldHoldOverVisibleHome); hides the home's layers and records the
+// hold. NO means the caller hands the video back.
+- (BOOL)holdsVisibleHomeForVideoNode:(id)videoNode richMediaNode:(id)richMediaNode
+                    inCommentsHeader:(BOOL)inCommentsHeader;
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode;
 
 @end
@@ -1067,9 +1092,15 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         }
 
         if (PiPIsVideoMidpointVisible(videoNode, cellNode)) {
-            // A pinned card floats over its visible home until that home has
-            // left the screen once (explicit entry — see `pinned`).
-            if ([self pinnedHoldsVisibleHomeForVideoNode:videoNode]) return YES;
+            // Hold over the visible home: a pinned card until its home has left
+            // the screen once (explicit entry — see `pinned`), or any card while
+            // Return Video to Post is OFF — but only the card's own header. A
+            // different header showing the card's player (the user tapped into
+            // the post's comments) is not held: the video moves into it below.
+            if ([self holdsVisibleHomeForVideoNode:videoNode richMediaNode:richMediaNode
+                                  inCommentsHeader:YES]) {
+                return YES;
+            }
             // The video's inline home is back on screen — hand back. Apollo's
             // %orig runs after we return NO; its [player play] is harmless.
             // The header adopts the card's sound state first, while the player
@@ -1081,6 +1112,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
             return NO;
         }
         [self notePinnedHomeOffscreen];
+        [self noteHeldHomeOffscreenForVideoNode:videoNode];
         return YES; // still scrolled away: suppress Apollo's pause
     }
 
@@ -1428,17 +1460,31 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 - (void)hidePinnedInlineLayer:(AVPlayerLayer *)layer {
     if (!layer || layer == self.playerView.playerLayer) return;
     if (layer.player != self.player) return; // reused for another video
+    // A hold over a visible home (toggle OFF) hides layers on a card that was
+    // never pinned, so the table may not exist yet.
+    if (!self.pinnedHiddenLayers) self.pinnedHiddenLayers = [NSHashTable weakObjectsHashTable];
     if (!layer.hidden || layer.opacity != 0.0f) PiPSetPinnedLayerSuppressed(layer, YES);
     [self.pinnedHiddenLayers addObject:layer];
 }
 
+// Unhide every layer hidden under the card and drop the pin and the hold.
+// Every exit path runs it (-restoreInline, -teardownKeepPlaying:).
 - (void)unpin {
-    if (!self.pinned && self.pinnedHiddenLayers.count == 0) return;
+    BOOL wasPinned = self.pinned;
+    BOOL wasHolding = self.homeVisibleUnderCard;
     self.pinned = NO;
     self.pinnedHomeLeftScreen = NO;
+    self.homeVisibleUnderCard = NO;
+    self.heldHomeRichMediaNode = nil;
+    self.heldHomeVideoNode = nil;
+    self.heldHomeIsCommentsHeader = NO;
+    // The table alone decides whether there is anything to unhide: a hold with
+    // Return Video to Post OFF hides layers on a card that was never pinned.
+    if (self.pinnedHiddenLayers.count == 0) return;
     for (AVPlayerLayer *layer in self.pinnedHiddenLayers.allObjects) PiPSetPinnedLayerSuppressed(layer, NO);
     [self.pinnedHiddenLayers removeAllObjects];
-    ApolloLog(@"[PiP] Unpinned — inline layers visible again");
+    ApolloLog(@"[PiP] Unpinned — inline layers visible again (pinned=%d holding=%d)",
+              (int)wasPinned, (int)wasHolding);
 }
 
 // The pinned card's home scrolled off screen: from now on a visible home means
@@ -1452,17 +1498,71 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     ApolloLog(@"[PiP] Pinned card's home left the screen — scroll-back will restore inline");
 }
 
-// YES while a pinned card must keep floating over its still-visible home. Re-
-// hides the node's layer each time: ASVideoNode can build a fresh playerLayer
-// when the cell re-enters the display range.
-- (BOOL)pinnedHoldsVisibleHomeForVideoNode:(id)videoNode {
-    if (!self.pinned || self.pinnedHomeLeftScreen) return NO;
-    [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:self.richMediaNode];
+// Design doc "Settings" > 3, Return Video to Post When Scrolled Back. YES while
+// the card must keep floating over this visible home video (a feed cell, or a
+// comments header when inCommentsHeader): a pinned card until its home has
+// left the screen once, and any card while the toggle is OFF — except a
+// comments header that is not the card's own home node, which always takes
+// the video (tapping into comments moves it into the header with either
+// setting). On YES the home's inline layers are hidden (Apollo's poster shows,
+// the video never draws twice) and the hold is recorded for -closeTapped.
+// Re-hides on every visible event: ASVideoNode can build a fresh playerLayer
+// when the cell re-enters the display range. NO: the caller hands back.
+//
+// No observer for the toggle: the policy reads sPiPReturnToPost on every
+// visible event, so turning it ON mid-hold makes the next event for the held
+// home hand the video back (Review Focus 5); turning it OFF makes the next one
+// hold.
+- (BOOL)holdsVisibleHomeForVideoNode:(id)videoNode richMediaNode:(id)richMediaNode
+                    inCommentsHeader:(BOOL)inCommentsHeader {
+    BOOL pinnedHomeStillOnScreen = self.pinned && !self.pinnedHomeLeftScreen;
+    // The card's own home node. A shared player pinned from the fullscreen
+    // button has no node of its own (it was adopted, not taken from a cell):
+    // the comments header it was pinned over is its home, so for a
+    // comments-origin card without a node any header showing its player
+    // counts as its own. A feed-origin one without a node still gives the
+    // video to a header (the user tapped into comments).
+    BOOL isCardsOwnHomeNode = self.videoNode ? (videoNode == self.videoNode)
+                                             : (self.cardOrigin == ApolloPiPCardOriginComments);
+    if (!ApolloPiPShouldHoldOverVisibleHome(sPiPReturnToPost, pinnedHomeStillOnScreen,
+                                            inCommentsHeader, isCardsOwnHomeNode)) {
+        return NO;
+    }
+    [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
+    // Log on a new hold only: visibility events arrive on every scroll tick.
+    BOOL newHold = !self.homeVisibleUnderCard || self.heldHomeVideoNode != videoNode
+                || self.heldHomeIsCommentsHeader != inCommentsHeader;
+    self.homeVisibleUnderCard = YES;
+    self.heldHomeRichMediaNode = richMediaNode;
+    self.heldHomeVideoNode = videoNode;
+    self.heldHomeIsCommentsHeader = inCommentsHeader;
+    if (newHold) {
+        ApolloLog(@"[PiP] holding over visible home (returnToPost=%d pinned=%d header=%d own=%d, layers hidden=%lu)",
+                  (int)sPiPReturnToPost, (int)pinnedHomeStillOnScreen, (int)inCommentsHeader,
+                  (int)isCardsOwnHomeNode, (unsigned long)self.pinnedHiddenLayers.count);
+    }
     return YES;
 }
 
+// The held home's owned video is no longer midpoint-visible (scrolled away, or
+// the screen went away). Only the held node clears the hold: another view of
+// the same player (a comments header leaving during a back-pop) must not clear
+// a hold over the feed cell. Its layers stay hidden: the card still has the
+// video, and -unpin or a reused cell unhides them.
+- (void)noteHeldHomeOffscreenForVideoNode:(id)videoNode {
+    if (!self.homeVisibleUnderCard) return;
+    id held = self.heldHomeVideoNode;
+    if (held && held != videoNode) return;
+    self.homeVisibleUnderCard = NO;
+    self.heldHomeRichMediaNode = nil;
+    self.heldHomeVideoNode = nil;
+    self.heldHomeIsCommentsHeader = NO;
+    ApolloLog(@"[PiP] Held home left the screen — no longer holding over it");
+}
+
 // A hidden layer whose node now shows a different player (cell reuse) must
-// not stay hidden for the new video.
+// not stay hidden for the new video. Runs from both handlers' not-owned
+// branch, for pinned cards and holds alike.
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode {
     if (self.pinnedHiddenLayers.count == 0) return;
     AVPlayerLayer *layer = PiPInlinePlayerLayerForVideoNode(videoNode);
@@ -1470,7 +1570,17 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     if (layer.player == self.player) return;
     PiPSetPinnedLayerSuppressed(layer, NO);
     [self.pinnedHiddenLayers removeObject:layer];
-    ApolloLog(@"[PiP] Reused cell no longer shows the pinned player — unhiding its layer");
+    // That node was the held home: it shows another video now, so the card
+    // no longer floats over its home.
+    BOOL wasHeldHome = self.homeVisibleUnderCard && self.heldHomeVideoNode == videoNode;
+    if (wasHeldHome) {
+        self.homeVisibleUnderCard = NO;
+        self.heldHomeRichMediaNode = nil;
+        self.heldHomeVideoNode = nil;
+        self.heldHomeIsCommentsHeader = NO;
+    }
+    ApolloLog(@"[PiP] Reused cell no longer shows the card's player — unhiding its layer (pinned=%d heldHome=%d)",
+              (int)self.pinned, (int)wasHeldHome);
 }
 
 // Whether the card's video is deliberately audible right now — not raw
@@ -1667,7 +1777,11 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         // or the feed's sound here would mute or re-protect the viewer's player.
         ApolloLog(@"[PiP] Card handed its video to another owner (origin=%@) — no close sound routing",
                   PiPCardOriginName(origin));
-    } else if (wasActive && origin == ApolloPiPCardOriginComments && !handingBack && !wasGifContent) {
+    } else if (wasActive && origin == ApolloPiPCardOriginComments && !handingBack && !wasGifContent
+               && !closedOverFeedHome) {
+        // (A comments-origin card closed over a held feed home — a back-pop
+        // with Return Video to Post OFF — went back to the feed: the feed
+        // branch below applies, not its popped header.)
         if (closingForOtherVideo) {
             ApolloLog(@"[PiP] Comments-origin card closed for another video's sound — its header stays muted");
         } else {
@@ -2990,22 +3104,40 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 
 - (void)closeTapped {
     if (self.restoring) return;
-    // A pinned card whose home never left the screen is closed over that very
-    // home: hand the video back playing (as feed autoplay would) instead of
-    // leaving a paused, muted video in a visible cell.
-    BOOL keepPlaying = self.pinned && !self.pinnedHomeLeftScreen;
+    // A card closed over its visible home (a pinned card whose home never left
+    // the screen, or a hold with Return Video to Post OFF) is closed over that
+    // very home: hand the video back playing (as feed autoplay would) instead
+    // of leaving a paused, muted video in a visible cell. The teardown's
+    // -unpin unhides the home's layers.
+    BOOL pinnedOverHome = self.pinned && !self.pinnedHomeLeftScreen;
+    BOOL keepPlaying = pinnedOverHome || self.homeVisibleUnderCard;
+    // Which home the video goes back to. A hold recorded it; a pinned card
+    // with no visible event since its takeover is over the home it was pinned
+    // from, which its origin names.
+    BOOL heldOverFeed = self.homeVisibleUnderCard && !self.heldHomeIsCommentsHeader;
+    BOOL overFeedHome = self.homeVisibleUnderCard ? heldOverFeed
+                                                  : (self.cardOrigin != ApolloPiPCardOriginComments);
     // Closing over a still-visible feed home: the video goes back to its cell
     // playing, but muted — the card's sound does not carry over. The card's
     // release then re-applies "Unmute Videos in Feed" to the visible feed on
     // the next turn, which is what decides whether it (or another feed video)
     // gets the sound. Muted at the tap, so the sound stops with the close.
-    // A comments-origin card is left as it is: its teardown applies
+    // This holds for a comments-origin card held over its feed cell too (a
+    // back-pop with the toggle OFF): the video goes back to the feed. A card
+    // over its comments header is left as it is: its teardown applies
     // "Unmute Videos in Comments" to the header instead.
-    if (keepPlaying && self.cardOrigin != ApolloPiPCardOriginComments && self.player) {
-        ApolloLog(@"[PiP] Closing over the visible feed home (origin=%@) — muting the handed-back video, the feed's setting decides its sound",
-                  PiPCardOriginName(self.cardOrigin));
-        ApolloVideoUnmute_FeedVideoClosedOverFromPiP(self.richMediaNode, self.videoNode, self.player);
+    if (keepPlaying && overFeedHome && self.player) {
+        // The held cell's nodes when a hold recorded them (nil once freed:
+        // the unmute side falls back to the player's tracked inline node).
+        id homeRichMediaNode = heldOverFeed ? self.heldHomeRichMediaNode : self.richMediaNode;
+        id homeVideoNode = heldOverFeed ? self.heldHomeVideoNode : self.videoNode;
+        ApolloLog(@"[PiP] Closing over the visible feed home (origin=%@, pinned=%d, held=%d) — muting the handed-back video, the feed's setting decides its sound",
+                  PiPCardOriginName(self.cardOrigin), (int)pinnedOverHome, (int)self.homeVisibleUnderCard);
+        ApolloVideoUnmute_FeedVideoClosedOverFromPiP(homeRichMediaNode, homeVideoNode, self.player);
         self.closedOverFeedHome = YES;
+    } else if (keepPlaying) {
+        ApolloLog(@"[PiP] Closing over the visible comments header (origin=%@, pinned=%d, held=%d) — header sound per Unmute Videos in Comments",
+                  PiPCardOriginName(self.cardOrigin), (int)pinnedOverHome, (int)self.homeVisibleUnderCard);
     }
     if (!self.cardRevealed) {
         [self teardownKeepPlaying:keepPlaying];
@@ -4098,9 +4230,14 @@ static BOOL PiPHandleFeedVisibilityEvent(id cellNode, unsigned long long event) 
     }
 
     if (PiPIsVideoMidpointVisible(videoNode, cellNode)) {
-        // Pinned (explicit entry): keep floating over the visible home until
-        // it has left the screen once; suppress the feed's play/pause meanwhile.
-        if ([controller pinnedHoldsVisibleHomeForVideoNode:videoNode]) return YES;
+        // Hold over the visible home: pinned (explicit entry) until the home
+        // has left the screen once, or any card while Return Video to Post is
+        // OFF; suppress the feed's play/pause meanwhile. Before the back-swipe
+        // check below, so a held card also holds mid-back-swipe.
+        if ([controller holdsVisibleHomeForVideoNode:videoNode richMediaNode:richMediaNode
+                                    inCommentsHeader:NO]) {
+            return YES;
+        }
         // The video's feed cell is on screen — never double-display; hand back.
         // EXCEPT mid back-swipe: the feed slides in behind comments and fires this
         // before the pop commits, so restoring here tears the card down early (and
@@ -4121,6 +4258,7 @@ static BOOL PiPHandleFeedVisibilityEvent(id cellNode, unsigned long long event) 
         return NO; // %orig's [player play] is harmless
     }
     [controller notePinnedHomeOffscreen];
+    [controller noteHeldHomeOffscreenForVideoNode:videoNode];
     return YES; // suppress the feed handler's pause of our player
 }
 
@@ -4194,6 +4332,40 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
     BOOL backPop = coveredByPush ? coveredByPush.boolValue : YES;
     NSString *appearReason = !coveredByPush ? @"unknown (treated as back-pop)"
         : backPop ? @"back-pop" : @"modal dismissal or tab switch";
+
+    // Return Video to Post OFF (design doc "Settings" > 3): the walk never
+    // restores the video. With the card's cell visible the card holds over it
+    // (poster inline, card keeps playing); without it the card stays up as it
+    // is. The non-shareable dismissal and the not-on-screen dismissal below
+    // are skipped too (Review Focus 3): with the toggle OFF only the user
+    // closes the card. A pinned card whose home is still on screen returned
+    // above. viewDidAppear:, not a visibility tick, so walking visibleCells is
+    // safe here.
+    if (controller.active && !sPiPReturnToPost) {
+        if (controller.restoring) return;
+        UITableView *holdTable = PiPFindFeedTableView(feedVC.view, 4);
+        SEL holdNodeSelector = @selector(node);
+        for (UITableViewCell *cell in holdTable.visibleCells) {
+            if (![cell respondsToSelector:holdNodeSelector]) continue;
+            id cellNode = ((id (*)(id, SEL))objc_msgSend)(cell, holdNodeSelector);
+            id richMediaNode = PiPRichMediaNodeFromCell(cellNode);
+            id videoNode = PiPVideoNodeFromRichMedia(richMediaNode);
+            if (!videoNode) continue;
+            AVPlayer *player = ApolloVideoUnmute_GetPlayerFromVideoNode(videoNode);
+            if (!player || player != controller.player
+                || !PiPIsVideoMidpointVisible(videoNode, cellNode)) {
+                continue;
+            }
+            BOOL held = [controller holdsVisibleHomeForVideoNode:videoNode richMediaNode:richMediaNode
+                                                inCommentsHeader:NO];
+            ApolloLog(@"[PiP] Feed appeared (%@) with our video visible, return-to-post off — %@, restore and dismissals skipped",
+                      appearReason, held ? @"card holds over it" : @"policy declined the hold (card stays)");
+            return;
+        }
+        ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our video's cell not on screen — card stays, dismissals skipped (nonShareable=%d)",
+                  appearReason, (int)controller.ownedNonShareable);
+        return;
+    }
 
     // A non-shareable (compact-mode) card's video is never reclaimed into a feed
     // cell — the compact feed shows a thumbnail, not the shared player — so on a
