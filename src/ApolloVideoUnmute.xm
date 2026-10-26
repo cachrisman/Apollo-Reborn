@@ -160,13 +160,18 @@ static __weak id sSilencedForViewer = nil;
 //     hand it the sound straight back; the release lifts that mark, since the
 //     card muted them, not the user.
 //   - sPiPHeldFeedTableView: the feed table whose videos were silenced or held
-//     back, for the release to clear the badges and re-apply the feed's policy.
+//     back, for the release to re-apply the feed's policy.
 //   - sPiPHoldBackSession: bumped on every claim, so each held-back video logs
 //     once per hold rather than on every scroll tick.
+//   - sPiPBadgedNodes: every rich media node whose mute button carries the PiP
+//     badge (weak, main thread only). The release clears all of them, so a
+//     badge on a video that scrolled off screen, or that sits in another
+//     table, goes too — not only the ones a visible-cell walk would find.
 static NSHashTable<AVPlayer *> *sPiPSilencedFeedPlayers = nil;
 static __weak UITableView *sPiPHeldFeedTableView = nil;
 static NSUInteger sPiPHoldBackSession = 0;
 static const void *kPiPHoldBackLoggedKey = &kPiPHoldBackLoggedKey;
+static NSHashTable *sPiPBadgedNodes = nil;
 
 // =============================================================================
 // MARK: - Helpers
@@ -174,6 +179,8 @@ static const void *kPiPHoldBackLoggedKey = &kPiPHoldBackLoggedKey;
 
 static AVPlayer *GetPlayerFromVideoNode(id videoNode);
 static void SyncMuteButtonIcon(id richMediaNode, BOOL isMuted);
+static void SetPiPSoundBadge(id richMediaNode, BOOL shown);
+static BOOL FeedVideoMutedByUser(AVPlayer *player);
 
 // ApolloObjectIvar plus a diagnostic when the ivar is missing (an Apollo
 // layout change). Use ApolloObjectIvar directly where absence is expected.
@@ -437,6 +444,10 @@ static BOOL SkipUnmuteIfOffScreen(id richMediaNode, NSString *what) {
 //   Muted:   "small-mute"   (0xea prefix, 10 chars)
 //   Unmuted: "small-unmute" (0xec prefix, 12 chars)
 static void SyncMuteButtonIcon(id richMediaNode, BOOL isMuted) {
+    // The PiP badge only ever sits beside the muted icon: a video that is
+    // audible again is not being held silent by the card.
+    if (!isMuted) SetPiPSoundBadge(richMediaNode, NO);
+
     id muteButtonNode = GetIvarObject(richMediaNode, "muteUnmuteButtonNode");
     if (!muteButtonNode) return;
 
@@ -514,13 +525,176 @@ static void ActivatePlaybackAudioSession(void) {
     if (error) ApolloLogError(@"[VideoUnmute] setActive:YES error: %@", error);
 }
 
-// Feed mute-button indicator (design doc, "Feed mute-button indicator"): a
-// small PiP badge on a feed video's mute button while it is silent because the
-// card holds the sound. Stub until the badge itself lands; callers already mark
-// and clear it at the right moments.
+// Feed mute-button indicator (design doc, "Feed mute-button indicator",
+// variant A): a small PiP badge on a feed video's mute button while it is
+// silent because the card holds the sound (PiP Keeps Sound). It tells the user
+// why the video is silent; tapping the speaker still takes the sound.
+//
+// The badge is a plain CALayer on the mute button node's layer, kept on the
+// button node with an associated object so repeated calls are idempotent.
+// Its frame is set when it is shown, never from a layout hook (layout-driving
+// writes from layoutSubviews can loop during rotation): every show re-sets it,
+// so a resized button is corrected on the next held-back tick.
+static const void *kPiPSoundBadgeLayerKey = &kPiPSoundBadgeLayerKey;
+static const CGFloat kPiPSoundBadgeDiameter = 16.0;
+static const CGFloat kPiPSoundBadgeSymbolPointSize = 9.0;
+
+static BOOL NodeIsLoaded(id node) {
+    return [node respondsToSelector:@selector(isNodeLoaded)]
+        && ((BOOL (*)(id, SEL))objc_msgSend)(node, @selector(isNodeLoaded));
+}
+
+// The badge artwork: SF Symbol pip.fill in white on a dark circle. Both colors
+// are static (not dynamic providers), so it looks the same in light and dark
+// mode and needs no trait resolution before its CGImage is taken. Rendered
+// once, at the screen scale (main thread only, like every caller). nil when the
+// symbol is unavailable.
+static UIImage *PiPSoundBadgeImage(void) {
+    static UIImage *sImage = nil;
+    static BOOL sAttempted = NO;
+    if (sAttempted) return sImage;
+    sAttempted = YES;
+
+    UIImageSymbolConfiguration *config =
+        [UIImageSymbolConfiguration configurationWithPointSize:kPiPSoundBadgeSymbolPointSize
+                                                        weight:UIImageSymbolWeightSemibold];
+    UIImage *symbol = [[UIImage systemImageNamed:@"pip.fill" withConfiguration:config]
+        imageWithTintColor:[UIColor whiteColor] renderingMode:UIImageRenderingModeAlwaysOriginal];
+    if (!symbol) {
+        ApolloLog(@"[PiP] Sound badge: SF Symbol pip.fill is unavailable, the badge stays off");
+        return nil;
+    }
+
+    CGFloat diameter = kPiPSoundBadgeDiameter;
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat preferredFormat];
+    format.opaque = NO;
+    UIGraphicsImageRenderer *renderer =
+        [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(diameter, diameter) format:format];
+    sImage = [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        [[UIColor colorWithWhite:0.0 alpha:0.7] setFill];
+        [[UIBezierPath bezierPathWithOvalInRect:CGRectMake(0.0, 0.0, diameter, diameter)] fill];
+        CGSize size = symbol.size;
+        [symbol drawInRect:CGRectMake((diameter - size.width) / 2.0, (diameter - size.height) / 2.0,
+                                      size.width, size.height)];
+    }];
+    return sImage;
+}
+
+// Where the badge goes in the button's layer: centred on the top trailing
+// corner of the mute icon (the button's own bounds if the icon isn't loaded),
+// pulled inside the button when the button clips its contents.
+static CGRect PiPSoundBadgeFrame(id buttonNode, CALayer *hostLayer) {
+    CGRect host = hostLayer.bounds;
+    CGRect anchor = host;
+    id iconNode = ApolloObjectIvar(buttonNode, "icon");
+    if (iconNode && NodeIsLoaded(iconNode)) {
+        CALayer *iconLayer = ((CALayer *(*)(id, SEL))objc_msgSend)(iconNode, @selector(layer));
+        if (iconLayer) {
+            CGRect iconRect = [hostLayer convertRect:iconLayer.bounds fromLayer:iconLayer];
+            if (!CGRectIsEmpty(iconRect)) anchor = iconRect;
+        }
+    }
+    BOOL rightToLeft = [UIApplication sharedApplication].userInterfaceLayoutDirection
+        == UIUserInterfaceLayoutDirectionRightToLeft;
+    CGFloat diameter = kPiPSoundBadgeDiameter;
+    CGFloat x = (rightToLeft ? CGRectGetMinX(anchor) : CGRectGetMaxX(anchor)) - diameter / 2.0;
+    CGFloat y = CGRectGetMinY(anchor) - diameter / 2.0;
+    if (hostLayer.masksToBounds) {
+        x = MAX(CGRectGetMinX(host), MIN(x, CGRectGetMaxX(host) - diameter));
+        y = MAX(CGRectGetMinY(host), MIN(y, CGRectGetMaxY(host) - diameter));
+    }
+    return CGRectMake(x, y, diameter, diameter);
+}
+
+// Shows or removes the badge on a rich media node's mute button. Main thread
+// only; touches only this node's own button (never -visibleCells), so it is
+// safe inside a feed visibility tick. Showing puts the muted icon up first.
+// A button that isn't loaded or laid out yet is skipped: the next held-back
+// tick tries again.
 static void SetPiPSoundBadge(id richMediaNode, BOOL shown) {
-    (void)richMediaNode;
-    (void)shown;
+    if (!richMediaNode) return;
+    if (![NSThread isMainThread]) {
+        ApolloLog(@"[PiP] Sound badge %@ skipped for %p: not on the main thread",
+                  shown ? @"show" : @"hide", richMediaNode);
+        return;
+    }
+
+    if (!shown) {
+        // Every badged node is in the table, so this is the cheap common case
+        // (every cell leaving the screen, every unmuted icon sync).
+        if (![sPiPBadgedNodes containsObject:richMediaNode]) return;
+        [sPiPBadgedNodes removeObject:richMediaNode];
+        id buttonNode = ApolloObjectIvar(richMediaNode, "muteUnmuteButtonNode");
+        CALayer *badge = buttonNode ? objc_getAssociatedObject(buttonNode, kPiPSoundBadgeLayerKey) : nil;
+        if (!badge) return;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        [badge removeFromSuperlayer];
+        [CATransaction commit];
+        objc_setAssociatedObject(buttonNode, kPiPSoundBadgeLayerKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ApolloLog(@"[PiP] Sound badge hidden on %p", richMediaNode);
+        return;
+    }
+
+    SyncMuteButtonIcon(richMediaNode, YES);
+
+    id buttonNode = GetIvarObject(richMediaNode, "muteUnmuteButtonNode");
+    if (!buttonNode) {
+        ApolloLog(@"[PiP] Sound badge skipped for %p: no mute button", richMediaNode);
+        return;
+    }
+    if (!NodeIsLoaded(buttonNode)) {
+        ApolloLog(@"[PiP] Sound badge skipped for %p: mute button not loaded yet, next tick retries", richMediaNode);
+        return;
+    }
+    CALayer *hostLayer = ((CALayer *(*)(id, SEL))objc_msgSend)(buttonNode, @selector(layer));
+    if (!hostLayer || CGRectIsEmpty(hostLayer.bounds)) {
+        ApolloLog(@"[PiP] Sound badge skipped for %p: mute button not laid out yet, next tick retries", richMediaNode);
+        return;
+    }
+    UIImage *image = PiPSoundBadgeImage();
+    if (!image) return;
+
+    CALayer *badge = objc_getAssociatedObject(buttonNode, kPiPSoundBadgeLayerKey);
+    BOOL alreadyShown = badge && badge.superlayer == hostLayer;
+    if (!badge) {
+        badge = [CALayer layer];
+        badge.contents = (__bridge id)image.CGImage;
+        badge.contentsScale = image.scale;
+        badge.contentsGravity = kCAGravityResizeAspect;
+        badge.zPosition = 1000.0;  // above the icon subnode's layer
+        objc_setAssociatedObject(buttonNode, kPiPSoundBadgeLayerKey, badge, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!alreadyShown) [hostLayer addSublayer:badge];
+    badge.frame = PiPSoundBadgeFrame(buttonNode, hostLayer);
+    [CATransaction commit];
+
+    if (!sPiPBadgedNodes) sPiPBadgedNodes = [NSHashTable weakObjectsHashTable];
+    [sPiPBadgedNodes addObject:richMediaNode];
+    if (!alreadyShown) ApolloLog(@"[PiP] Sound badge shown on %p", richMediaNode);
+}
+
+// The card released the sound: remove every badge, on screen or not, in any
+// table. Always on the next main-queue turn, because the release can run
+// inside a feed visibility tick. Kept when, by then, a card holds the sound
+// again and is holding the feed back (PiP Keeps Sound): those badges are
+// right again, and its ticks keep them current.
+static void ScheduleClearPiPSoundBadges(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSArray *badged = sPiPBadgedNodes.allObjects;
+        if (badged.count == 0) return;
+        if (ApolloPiP_HoldsBackAutomaticUnmute()) {
+            ApolloLog(@"[PiP] Sound badges kept (%lu): a card holds the sound again and holds the feed back",
+                      (unsigned long)badged.count);
+            return;
+        }
+        for (id node in badged) SetPiPSoundBadge(node, NO);
+        [sPiPBadgedNodes removeAllObjects];
+        ApolloLog(@"[PiP] Sound badges cleared (%lu) - the card no longer holds the sound",
+                  (unsigned long)badged.count);
+    });
 }
 
 // The table view a node's loaded view sits in (ASTableView is a UITableView),
@@ -540,10 +714,16 @@ static UITableView *TableViewContainingNode(id node) {
 // A feed video that would have been made audible is held back because the
 // card holds the sound (PiP Keeps Sound): remember its table for the release,
 // badge its mute button, and log once per video per hold.
+//
+// The badge is for videos the card is holding silent. A video the user muted
+// themselves (its button's mark, unless the card's claim set that mark) is
+// silent by their choice, and one that is somehow audible isn't silent at all:
+// neither gets it.
 static void HoldBackFeedUnmuteForPiP(id richMediaNode, AVPlayer *player, NSString *reason) {
     UITableView *table = TableViewContainingNode(richMediaNode);
     if (table) sPiPHeldFeedTableView = table;
-    SetPiPSoundBadge(richMediaNode, YES);
+    BOOL mutedByUser = FeedVideoMutedByUser(player) && ![sPiPSilencedFeedPlayers containsObject:player];
+    SetPiPSoundBadge(richMediaNode, [player isMuted] && !mutedByUser);
     NSNumber *loggedFor = objc_getAssociatedObject(richMediaNode, kPiPHoldBackLoggedKey);
     if (loggedFor && loggedFor.unsignedIntegerValue == sPiPHoldBackSession) return;
     objc_setAssociatedObject(richMediaNode, kPiPHoldBackLoggedKey, @(sPiPHoldBackSession),
@@ -1110,6 +1290,10 @@ static void HandleFeedCellVisibilityEvent(id cellNode, unsigned long long event,
         // "Stays muted while on screen": coming back is a fresh start.
         ForgetFeedVideoMutedByUser(richMediaNode);
         ForgetFeedVideoMutedByUser(crosspostNode);
+        // Same for the PiP badge: if the card still holds the sound when the
+        // cell comes back, its first held-back tick puts the badge back.
+        SetPiPSoundBadge(richMediaNode, NO);
+        SetPiPSoundBadge(crosspostNode, NO);
         return;
     }
 
@@ -1606,6 +1790,8 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
         // The user's own choice now owns this player's mark: the PiP card's
         // release must not clear it (it only clears the marks the card set).
         [sPiPSilencedFeedPlayers removeObject:playerForResume];
+        // Nor is the video's silence the card's doing any more: no badge.
+        SetPiPSoundBadge(self, NO);
         if (wasMutedBeforeTap) {
             // They just unmuted this one: it becomes the single audible feed
             // video, so a previously auto-unmuted video must go quiet.
@@ -2385,6 +2571,10 @@ void ApolloVideoUnmute_PiPClaimedSound(void) {
         if (!sPiPSilencedFeedPlayers) sPiPSilencedFeedPlayers = [NSHashTable weakObjectsHashTable];
         [sPiPSilencedFeedPlayers addObject:player];
         ApolloLog(@"[VideoUnmute] PiP card took the sound - feed silenced (muted %p)", player);
+        // Under PiP Keeps Sound the card now holds this video silent: badge it
+        // straight away rather than on its next tick (a still feed sends none).
+        // One node, no visible-cell walk, so safe even inside a tick.
+        if (ApolloPiP_HoldsBackAutomaticUnmute()) SetPiPSoundBadge(node, YES);
     }
     sFeedAudibleRichMediaNode = nil;
     sFeedAudibleVideoNode = nil;
@@ -2412,6 +2602,9 @@ void ApolloVideoUnmute_PiPReleasedSound(void) {
         cleared++;
     }
     [sPiPSilencedFeedPlayers removeAllObjects];
+    // Badges come off on the next turn, held table or not: they are tracked
+    // per node, including nodes off screen or in another table.
+    ScheduleClearPiPSoundBadges();
 
     if (!table) {
         ApolloLog(@"[VideoUnmute] PiP released the sound - no feed table was held back, nothing to re-apply (cleared %lu mark(s))",
@@ -2429,14 +2622,8 @@ void ApolloVideoUnmute_PiPReleasedSound(void) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - the held feed is gone");
             return;
         }
-        // Badges first, so they clear even when the re-apply bails below —
-        // unless a new card already holds the sound and is holding this same
-        // feed back again (its ticks re-mark them anyway).
-        if (!(ApolloPiP_CardHoldsSound() && sPiPHeldFeedTableView == strongTable)) {
-            EnumerateVisibleRichMediaNodes(strongTable, ^(id richMediaNode) {
-                SetPiPSoundBadge(richMediaNode, NO);
-            });
-        }
+        // Badges were cleared by ScheduleClearPiPSoundBadges, queued ahead of
+        // this block.
         if (sPresentedMediaPageVC != nil) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - fullscreen viewer is up, the feed re-applies after dismissal");
             return;
