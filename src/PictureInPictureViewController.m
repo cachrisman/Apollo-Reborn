@@ -14,7 +14,7 @@ NSString *const ApolloPictureInPictureChangedNotification = @"ApolloPictureInPic
 //
 // Sections, in order (the form model has no section IDs; these names are the
 // ones other code refers to in comments):
-//   miniplayer "In-App PiP":          pipEnabled, startPosition, startHidden
+//   miniplayer "In-App PiP":          pipEnabled, returnToPost, startPosition, startHidden
 //   sound      "In-App PiP Sound":    soundConflict, unmuteOnOpen
 //   controls   "In-App PiP Controls": skipButtons, skipSeconds, progressBar
 //   system     "System PiP":          nativeEnabled
@@ -161,6 +161,14 @@ static NSArray<NSString *> *PiPUnmuteOnOpenTitles(void) {
                       enabled:nil
                        action:@selector(miniPlayerChanged:)];
 
+    ApolloSettingsRow *returnToPost =
+        [self switchRowWithID:@"returnToPost"
+                        title:@"Return Video to Post When Scrolled Back"
+                  description:@"When off, the miniplayer keeps playing until you close it."
+                         isOn:^BOOL { return sPiPReturnToPost; }
+                      enabled:inAppEnabled
+                       action:@selector(returnToPostChanged:)];
+
     ApolloSettingsRow *startPosition =
         [self valueRowWithID:@"startPosition"
                        title:@"Default Position"
@@ -265,7 +273,7 @@ static NSArray<NSString *> *PiPUnmuteOnOpenTitles(void) {
     return @[
         [ApolloSettingsSection sectionWithTitle:@"In-App PiP"
                                          footer:nil
-                                           rows:@[ pipEnabled, startPosition, startHidden ]],
+                                           rows:@[ pipEnabled, returnToPost, startPosition, startHidden ]],
         // sound: placed by order, right after the miniplayer section.
         [ApolloSettingsSection sectionWithTitle:@"In-App PiP Sound"
                                          footer:@"Applies to the in-app miniplayer only."
@@ -430,11 +438,17 @@ static void PiPSetSheetActionIcon(UIAlertAction *action, NSArray<NSString *> *sy
     // Refresh dependent enabled-states: every other in-app row, plus the
     // Global Options rows. The toggle row itself is not reloaded (that would
     // interrupt the switch animation); reloadRowWithID: skips hidden rows.
-    for (NSString *rowID in @[ @"startPosition", @"startHidden", @"soundConflict", @"unmuteOnOpen",
+    for (NSString *rowID in @[ @"returnToPost", @"startPosition", @"startHidden", @"soundConflict", @"unmuteOnOpen",
                                @"skipButtons", @"skipSeconds",
                                @"progressBar", @"activation", @"loop" ]) {
         [self reloadRowWithID:rowID];
     }
+}
+
+- (void)returnToPostChanged:(UISwitch *)sw {
+    sPiPReturnToPost = sw.on;
+    [[NSUserDefaults standardUserDefaults] setBool:sw.on forKey:UDKeyPictureInPictureReturnToPost];
+    [self postChange];
 }
 
 - (void)startHiddenChanged:(UISwitch *)sw {
