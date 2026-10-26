@@ -70,6 +70,14 @@ static NSMapTable<id, ApolloYTPiPHeldTeardown *> *sYTPiPHeld;
 // restore Ambient if we changed it.
 static BOOL sYTPiPSessionRaised = NO;
 
+// The YouTube web view built most recently; presentation-mode reports from any
+// other view are stale. Weak, so it clears when that view goes away.
+static __weak WKWebView *sYTPiPCurrentWebView;
+
+// Present in kYTPiPScript's source; lets a reused content controller be checked
+// for an existing copy. Keep the two in step.
+static NSString *const kYTPiPScriptMarker = @"window.__apolloYTPiP = true;";
+
 static NSString *const kYTPiPScript = @""
 "(function () {"
 "  if (window.__apolloYTPiP) { return; }"
@@ -168,6 +176,12 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
       didReceiveScriptMessage:(WKScriptMessage *)message {
     NSString *body = [message.body isKindOfClass:[NSString class]] ? message.body : nil;
     if (![body hasPrefix:@"mode:"]) return;
+    // Only the current YouTube web view speaks for the player: a stale report
+    // from an older view must not run a later video's teardown.
+    if (message.webView != sYTPiPCurrentWebView) {
+        ApolloLog(@"[YTPiP] ignoring %@ from a web view that is not the current YouTube player", body);
+        return;
+    }
     NSString *mode = [body substringFromIndex:5];
     if (mode.length > 40) mode = [mode substringToIndex:40];
     if ([mode isEqualToString:sYTPiPMode]) return;
@@ -211,7 +225,15 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
     // teardown we held earlier.
     ApolloYTPiPFlushHeld(YES, NO, @"new YouTube player — ending the previous PiP");
 
-    if (!sPiPNativeEnabled) return %orig;
+    // A new player starts inline, whatever the setting: a stale mode from the
+    // previous player must not survive turning the setting off.
+    sYTPiPMode = @"inline";
+
+    if (!sPiPNativeEnabled) {
+        WKWebView *plain = %orig;
+        sYTPiPCurrentWebView = plain;
+        return plain;
+    }
 
     ApolloLog(@"[YTPiP] YouTube web view: allowsPictureInPictureMediaPlayback was %d — forcing YES",
               configuration.allowsPictureInPictureMediaPlayback);
@@ -223,13 +245,25 @@ BOOL ApolloYTPiP_ShouldBlockAudioSessionDowngrade(void) {
         handler = [ApolloYouTubePiPHandler new];
     });
     WKUserContentController *controller = configuration.userContentController;
-    [controller addUserScript:[[WKUserScript alloc] initWithSource:kYTPiPScript
-                                                     injectionTime:WKUserScriptInjectionTimeAtDocumentStart
-                                                  forMainFrameOnly:NO]];
+    // Apollo may reuse one content controller across videos: add the script
+    // only if an earlier video's copy isn't already there.
+    BOOL scriptPresent = NO;
+    for (WKUserScript *script in controller.userScripts) {
+        if ([script.source containsString:kYTPiPScriptMarker]) { scriptPresent = YES; break; }
+    }
+    if (!scriptPresent) {
+        [controller addUserScript:[[WKUserScript alloc] initWithSource:kYTPiPScript
+                                                         injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                                      forMainFrameOnly:NO]];
+    }
+    // Remove-then-add keeps the handler registration safe on a reused
+    // controller: adding a name that already exists raises in WebKit, and
+    // removing one that doesn't is a no-op.
     [controller removeScriptMessageHandlerForName:kYTPiPMessageName];
     [controller addScriptMessageHandler:handler name:kYTPiPMessageName];
-    sYTPiPMode = @"inline";
-    return %orig;
+    WKWebView *result = %orig;
+    sYTPiPCurrentWebView = result;
+    return result;
 }
 
 %end
