@@ -9,7 +9,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 // Settings: "When Another Video Gets Sound". Stored values match the raw values.
-// Default (and out-of-range fallback) is ClosePiP, today's behaviour.
+// Default (and out-of-range fallback) is ClosePiP: the card closes only when it
+// holds the sound; a silent card stays open beside the other video.
 typedef NS_ENUM(NSInteger, ApolloPiPSoundConflict) {
     ApolloPiPSoundConflictKeepSound = 0,
     ApolloPiPSoundConflictOtherTakesSound = 1,
