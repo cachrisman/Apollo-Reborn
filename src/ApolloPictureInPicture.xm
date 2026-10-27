@@ -108,6 +108,9 @@ extern BOOL ApolloVideoUnmute_ProtectsAudioSession(void);
 // PauseForAppAudio pauses the YouTube PiP when the card takes the sound.
 extern BOOL ApolloYTPiP_SessionRaised(void);
 extern void ApolloYTPiP_PauseForAppAudio(NSString *why);
+// Back to mixable Playback while the YouTube raise stands and no Apollo video
+// holds the sound (see the hand-back below).
+extern void ApolloYTPiP_ReassertMixableSession(NSString *why);
 // Exported from ApolloSwipeUpComments.xm. A media pane leaves the fullscreen
 // pager visible, so hidden comments-header lifecycle callbacks must not pause
 // or tear down the exact player that page still owns.
@@ -1919,6 +1922,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         if (unmuteProtects || youTubeRaised) {
             ApolloLog(@"[PiP] Hand-back of a silent video from a card that claimed the session — leaving Playback, another protector holds it (unmute=%d, youTube=%d)",
                       (int)unmuteProtects, (int)youTubeRaised);
+            // YouTube's raise alone: the claim made the session non-mixable,
+            // which would interrupt the YouTube PiP's own session (and be
+            // interrupted by it). Keep Playback, mixable again.
+            if (!unmuteProtects) ApolloYTPiP_ReassertMixableSession(@"a card's silent hand-back");
         } else {
             ApolloLog(@"[PiP] Hand-back of a silent video from a card that claimed the session — handing the audio session back (Ambient, inactive)");
             AVAudioSession *session = [AVAudioSession sharedInstance];

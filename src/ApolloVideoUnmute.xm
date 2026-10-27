@@ -95,6 +95,30 @@ extern BOOL ApolloPiP_HoldsBackAutomaticUnmute(void);
 //     sound (auto-unmute, mute-button tap), so the YouTube PiP pauses.
 extern BOOL ApolloYTPiP_SessionRaised(void);
 extern void ApolloYTPiP_PauseForAppAudio(NSString *why);
+//   - ApolloYTPiP_HoldsBackAutomaticUnmute: a YouTube video is playing in
+//     system PiP, so automatic unmutes are held back the way an audible card
+//     holds them back under PiP Keeps Sound: feed and header videos keep
+//     playing muted until the user taps a speaker (which pauses YouTube). Its
+//     pause or end calls ApolloVideoUnmute_PiPReleasedSound, so what it held
+//     back is re-applied through the card's release path.
+extern BOOL ApolloYTPiP_HoldsBackAutomaticUnmute(void);
+//   - ApolloYTPiP_ReassertMixableSession: an Ambient downgrade was vetoed only
+//     because YouTube is in PiP; keep Playback but mixable again, so Apollo's
+//     muted players never interrupt the YouTube PiP (and its resume never
+//     interrupts them).
+extern void ApolloYTPiP_ReassertMixableSession(NSString *why);
+
+// Any PiP that holds back automatic unmutes right now: the card under PiP
+// Keeps Sound, or a YouTube video playing in system PiP.
+static BOOL AutomaticUnmuteHeldBack(void) {
+    return ApolloPiP_HoldsBackAutomaticUnmute() || ApolloYTPiP_HoldsBackAutomaticUnmute();
+}
+
+// Any PiP holding the sound right now, whatever the card's mode: what a
+// release's re-apply must wait out before giving the sound back.
+static BOOL AnyPiPHoldsSound(void) {
+    return ApolloPiP_CardHoldsSound() || ApolloYTPiP_HoldsBackAutomaticUnmute();
+}
 
 // ApolloVideoSwipeFix.xm: whether a layer is visible in a window right now (not
 // hidden or transparent, inside the window's bounds).
@@ -959,7 +983,7 @@ static void ScheduleClearPiPSoundBadges(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         NSArray *badged = sPiPBadgedNodes.allObjects;
         if (badged.count == 0) return;
-        if (ApolloPiP_HoldsBackAutomaticUnmute()) {
+        if (AutomaticUnmuteHeldBack()) {
             ApolloLog(@"[PiP] Sound badges kept (%lu): a card holds the sound again and holds the feed back",
                       (unsigned long)badged.count);
             return;
@@ -1002,7 +1026,8 @@ static void HoldBackFeedUnmuteForPiP(id richMediaNode, AVPlayer *player, NSStrin
     if (loggedFor && loggedFor.unsignedIntegerValue == sPiPHoldBackSession) return;
     objc_setAssociatedObject(richMediaNode, kPiPHoldBackLoggedKey, @(sPiPHoldBackSession),
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    ApolloLog(@"[VideoUnmute] PiP card holds the sound - holds back feed auto-unmute of %p (%@, mode=%ld)",
+    ApolloLog(@"[VideoUnmute] %@ holds the sound - holds back feed auto-unmute of %p (%@, mode=%ld)",
+              ApolloPiP_HoldsBackAutomaticUnmute() ? @"PiP card" : @"YouTube PiP (playing)",
               player, reason, (long)sUnmuteFeedVideos);
 }
 
@@ -1036,7 +1061,7 @@ static BOOL UnmuteRichMediaNode(id richMediaNode, id videoNode) {
     // auto-unmute on entry, the re-unmute after fullscreen). Under PiP Keeps
     // Sound an audible card holds them back. The card's own video is never
     // "another video": handing it back from the card must still go through.
-    if (!ApolloPiP_IsOwnedPlayer(player) && ApolloPiP_HoldsBackAutomaticUnmute()) {
+    if (!ApolloPiP_IsOwnedPlayer(player) && AutomaticUnmuteHeldBack()) {
         ApolloLog(@"[VideoUnmute] PiP card holds the sound - holds back the auto-unmute of %p", player);
         return NO;
     }
@@ -1136,7 +1161,7 @@ static void ReUnmuteAfterFullscreenWhenReady(id richMediaNode, id videoNode, NSU
     if (SkipUnmuteIfOffScreen(rmNode, @"Re-unmute after fullscreen")) return;
 
     ApolloLog(@"[VideoUnmute] Re-unmuting after fullscreen dismiss");
-    if (!UnmuteRichMediaNode(rmNode, vNode) && ApolloPiP_HoldsBackAutomaticUnmute()
+    if (!UnmuteRichMediaNode(rmNode, vNode) && AutomaticUnmuteHeldBack()
         && ObjectsMatch(rmNode, sCommentsRichMediaNode)) {
         // The comments rule granted the header its sound but the card holds
         // it: the card's release gives it back instead of dropping it.
@@ -1376,7 +1401,7 @@ static BOOL ApplyFeedUnmuteIfNeeded(id richMediaNode, NSString *reason) {
     // PiP Keeps Sound and the card holds the sound: feed videos keep
     // autoplaying silently. Handled, so no retry chain is scheduled; the
     // card's release re-applies this function to the visible videos.
-    if (ApolloPiP_HoldsBackAutomaticUnmute()) {
+    if (AutomaticUnmuteHeldBack()) {
         HoldBackFeedUnmuteForPiP(richMediaNode, player, reason);
         return YES;
     }
@@ -1651,7 +1676,7 @@ static BOOL ApplyCommentsHeaderAutoUnmute(id visibilityOwner, id richMediaNode, 
     // Already recorded as held back and the card still holds the sound: every
     // Always-mode tick would otherwise re-mark, re-try and re-log the same
     // hold-back. The card's release re-applies it.
-    if (PiPPendingCommentsHeaderMatches(richMediaNode) && ApolloPiP_HoldsBackAutomaticUnmute()) {
+    if (PiPPendingCommentsHeaderMatches(richMediaNode) && AutomaticUnmuteHeldBack()) {
         return NO;
     }
     if (visibilityOwner) {
@@ -1664,7 +1689,7 @@ static BOOL ApplyCommentsHeaderAutoUnmute(id visibilityOwner, id richMediaNode, 
         objc_setAssociatedObject(visibilityOwner, kAutoUnmuteAppliedKey, nil,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    if (ApolloPiP_HoldsBackAutomaticUnmute()) {
+    if (AutomaticUnmuteHeldBack()) {
         SetPiPPendingCommentsHeader(richMediaNode, visibilityOwner);
         ApolloLog(@"[VideoUnmute] %@ auto-unmute held back by the PiP card - left pending for its release",
                   contextLabel);
@@ -1746,7 +1771,7 @@ static BOOL ConsumePiPPendingCommentsHeader(id visibilityOwner, id richMediaNode
     }
     // A card still holding the sound keeps it pending (the hold-back guard in
     // ApplyCommentsHeaderAutoUnmute keeps the Always path quiet meanwhile).
-    if (ApolloPiP_CardHoldsSound()) return NO;
+    if (AnyPiPHoldsSound()) return NO;
     // Under the fullscreen viewer the header holds the very player the viewer
     // shows: the viewer's dismissal decides, as on the release path.
     if (sPresentedMediaPageVC != nil) return NO;
@@ -2501,6 +2526,17 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
     if (sSilencedForViewerRichMediaNode && !sSilencedForViewer) sSilencedForViewer = self;
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    // A viewer the user opened that plays its video with sound took the sound
+    // deliberately: a YouTube PiP pauses (phone pass F7). An image page or a
+    // muted video leaves YouTube alone.
+    AVPlayer *player = PresentedFullscreenPlayer();
+    if (player && ![player isMuted] && [player rate] > 0.0f) {
+        ApolloYTPiP_PauseForAppAudio(@"the fullscreen viewer opened with sound");
+    }
+}
+
 - (void)viewDidDisappear:(BOOL)animated {
     // Gone for good (a cancelled interactive dismissal never gets here): the
     // inline paths may act on this player again, starting with the feed
@@ -2804,7 +2840,18 @@ static Class sTouchHintVideoNodeClass = nil;
         ApolloLog(@"[VideoUnmute] AVPlayer.setMuted:YES — BLOCKED (PiP background handoff shield)");
         return;
     }
+    // The fullscreen viewer's own speaker has no hook of ours: read it here.
+    // Only while a viewer is up, so the common path stays one BOOL test.
+    BOOL viewerUnmuting = !muted && sPresentedMediaPageVC != nil && [self isMuted]
+        && PlayerIsPresentedFullscreen(self);
     %orig;
+    // The user unmuted the fullscreen viewer's video: a YouTube PiP pauses, as
+    // for every other deliberate unmute (phone pass F7). It used to pause only
+    // because Apollo's non-mixable session interrupted WebKit's, which the
+    // mixable YouTube raise no longer does.
+    if (viewerUnmuting && ![self isMuted]) {
+        ApolloYTPiP_PauseForAppAudio(@"the user unmuted the fullscreen viewer's video");
+    }
     // The mute took effect (not blocked): if this is the inline-armed system-PiP
     // player, drop the arm so a home-swipe can't hand off a now-muted video.
     if (muted && !sIsAutoUnmuting) {
@@ -2835,6 +2882,18 @@ static BOOL ShouldProtectAudioSession(void) {
         || ApolloYTPiP_ShouldBlockAudioSessionDowngrade();
 }
 
+// The Ambient downgrade is vetoed only because YouTube is in system PiP: no
+// Apollo video holds the sound. Playback stays (the raise's reason), but it
+// goes back to mixable, since a card or unmuted video that had the sound set
+// it non-mixable, and a non-mixable Apollo session and WebKit's own YouTube
+// session interrupt each other (phone pass F3/F3b: YouTube paused on its own,
+// Apollo's muted videos froze when YouTube resumed).
+static void ReassertMixableIfOnlyYouTubeProtects(void) {
+    if (sAutoUnmutedPlayer != nil || ApolloPiP_ShouldBlockAudioSessionDowngrade()) return;
+    if (!ApolloYTPiP_ShouldBlockAudioSessionDowngrade()) return;
+    ApolloYTPiP_ReassertMixableSession(@"an Ambient downgrade was vetoed for the YouTube PiP");
+}
+
 %hook AVAudioSession
 
 - (BOOL)setCategory:(AVAudioSessionCategory)category
@@ -2843,6 +2902,7 @@ static BOOL ShouldProtectAudioSession(void) {
                error:(NSError **)error {
     if (ShouldProtectAudioSession() && [category isEqualToString:AVAudioSessionCategoryAmbient]) {
         ApolloLog(@"[VideoUnmute] Blocking setCategory:Ambient (mode:options: variant)");
+        ReassertMixableIfOnlyYouTubeProtects();
         return YES;
     }
     // A header a silent PiP hand-back left muted must not sound when the
@@ -2854,6 +2914,7 @@ static BOOL ShouldProtectAudioSession(void) {
 - (BOOL)setCategory:(AVAudioSessionCategory)category error:(NSError **)error {
     if (ShouldProtectAudioSession() && [category isEqualToString:AVAudioSessionCategoryAmbient]) {
         ApolloLog(@"[VideoUnmute] Blocking setCategory:Ambient (short variant)");
+        ReassertMixableIfOnlyYouTubeProtects();
         return YES;
     }
     if ([category isEqualToString:AVAudioSessionCategoryPlayback]) MuteSilentHandBackHeaderBeforePlaybackRaise();
@@ -3368,7 +3429,7 @@ static void SilenceFeedHolderForPiPClaim(void) {
         // Under PiP Keeps Sound the card now holds this video silent: badge it
         // straight away rather than on its next tick (a still feed sends none).
         // One node, no visible-cell walk, so safe even inside a tick.
-        if (ApolloPiP_HoldsBackAutomaticUnmute()) SetPiPSoundBadge(node, YES);
+        if (AutomaticUnmuteHeldBack()) SetPiPSoundBadge(node, YES);
     }
     sFeedAudibleRichMediaNode = nil;
     sFeedAudibleVideoNode = nil;
@@ -3417,8 +3478,8 @@ static void ReapplyCommentsHeaderAfterPiPRelease(void) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - the pending comments header was muted by the user or is gone, not re-applying");
             return;
         }
-        if (ApolloPiP_CardHoldsSound()) {
-            ApolloLog(@"[VideoUnmute] PiP released the sound - a card holds it again, the comments header stays pending");
+        if (AnyPiPHoldsSound()) {
+            ApolloLog(@"[VideoUnmute] PiP released the sound - a card or a playing YouTube PiP holds it, the comments header stays pending");
             return;
         }
         if (sUnmuteCommentsVideos < 1) {
@@ -3535,6 +3596,13 @@ static void ScheduleFeedReapplyAfterPiP(UITableView *table) {
         // claimed the sound in the meantime.
         if (ApolloPiP_CardHoldsSound()) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - a card holds it again, nothing to re-apply");
+            return;
+        }
+        // A YouTube video still playing in system PiP holds the feed back too:
+        // keep the table for its own release (pause or end) to re-apply.
+        if (ApolloYTPiP_HoldsBackAutomaticUnmute()) {
+            if (!sPiPHeldFeedTableView) sPiPHeldFeedTableView = strongTable;
+            ApolloLog(@"[VideoUnmute] PiP released the sound - the YouTube PiP is still playing, the feed stays held back for its release");
             return;
         }
         // The card let go because the user gave another feed video the sound
