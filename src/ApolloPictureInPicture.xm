@@ -1801,7 +1801,20 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 // handlers' not-owned branch, for pinned cards and holds alike, on every tick:
 // it returns at once when nothing is hidden.
 - (void)releasePinnedLayerOfVideoNode:(id)videoNode {
-    if (!videoNode || self.pinnedHiddenLayers.count == 0) return;
+    if (!videoNode) return;
+    if (self.pinnedHiddenLayers.count == 0) {
+        // pinnedHiddenLayers holds its layers weakly, so Texture may have
+        // discarded them while keeping and reusing this node for another post.
+        // The poster we set on it would then outlive the hold and show the
+        // previous post's preview. Cheap gate first: with no poster nodes this
+        // still returns at once on every tick.
+        if (sPiPHeaderPosterNodes.count == 0 || ![sPiPHeaderPosterNodes containsObject:videoNode]) return;
+        AVPlayerLayer *posterLayer = PiPInlinePlayerLayerForVideoNode(videoNode);
+        if (posterLayer && self.player && posterLayer.player == self.player) return; // still the card's video
+        PiPClearHeaderPoster(videoNode);
+        ApolloLog(@"[PiP] Reused node no longer shows the card's player and nothing is hidden — cleared its stale header poster");
+        return;
+    }
     AVPlayerLayer *ownLayer = PiPInlinePlayerLayerForVideoNode(videoNode);
     if (ownLayer && self.player && ownLayer.player == self.player) {
         // Still the card's home by its canonical layer, but an extra layer
