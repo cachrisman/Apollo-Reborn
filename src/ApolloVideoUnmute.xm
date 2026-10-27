@@ -202,8 +202,15 @@ static NSHashTable *sPiPBadgedNodes = nil;
 // header, the user has not muted it with its own button since (the button hook
 // clears this), and "Unmute Videos in Comments" is Always. The owner is the
 // header's visibility owner, which carries kAutoUnmuteAppliedKey.
+// Like sHeaderUnmuteAfterPiPClose below, the record also keeps the post's
+// link (strong) and the comments screen it was made on (weak), so a header
+// rebuilt by scrolling back (a different node of the same post, on that same
+// screen) still matches it (PiPPendingCommentsHeaderMatches); the first such
+// event rebinds the record to the rebuilt node and its owner.
 static __weak id sPiPPendingCommentsHeaderNode = nil;
 static __weak id sPiPPendingCommentsHeaderOwner = nil;
+static id sPiPPendingCommentsHeaderLink = nil;
+static __weak id sPiPPendingCommentsHeaderScreen = nil;
 
 // A comments header that should get the sound back from a card that closed
 // while the header was off screen (ApolloVideoUnmute_CommentsHeaderAfterPiPClose).
@@ -249,6 +256,47 @@ static id GetCrosspostRichMediaNodeFromOwner(id owner) {
 
 static BOOL ObjectsMatch(id lhs, id rhs) {
     return lhs && rhs && (lhs == rhs || [lhs isEqual:rhs]);
+}
+
+// `link` when the comments screen on record (sCommentsVCOwner) shows that
+// very post, else nil: a pending header record keyed by post is only made for
+// the post's own screen, so it can never match another post's header or a
+// later visit to the post.
+static id CommentsScreenPostLink(id link) {
+    id screen = sCommentsVCOwner;
+    return (screen && link && ObjectsMatch(ApolloObjectIvar(screen, "link"), link)) ? link : nil;
+}
+
+// The card-release pending record (sPiPPendingCommentsHeader*). Set records
+// the node, its visibility owner (nil when its applied mark is already set),
+// and, on the post's own comments screen, the post link and that screen.
+static void SetPiPPendingCommentsHeader(id richMediaNode, id visibilityOwner) {
+    sPiPPendingCommentsHeaderNode = richMediaNode;
+    sPiPPendingCommentsHeaderOwner = visibilityOwner;
+    sPiPPendingCommentsHeaderLink = CommentsScreenPostLink(ApolloObjectIvar(richMediaNode, "link"));
+    sPiPPendingCommentsHeaderScreen = sPiPPendingCommentsHeaderLink ? sCommentsVCOwner : nil;
+}
+
+static void ClearPiPPendingCommentsHeader(void) {
+    sPiPPendingCommentsHeaderNode = nil;
+    sPiPPendingCommentsHeaderOwner = nil;
+    sPiPPendingCommentsHeaderLink = nil;
+    sPiPPendingCommentsHeaderScreen = nil;
+}
+
+static BOOL PiPPendingCommentsHeaderPending(void) {
+    return sPiPPendingCommentsHeaderNode != nil || sPiPPendingCommentsHeaderLink != nil;
+}
+
+// The recorded node, or a rebuilt header of the same post on the same
+// comments screen the record was made on.
+static BOOL PiPPendingCommentsHeaderMatches(id richMediaNode) {
+    if (!richMediaNode || !PiPPendingCommentsHeaderPending()) return NO;
+    if (ObjectsMatch(sPiPPendingCommentsHeaderNode, richMediaNode)) return YES;
+    id link = sPiPPendingCommentsHeaderLink;
+    id screen = sPiPPendingCommentsHeaderScreen;
+    if (!link || !screen || screen != sCommentsVCOwner) return NO;
+    return ObjectsMatch(link, ApolloObjectIvar(richMediaNode, "link"));
 }
 
 static UITableView *GetTableViewFromViewController(UIViewController *viewController) {
@@ -1034,8 +1082,7 @@ static void ReUnmuteAfterFullscreenWhenReady(id richMediaNode, id videoNode, NSU
         && ObjectsMatch(rmNode, sCommentsRichMediaNode)) {
         // The comments rule granted the header its sound but the card holds
         // it: the card's release gives it back instead of dropping it.
-        sPiPPendingCommentsHeaderNode = rmNode;
-        sPiPPendingCommentsHeaderOwner = nil;
+        SetPiPPendingCommentsHeader(rmNode, nil);
         ApolloLog(@"[VideoUnmute] Re-unmute after fullscreen held back by the PiP card - left pending for its release");
     }
 }
@@ -1546,7 +1593,7 @@ static BOOL ApplyCommentsHeaderAutoUnmute(id visibilityOwner, id richMediaNode, 
     // Already recorded as held back and the card still holds the sound: every
     // Always-mode tick would otherwise re-mark, re-try and re-log the same
     // hold-back. The card's release re-applies it.
-    if (ObjectsMatch(sPiPPendingCommentsHeaderNode, richMediaNode) && ApolloPiP_HoldsBackAutomaticUnmute()) {
+    if (PiPPendingCommentsHeaderMatches(richMediaNode) && ApolloPiP_HoldsBackAutomaticUnmute()) {
         return NO;
     }
     if (visibilityOwner) {
@@ -1560,8 +1607,7 @@ static BOOL ApplyCommentsHeaderAutoUnmute(id visibilityOwner, id richMediaNode, 
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     if (ApolloPiP_HoldsBackAutomaticUnmute()) {
-        sPiPPendingCommentsHeaderNode = richMediaNode;
-        sPiPPendingCommentsHeaderOwner = visibilityOwner;
+        SetPiPPendingCommentsHeader(richMediaNode, visibilityOwner);
         ApolloLog(@"[VideoUnmute] %@ auto-unmute held back by the PiP card - left pending for its release",
                   contextLabel);
     } else {
@@ -1618,12 +1664,10 @@ static BOOL ConsumeHeaderUnmuteAfterPiPClose(id visibilityOwner, id richMediaNod
 // It stays pending until an unmute actually lands or the post is left.
 static BOOL ApplyPendingPiPCommentsHeader(id visibilityOwner, id richMediaNode, id videoNode,
                                           NSString *contextLabel) {
-    sPiPPendingCommentsHeaderNode = nil;
-    sPiPPendingCommentsHeaderOwner = nil;
+    ClearPiPPendingCommentsHeader();
     if (ApplyCommentsHeaderAutoUnmute(visibilityOwner, richMediaNode, videoNode, contextLabel)) return YES;
-    if (!sPiPPendingCommentsHeaderNode) {
-        sPiPPendingCommentsHeaderNode = richMediaNode;
-        sPiPPendingCommentsHeaderOwner = visibilityOwner;
+    if (!PiPPendingCommentsHeaderPending()) {
+        SetPiPPendingCommentsHeader(richMediaNode, visibilityOwner);
         ApolloLog(@"[VideoUnmute] %@ PiP hand-back unmute did not land - it stays pending", contextLabel);
     }
     return NO;
@@ -1634,8 +1678,14 @@ static BOOL ApplyPendingPiPCommentsHeader(id visibilityOwner, id richMediaNode, 
 // this is its next visible event with a player. YES = handled.
 static BOOL ConsumePiPPendingCommentsHeader(id visibilityOwner, id richMediaNode, id videoNode,
                                             NSString *contextLabel) {
-    id pending = sPiPPendingCommentsHeaderNode;
-    if (!pending || !ObjectsMatch(pending, richMediaNode)) return NO;
+    if (!PiPPendingCommentsHeaderMatches(richMediaNode)) return NO;
+    // A header rebuilt by the scroll back (same post, new node): the record
+    // follows it, so a release that comes while it is on screen re-applies to
+    // this node and its owner, not to the old one.
+    if (!ObjectsMatch(sPiPPendingCommentsHeaderNode, richMediaNode)) {
+        ApolloLog(@"[VideoUnmute] %@ is a rebuilt header of the post the PiP card's release left pending - rebinding the record", contextLabel);
+        SetPiPPendingCommentsHeader(richMediaNode, visibilityOwner);
+    }
     // A card still holding the sound keeps it pending (the hold-back guard in
     // ApplyCommentsHeaderAutoUnmute keeps the Always path quiet meanwhile).
     if (ApolloPiP_CardHoldsSound()) return NO;
@@ -1643,8 +1693,7 @@ static BOOL ConsumePiPPendingCommentsHeader(id visibilityOwner, id richMediaNode
     // shows: the viewer's dismissal decides, as on the release path.
     if (sPresentedMediaPageVC != nil) return NO;
     if (sUnmuteCommentsVideos < 1) {
-        sPiPPendingCommentsHeaderNode = nil;
-        sPiPPendingCommentsHeaderOwner = nil;
+        ClearPiPPendingCommentsHeader();
         ApolloLog(@"[VideoUnmute] %@ back on screen - Unmute Videos in Comments is Default, dropping the PiP hand-back", contextLabel);
         return NO;
     }
@@ -1740,7 +1789,7 @@ static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
                 && ConsumeHeaderUnmuteAfterPiPClose(strongOwner, rmNode, vNode, contextLabel)) {
                 return;
             }
-            if (ObjectsMatch(sPiPPendingCommentsHeaderNode, rmNode)
+            if (PiPPendingCommentsHeaderMatches(rmNode)
                 && !SkipUnmuteIfOffScreen(rmNode, [contextLabel stringByAppendingString:@" retry (PiP release)"])
                 && ConsumePiPPendingCommentsHeader(strongOwner, rmNode, vNode, contextLabel)) {
                 return;
@@ -2098,10 +2147,9 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
     }
     // Likewise for a header the PiP card was sitting on, or one a closed card
     // left the sound to: the user's tap wins over both re-applies.
-    if (ObjectsMatch(self, sPiPPendingCommentsHeaderNode)) {
+    if (PiPPendingCommentsHeaderMatches(self)) {
         ApolloLog(@"[VideoUnmute] User tapped the mute button of the header the PiP card was holding - dropping its re-apply");
-        sPiPPendingCommentsHeaderNode = nil;
-        sPiPPendingCommentsHeaderOwner = nil;
+        ClearPiPPendingCommentsHeader();
     }
     if (HeaderUnmuteAfterPiPCloseMatches(self)) {
         ApolloLog(@"[VideoUnmute] User tapped the mute button of the header a closed PiP card left the sound to - dropping it");
@@ -2724,12 +2772,11 @@ static BOOL ShouldProtectAudioSession(void) {
         sCommentsVideoNode = nil;
         // A PiP hand-back the old post's header was still waiting for (closed
         // card, or a release that found it off screen) dies with the post.
-        if (HeaderUnmuteAfterPiPClosePending() || sPiPPendingCommentsHeaderNode) {
+        if (HeaderUnmuteAfterPiPClosePending() || PiPPendingCommentsHeaderPending()) {
             ApolloLog(@"[VideoUnmute] CommentsVC viewWillAppear — dropping the previous post's pending PiP header hand-back");
         }
         ClearHeaderUnmuteAfterPiPClose();
-        sPiPPendingCommentsHeaderNode = nil;
-        sPiPPendingCommentsHeaderOwner = nil;
+        ClearPiPPendingCommentsHeader();
     }
     // When isSameVC=YES (returning from MediaPageVC or gesture cancel),
     // refs are preserved so MediaPageVC.viewDidDisappear's dispatch_after
@@ -2783,12 +2830,11 @@ static BOOL ShouldProtectAudioSession(void) {
         // Leaving the post: a PiP hand-back its header was still waiting for
         // (closed card, or a release that found it off screen) must not fire
         // if this screen is ever shown again with the same header.
-        if (HeaderUnmuteAfterPiPClosePending() || sPiPPendingCommentsHeaderNode) {
+        if (HeaderUnmuteAfterPiPClosePending() || PiPPendingCommentsHeaderPending()) {
             ApolloLog(@"[VideoUnmute] CommentsVC viewDidDisappear — dropping the pending PiP header hand-back");
         }
         ClearHeaderUnmuteAfterPiPClose();
-        sPiPPendingCommentsHeaderNode = nil;
-        sPiPPendingCommentsHeaderOwner = nil;
+        ClearPiPPendingCommentsHeader();
 
         if (wasNavigatingBack && sAutoUnmutedPlayer) {
             // Back navigation: keep sAutoUnmutedPlayer alive briefly so
@@ -3061,8 +3107,7 @@ static void SilencePlayerForPiPClaim(AVPlayer *player, NSString *what) {
     // it plays audibly.
     if (richMediaNode && ObjectsMatch(richMediaNode, sCommentsRichMediaNode)
         && (wasTweakAudible || sUnmuteCommentsVideos == 2)) {
-        sPiPPendingCommentsHeaderNode = richMediaNode;
-        sPiPPendingCommentsHeaderOwner = nil;  // its applied mark is already set
+        SetPiPPendingCommentsHeader(richMediaNode, nil);  // its applied mark is already set
         ApolloLog(@"[PiP] Comments header %p recorded for re-apply when the card releases the sound", player);
     }
     if (wasTweakAudible) sAutoUnmutedPlayer = nil;  // our setMuted: hook would veto the mute
@@ -3187,14 +3232,30 @@ static void SilenceFeedHolderForPiPClaim(void) {
 // player applies it (ConsumePiPPendingCommentsHeader). The record is cleared
 // only once an unmute lands, the rules say no, or the post is left.
 static void ReapplyCommentsHeaderAfterPiPRelease(void) {
+    if (!PiPPendingCommentsHeaderPending()) return;
     id pendingNode = sPiPPendingCommentsHeaderNode;
-    if (!pendingNode) return;
+    id pendingOwner = sPiPPendingCommentsHeaderOwner;
+    // The recorded node is gone or off screen while a rebuilt header of the
+    // same post is the tracked one (not yet rebound by a visible event with a
+    // player): the tracked header stands in. Otherwise the post-keyed record
+    // stays for the rebuilt header's next visible event.
+    id tracked = sCommentsRichMediaNode;
+    if ((!pendingNode || !NodeViewIsInWindow(pendingNode)) && tracked
+        && !ObjectsMatch(tracked, pendingNode) && PiPPendingCommentsHeaderMatches(tracked)) {
+        pendingNode = tracked;
+        pendingOwner = nil;
+        ApolloLog(@"[VideoUnmute] PiP released the sound - the tracked header of the same post stands in for the recorded node");
+    }
+    if (!pendingNode) {
+        ApolloLog(@"[VideoUnmute] PiP released the sound - the pending header node is gone, the record stays for the same post's next visible header");
+        return;
+    }
     __weak id weakNode = pendingNode;
-    __weak id weakOwner = sPiPPendingCommentsHeaderOwner;
+    __weak id weakOwner = pendingOwner;
     dispatch_async(dispatch_get_main_queue(), ^{
         id node = weakNode;
         id owner = weakOwner;
-        if (!node || !ObjectsMatch(node, sPiPPendingCommentsHeaderNode)) {
+        if (!node || !PiPPendingCommentsHeaderMatches(node)) {
             ApolloLog(@"[VideoUnmute] PiP released the sound - the pending comments header was muted by the user or is gone, not re-applying");
             return;
         }
@@ -3203,14 +3264,12 @@ static void ReapplyCommentsHeaderAfterPiPRelease(void) {
             return;
         }
         if (sUnmuteCommentsVideos < 1) {
-            sPiPPendingCommentsHeaderNode = nil;
-            sPiPPendingCommentsHeaderOwner = nil;
+            ClearPiPPendingCommentsHeader();
             ApolloLog(@"[VideoUnmute] PiP released the sound - Unmute Videos in Comments is Default, the header stays muted");
             return;
         }
         if (sPresentedMediaPageVC != nil) {
-            sPiPPendingCommentsHeaderNode = nil;
-            sPiPPendingCommentsHeaderOwner = nil;
+            ClearPiPPendingCommentsHeader();
             ApolloLog(@"[VideoUnmute] PiP released the sound - fullscreen viewer is up, its dismissal decides the header's sound");
             return;
         }
@@ -3224,8 +3283,7 @@ static void ReapplyCommentsHeaderAfterPiPRelease(void) {
             return;
         }
         if (!ObjectsMatch(node, sCommentsRichMediaNode)) {
-            sPiPPendingCommentsHeaderNode = nil;
-            sPiPPendingCommentsHeaderOwner = nil;
+            ClearPiPPendingCommentsHeader();
             ApolloLog(@"[VideoUnmute] PiP released the sound - the pending comments header is no longer the tracked one, not re-applying");
             return;
         }
@@ -3421,9 +3479,8 @@ void ApolloVideoUnmute_HeaderAdoptedPiPVideo(id visibilityOwner, id richMediaNod
     sCommentsVideoNode = videoNode;
     // The header has its own video back: neither earlier re-apply applies now.
     if (HeaderUnmuteAfterPiPCloseMatches(richMediaNode)) ClearHeaderUnmuteAfterPiPClose();
-    if (ObjectsMatch(richMediaNode, sPiPPendingCommentsHeaderNode)) {
-        sPiPPendingCommentsHeaderNode = nil;
-        sPiPPendingCommentsHeaderOwner = nil;
+    if (PiPPendingCommentsHeaderMatches(richMediaNode)) {
+        ClearPiPPendingCommentsHeader();
     }
 
     AVPlayer *player = GetPlayerFromVideoNode(videoNode);
@@ -3543,14 +3600,40 @@ void ApolloVideoUnmute_FeedVideoClosedOverFromPiP(id richMediaNode, id videoNode
 // `player` is the card's player: a card pinned from the fullscreen button over
 // a comments header has no header node of its own (it adopted the shared
 // player), so the tracked comments header stands in when it shows that player.
-void ApolloVideoUnmute_CommentsHeaderAfterPiPClose(id richMediaNode, AVPlayer *player, BOOL cardMuted) {
+//
+// `cardLink` is the card's post (RDKLink, captured before its teardown cleared
+// it). The card holds its header node weakly, so the node can be gone by the
+// close (the header was rebuilt or released while the card floated): the
+// tracked header of that post stands in, and with none the off-screen record
+// is made from the post alone, on that post's own comments screen.
+void ApolloVideoUnmute_CommentsHeaderAfterPiPClose(id richMediaNode, AVPlayer *player, id cardLink, BOOL cardMuted) {
     BOOL headerMuted = ApolloPiPHeaderMutedAfterCardClose(sUnmuteCommentsVideos, cardMuted);
     if (!richMediaNode && RichMediaNodeContainsPlayer(sCommentsRichMediaNode, player)) {
         richMediaNode = sCommentsRichMediaNode;
         ApolloLog(@"[PiP] Comments card closed - no header node on the card, using the tracked header showing its player");
     }
+    if (!richMediaNode && cardLink && ObjectsMatch(ApolloObjectIvar(sCommentsRichMediaNode, "link"), cardLink)) {
+        richMediaNode = sCommentsRichMediaNode;
+        ApolloLog(@"[PiP] Comments card closed - no header node on the card, using the tracked header of its post");
+    }
     if (!richMediaNode) {
-        ApolloLog(@"[PiP] Comments card closed - no header node to hand the sound to (headerMuted=%d)", (int)headerMuted);
+        id postLink = CommentsScreenPostLink(cardLink);
+        if (headerMuted || !postLink) {
+            // Muted: a record by post an earlier close left must not fire.
+            if (headerMuted && sHeaderUnmuteAfterPiPCloseLink && ObjectsMatch(sHeaderUnmuteAfterPiPCloseLink, cardLink)) {
+                ClearHeaderUnmuteAfterPiPClose();
+            }
+            ApolloLog(@"[PiP] Comments card closed - no header node to hand the sound to (headerMuted=%d, link=%d, onPostScreen=%d)",
+                      (int)headerMuted, cardLink != nil, postLink != nil);
+            return;
+        }
+        // Off screen by definition (no node of the post is tracked on
+        // screen): the post's next header with a player consumes it.
+        ApolloLog(@"[PiP] Comments card closed - header node gone, its post's next visible header gets the sound (mode=%ld, cardMuted=%d)",
+                  (long)sUnmuteCommentsVideos, (int)cardMuted);
+        sHeaderUnmuteAfterPiPClose = nil;
+        sHeaderUnmuteAfterPiPCloseLink = postLink;
+        sHeaderUnmuteAfterPiPCloseOwner = sCommentsVCOwner;
         return;
     }
     id videoNode = GetVideoNodeFromRichMediaNode(richMediaNode);
@@ -3594,14 +3677,12 @@ void ApolloVideoUnmute_CommentsHeaderAfterPiPClose(id richMediaNode, AVPlayer *p
     // Only when the comments screen on record is this post's own: with none
     // (the post was already left) or another post's on screen, the link match
     // stays off, so it can never fire on another post or a later visit.
-    id link = ApolloObjectIvar(richMediaNode, "link");
-    id owner = sCommentsVCOwner;
-    BOOL ownerShowsPost = owner && link && ObjectsMatch(ApolloObjectIvar(owner, "link"), link);
+    id postLink = CommentsScreenPostLink(ApolloObjectIvar(richMediaNode, "link") ?: cardLink);
     ApolloLog(@"[PiP] Comments card closed - header is off screen, it gets the sound on its next visible event (mode=%ld, cardMuted=%d, matchByPost=%d)",
-              (long)sUnmuteCommentsVideos, (int)cardMuted, (int)ownerShowsPost);
+              (long)sUnmuteCommentsVideos, (int)cardMuted, (int)(postLink != nil));
     sHeaderUnmuteAfterPiPClose = richMediaNode;
-    sHeaderUnmuteAfterPiPCloseLink = ownerShowsPost ? link : nil;
-    sHeaderUnmuteAfterPiPCloseOwner = ownerShowsPost ? owner : nil;
+    sHeaderUnmuteAfterPiPCloseLink = postLink;
+    sHeaderUnmuteAfterPiPCloseOwner = postLink ? sCommentsVCOwner : nil;
 }
 
 // =============================================================================

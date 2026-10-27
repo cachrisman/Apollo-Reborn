@@ -82,7 +82,7 @@ extern void ApolloVideoUnmute_PiPReleasedSound(void);
 // the card's), and a comments-origin card closing without a hand-back.
 extern void ApolloVideoUnmute_HeaderAdoptedPiPVideo(id visibilityOwner, id richMediaNode, id videoNode, BOOL audible);
 extern void ApolloVideoUnmute_FeedAdoptedPiPVideo(id richMediaNode, id videoNode, BOOL audible);
-extern void ApolloVideoUnmute_CommentsHeaderAfterPiPClose(id richMediaNode, AVPlayer *player, BOOL cardMuted);
+extern void ApolloVideoUnmute_CommentsHeaderAfterPiPClose(id richMediaNode, AVPlayer *player, id cardLink, BOOL cardMuted);
 // A pinned card closed over its still-visible feed home (keep-playing close):
 // mute the video it hands back and let the release re-apply the feed setting.
 extern void ApolloVideoUnmute_FeedVideoClosedOverFromPiP(id richMediaNode, id videoNode, AVPlayer *player);
@@ -1785,6 +1785,9 @@ static BOOL sPiPSessionHandbackInProgress = NO;
 - (void)teardownKeepPlaying:(BOOL)keepPlaying {
     AVPlayer *player = self.player;
     id richMediaNode = self.richMediaNode;
+    // The card's post, for the comments-origin close below: richMediaNode is
+    // weak and can be gone by now, and self.link is cleared further down.
+    id cardLink = self.link;
     BOOL sessionWasClaimed = self.sessionClaimedAudibly;
     BOOL wasGifContent = self.cardIsGifContent;
     // For the comments-origin close below: where the card came from, whether
@@ -1954,7 +1957,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         } else {
             ApolloLog(@"[PiP] Comments-origin card closed (keepPlaying=%d, cardMuted=%d) — header sound per Unmute Videos in Comments",
                       (int)keepPlaying, (int)cardMutedBeforeTeardown);
-            ApolloVideoUnmute_CommentsHeaderAfterPiPClose(richMediaNode, player, cardMutedBeforeTeardown);
+            ApolloVideoUnmute_CommentsHeaderAfterPiPClose(richMediaNode, player, cardLink, cardMutedBeforeTeardown);
         }
     } else if (wasActive && handingBack) {
         ApolloLog(@"[PiP] Card handed its video back (origin=%@) — the inline home already took its sound state",
