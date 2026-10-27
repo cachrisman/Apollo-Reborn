@@ -94,6 +94,11 @@ static __weak WKWebView *sYTPiPCurrentWebView;
 // releases them. Reset with every new player.
 static BOOL sYTPiPPlaying = NO;
 
+// YES while the current player is fullscreen after a restore from PiP; the
+// hold-back continues through it, because that video is still the one the
+// user is listening to.
+static BOOL sYTPiPRestoredToFullscreen = NO;
+
 // Provided by ApolloVideoUnmute.xm / ApolloPictureInPicture.xm (all three files
 // are Logos/ObjC++, so these declarations mangle identically to the definitions).
 // The raise mutes the Apollo players that Ambient alone kept silent; the restore
@@ -303,10 +308,12 @@ void ApolloYTPiP_ReassertMixableSession(NSString *why) {
 // A YouTube video playing in system PiP holds back Apollo's automatic unmutes
 // (feed auto-unmute, a comments header's), the way an audible card does under
 // PiP Keeps Sound: Apollo's videos keep playing muted beside it until the user
-// taps a speaker, which pauses YouTube (ApolloYTPiP_PauseForAppAudio). Paused
-// in PiP, it holds nothing back. No setting: the YouTube rules are fixed.
+// taps a speaker, which pauses YouTube (ApolloYTPiP_PauseForAppAudio). A PiP
+// restored to fullscreen keeps holding until it is paused or exits fullscreen.
+// Paused in PiP, it holds nothing back. No setting: the YouTube rules are fixed.
 BOOL ApolloYTPiP_HoldsBackAutomaticUnmute(void) {
-    return sYTPiPPlaying && [sYTPiPMode isEqualToString:@"picture-in-picture"];
+    return sYTPiPPlaying && ([sYTPiPMode isEqualToString:@"picture-in-picture"]
+        || ([sYTPiPMode isEqualToString:@"fullscreen"] && sYTPiPRestoredToFullscreen));
 }
 
 // Call after any change to sYTPiPPlaying or sYTPiPMode, with what
@@ -403,8 +410,10 @@ void ApolloYTPiP_PauseForAppAudio(NSString *why) {
     sYTPiPMode = [mode copy];
 
     if ([mode isEqualToString:@"picture-in-picture"]) {
+        sYTPiPRestoredToFullscreen = NO;
         ApolloYTPiPRaiseSession();
     } else if ([mode isEqualToString:@"inline"]) {
+        sYTPiPRestoredToFullscreen = NO;
         // PiP closed straight back to inline: run the teardown Apollo wanted
         // when its fullscreen window hid.
         ApolloYTPiPFlushHeld(YES, YES, @"PiP ended inline");
@@ -429,8 +438,13 @@ void ApolloYTPiP_PauseForAppAudio(NSString *why) {
         // applies in PiP mode), and the later exit from fullscreen goes through
         // the settle path, which restores it.
         BOOL restoredFromPiP = [previousMode isEqualToString:@"picture-in-picture"];
+        // Hold-back continues through a PiP restore to fullscreen (set before
+        // NoteHoldChanged below).
+        sYTPiPRestoredToFullscreen = restoredFromPiP;
         ApolloYTPiPFlushHeld(NO, !restoredFromPiP,
                              restoredFromPiP ? @"PiP restored to fullscreen" : @"fullscreen entered (not from PiP)");
+    } else {
+        sYTPiPRestoredToFullscreen = NO;
     }
     // Entering PiP while playing starts the hold-back; leaving PiP ends it.
     // After the session raise or restore above, so a re-applied feed unmute
@@ -467,6 +481,7 @@ void ApolloYTPiP_PauseForAppAudio(NSString *why) {
     BOOL wasHolding = ApolloYTPiP_HoldsBackAutomaticUnmute();
     sYTPiPMode = @"inline";
     sYTPiPPlaying = NO;
+    sYTPiPRestoredToFullscreen = NO;
     ApolloYTPiPNoteHoldChanged(wasHolding, @"new YouTube player");
 
     if (!sPiPNativeEnabled) {

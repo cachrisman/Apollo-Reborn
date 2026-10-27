@@ -2886,13 +2886,17 @@ static BOOL ShouldProtectAudioSession(void) {
 }
 
 // The Ambient downgrade is vetoed only because YouTube is in system PiP: no
-// Apollo video holds the sound. Playback stays (the raise's reason), but it
-// goes back to mixable, since a card or unmuted video that had the sound set
-// it non-mixable, and a non-mixable Apollo session and WebKit's own YouTube
-// session interrupt each other (phone pass F3/F3b: YouTube paused on its own,
-// Apollo's muted videos froze when YouTube resumed).
+// Apollo video holds the sound (auto-unmute, a hand-unmuted feed/header, the
+// fullscreen viewer — ApolloVideoUnmute_ProtectsAudioSession — or a card PiP).
+// Playback stays (the raise's reason), but it goes back to mixable, since a
+// card or unmuted video that had the sound set it non-mixable, and a
+// non-mixable Apollo session and WebKit's own YouTube session interrupt each
+// other (phone pass F3/F3b: YouTube paused on its own, Apollo's muted videos
+// froze when YouTube resumed).
+BOOL ApolloVideoUnmute_ProtectsAudioSession(void);
 static void ReassertMixableIfOnlyYouTubeProtects(void) {
-    if (sAutoUnmutedPlayer != nil || ApolloPiP_ShouldBlockAudioSessionDowngrade()) return;
+    if (sAutoUnmutedPlayer != nil || ApolloPiP_ShouldBlockAudioSessionDowngrade()
+        || ApolloVideoUnmute_ProtectsAudioSession()) return;
     if (!ApolloYTPiP_ShouldBlockAudioSessionDowngrade()) return;
     ApolloYTPiP_ReassertMixableSession(@"an Ambient downgrade was vetoed for the YouTube PiP");
 }
