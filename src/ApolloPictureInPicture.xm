@@ -5637,9 +5637,11 @@ static char kPiPPagerAppearedKey;
     sFSPiPWasMuted = !PiPPlayerIsDeliberatelyAudible(player);
     // A video that played to its end was not paused by the user, so the card
     // keeps its sound and restarts it (PiPScheduleFullscreenFixup already
-    // rewinds with PiPRewindIfStoppedAtEnd before play). A video the user
+    // rewinds with PiPRewindIfStoppedAtEnd before play). An ended video is one
+    // parked at its exact end; the broader 0.25 s PiPPlayerStoppedAtEnd window
+    // would swallow a deliberate pause just before the end. A video the user
     // paused mid-way still opens paused and silent (phone pass F1).
-    sFSPiPWasPlaying = player.rate != 0 || PiPPlayerStoppedAtEnd(player);
+    sFSPiPWasPlaying = player.rate != 0 || PiPPlayerParkedAtExactEnd(player);
     sFSPiPAudibleHandoff = !sFSPiPWasMuted && sFSPiPWasPlaying;
     sFSPiPLink = ApolloObjectIvar(self, "link");
     NSUInteger token = ++sFSPiPRequestToken;
