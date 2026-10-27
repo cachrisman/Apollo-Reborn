@@ -2446,7 +2446,10 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
     // activeAudioPlayer arbitration misses players that were unmuted by the
     // tweak rather than by Apollo), and give the inline native-PiP controller
     // a chance to arm (no scroll event fires for a mute-button tap).
-    if (playerForResume && ![playerForResume isMuted]) {
+    // Unmute taps only: a mute tap still reads unmuted here, because the mute
+    // dance lands at T+100ms (phone pass F4: muting a feed video paused the
+    // YouTube PiP and yielded the card's sound to a video going silent).
+    if (playerForResume && wasMutedBeforeTap && ![playerForResume isMuted]) {
         ApolloPiP_YieldAudioToPlayer(playerForResume, ApolloPiPSoundRequestManualTap, pipHeldSound);
         ApolloPiP_NoteInlineVideoAudible(videoNodeForResume, playerForResume);
         // A YouTube video in system PiP pauses too: the user just chose this
