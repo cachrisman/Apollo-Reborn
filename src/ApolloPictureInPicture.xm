@@ -461,6 +461,11 @@ static BOOL sFSPiPPending = NO;
 static AVPlayer *sFSPiPPlayer = nil;
 static BOOL sFSPiPWasMuted = NO;
 static BOOL sFSPiPWasPlaying = NO;
+// YES from the PiP-button tap (or the dismissal's resolve) of an audible,
+// playing fullscreen video until the card's first fullscreen fixup has claimed
+// the sound; while YES, ApolloPiP_ShouldBlockAudioSessionDowngrade vetoes the
+// dismissal mute dance's Ambient downgrade and deactivation (phone pass F2).
+static BOOL sFSPiPAudibleHandoff = NO;
 static id sFSPiPLink = nil;
 static NSUInteger sFSPiPRequestToken = 0; // keys each request's expiry failsafe
 // The request is for an ADOPTED shared player (autoplay on): its inline home
@@ -4157,6 +4162,11 @@ static BOOL PiPInlineShieldEngaged(AVPlayer *player) {
 
 BOOL ApolloPiP_ShouldBlockAudioSessionDowngrade(void) {
     if (sPiPSessionHandbackInProgress) return NO;
+    // Phone pass F2: audible fullscreen → card handoff. Between the viewer's
+    // dismissal mute dance (T+50ms Ambient + setActive:NO) and the card's first
+    // fixup (+250ms) nothing else holds Playback — without this shield iOS ends
+    // another app's interruption and Music blips before we reclaim the session.
+    if (sFSPiPAudibleHandoff) return YES;
     ApolloPiPController *controller = sPiPSharedController;
     if (!controller) return NO;
     // The in-app card blocks the downgrade only while it actually holds the
@@ -4891,6 +4901,9 @@ static void PiPScheduleFullscreenFixup(AVPlayer *player, BOOL wasMuted, BOOL was
     __weak AVPlayer *weakPlayer = player;
     __weak ApolloPiPController *weakController = cardController;
     NSUInteger generation = cardController.generation;
+    // Token for clearing sFSPiPAudibleHandoff after the first fixup: only this
+    // request's shield drops (a newer tap bumps the token and keeps its own).
+    NSUInteger handoffToken = sFSPiPRequestToken;
     // fullRestore = YES only on the first run (+250ms, dance settled): it may
     // touch mute/session state. The second run (+700ms) is a rate-only net for
     // stragglers (a trailing unpause/interruption can re-pause a beat later)
@@ -4927,7 +4940,13 @@ static void PiPScheduleFullscreenFixup(AVPlayer *player, BOOL wasMuted, BOOL was
         }
     };
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ fixup(YES); });
+                   dispatch_get_main_queue(), ^{
+        fixup(YES);
+        // Drop the F2 shield after the first fixup has had its chance to claim
+        // Playback. Clear even when fixup returned early (card gone) — otherwise
+        // a stale YES would keep blocking Ambient forever for this token.
+        if (sFSPiPRequestToken == handoffToken) sFSPiPAudibleHandoff = NO;
+    });
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ fixup(NO); });
 }
@@ -4977,7 +4996,10 @@ static void PiPResolveFullscreenPiPRequest(void) {
         sFSPiPShared = NO;
         sFSPiPSharedLayer = nil;
     });
-    if (!player) return;
+    if (!player) {
+        sFSPiPAudibleHandoff = NO;
+        return;
+    }
     sFSPiPResolvedAt = CFAbsoluteTimeGetCurrent();
 
     ApolloPiPController *controller = [ApolloPiPController sharedController];
@@ -4995,6 +5017,12 @@ static void PiPResolveFullscreenPiPRequest(void) {
             if (!controller.link && link) controller.link = link;
         }
         wasMuted = PiPFullscreenWasMutedAfterUnmuteOnOpen(controller, player, wasMuted, wasPlaying);
+        // "Unmute When Opened" can turn a muted tap into an audible card, or
+        // the reverse — recompute the F2 shield from the post-preference state.
+        sFSPiPAudibleHandoff = !wasMuted && wasPlaying;
+        if (sFSPiPAudibleHandoff) {
+            ApolloLog(@"[PiP] Fullscreen PiP: audible handoff — holding the audio session through the dismissal until the card claims it");
+        }
         PiPScheduleFullscreenFixup(player, wasMuted, wasPlaying, controller);
         return;
     }
@@ -5009,6 +5037,12 @@ static void PiPResolveFullscreenPiPRequest(void) {
         if (!controller.link && link) controller.link = link;
     }
     wasMuted = PiPFullscreenWasMutedAfterUnmuteOnOpen(controller, player, wasMuted, wasPlaying);
+    // "Unmute When Opened" can turn a muted tap into an audible card, or
+    // the reverse — recompute the F2 shield from the post-preference state.
+    sFSPiPAudibleHandoff = !wasMuted && wasPlaying;
+    if (sFSPiPAudibleHandoff) {
+        ApolloLog(@"[PiP] Fullscreen PiP: audible handoff — holding the audio session through the dismissal until the card claims it");
+    }
     PiPScheduleFullscreenFixup(player, wasMuted, wasPlaying, controller);
 }
 
@@ -5606,6 +5640,7 @@ static char kPiPPagerAppearedKey;
     // rewinds with PiPRewindIfStoppedAtEnd before play). A video the user
     // paused mid-way still opens paused and silent (phone pass F1).
     sFSPiPWasPlaying = player.rate != 0 || PiPPlayerStoppedAtEnd(player);
+    sFSPiPAudibleHandoff = !sFSPiPWasMuted && sFSPiPWasPlaying;
     sFSPiPLink = ApolloObjectIvar(self, "link");
     NSUInteger token = ++sFSPiPRequestToken;
     ApolloLog(@"[PiP] Fullscreen PiP button tapped (muted=%d, playing=%d, shared=%d, overComments=%d) — dismissing viewer",
@@ -5623,6 +5658,7 @@ static char kPiPPagerAppearedKey;
             sFSPiPLink = nil;
             sFSPiPShared = NO;
             sFSPiPSharedLayer = nil;
+            sFSPiPAudibleHandoff = NO;
         }
     });
     // The native X path: haptic + closeMethod=0 + dismissViewControllerAnimated.
