@@ -1014,6 +1014,9 @@ static const NSTimeInterval kPiPControlsAutoHideDelay = 3.0;
 // layer. Layers hidden with no known node (fullscreen shared path) live only in
 // pinnedHiddenLayers and come back at -unpin.
 @property (nonatomic, strong) NSMapTable<id, NSHashTable<AVPlayerLayer *> *> *hiddenLayersByHome;
+// Hide the node's layers drawing the card's player (also called by the back-pop walk
+// for a partly visible cell that gets no hold).
+- (void)hidePinnedLayersOfVideoNode:(id)videoNode richMediaNode:(id)richMediaNode;
 // Design doc "Settings" > 3, Return Video to Post When Scrolled Back: YES while
 // the card holds over a visible home (pinned, or the toggle is OFF), with that
 // home's inline layers hidden so Apollo's poster shows. Set by each visible
@@ -4734,6 +4737,8 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
         SEL holdNodeSelector = @selector(node);
         id holdRichMediaNode = nil;
         id holdVideoNode = nil;
+        BOOL partialCellSeen = NO;
+        NSInteger partialHiddenLayers = 0;
         for (UITableViewCell *cell in holdTable.visibleCells) {
             if (![cell respondsToSelector:holdNodeSelector]) continue;
             id cellNode = ((id (*)(id, SEL))objc_msgSend)(cell, holdNodeSelector);
@@ -4793,6 +4798,18 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
             if (!holdVideoNode && PiPIsVideoMidpointVisible(videoNode, cellNode)) {
                 holdRichMediaNode = richMediaNode;
                 holdVideoNode = videoNode;
+            } else {
+                // Partly on screen with the midpoint below the fold: no hold
+                // (the midpoint rule is unchanged), but Apollo may have handed
+                // this cell a fresh or reset AVPlayerLayer bound to the card's
+                // player, which would draw live beside the card until a later
+                // midpoint-visible event. Hide its layers now; no hold is
+                // recorded, and the restore paths already bring back layers
+                // that no longer draw the card's player.
+                [controller hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
+                NSHashTable *hiddenHere = [controller.hiddenLayersByHome objectForKey:videoNode];
+                partialHiddenLayers += (NSInteger)hiddenHere.count;
+                partialCellSeen = YES;
             }
         }
         if (holdVideoNode) {
@@ -4804,8 +4821,9 @@ static void PiPHandleFeedViewControllerAppeared(UIViewController *feedVC) {
                       appearReason);
             return;
         }
-        ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, our video's cell not on screen — card stays, dismissals skipped (nonShareable=%d)",
-                  appearReason, (int)controller.ownedNonShareable);
+        ApolloLog(@"[PiP] Feed appeared (%@), return-to-post off, no midpoint-visible cell with our player (partly visible cell=%d, layers hidden there=%ld) — card stays, dismissals skipped (nonShareable=%d)",
+                  appearReason, (int)partialCellSeen, (long)partialHiddenLayers,
+                  (int)controller.ownedNonShareable);
         return;
     }
 
