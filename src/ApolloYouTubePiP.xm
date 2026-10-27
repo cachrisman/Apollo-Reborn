@@ -172,8 +172,9 @@ static void ApolloYTPiPRaiseSession(void) {
 // set Playback first: Ambient + inactive with NotifyOthersOnDeactivation (the
 // user's interrupted music gets its resume cue), the same hand-back the card's
 // teardown does. Not while another protector is live at this moment: a card
-// holding the sound (or its System PiP / inline shield), an auto-unmuted
-// player, or an audible fullscreen player — the session is theirs then, and
+// holding the sound (or its System PiP / inline shield), or a live audible
+// player with a deliberate-unmute record (auto-unmuted, a feed or comments-
+// header video the user unmuted, the fullscreen viewer's) — the session is theirs then, and
 // they hand it back on their own paths. ApolloVideoUnmute's AVAudioSession
 // hooks veto the same cases independently, so the check here mostly decides
 // what the log says.

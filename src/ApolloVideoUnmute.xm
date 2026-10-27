@@ -558,14 +558,51 @@ static void SetVideoNodeMutedFlag(id videoNode, BOOL muted) {
 // A muted player is never deliberately audible, whatever its record. Exported
 // as ApolloVideoUnmute_IsDeliberatelyAudiblePlayer for the PiP module's
 // PiPPlayerIsDeliberatelyAudible and its card-side YouTube mute pass.
-BOOL ApolloVideoUnmute_IsPlayerPresentedFullscreen(AVPlayer *player);  // defined with the exports below
+//
+// The records are enumerated by DeliberateAudioRecordPlayer, the one list both
+// this read and ApolloVideoUnmute_ProtectsAudioSession walk, so "who holds the
+// sound deliberately" and "who needs the Playback session kept" cannot drift
+// apart. Each read is a stored pointer or a node/viewer ivar read — never a
+// -visibleCells walk (the feed record reads its own node's player), so it is
+// safe from a feed cell's visibility event.
+typedef NS_ENUM(NSUInteger, DeliberateAudioRecord) {
+    DeliberateAudioRecordAutoUnmuted,
+    DeliberateAudioRecordFeedAudible,
+    DeliberateAudioRecordHeaderUserUnmuted,
+    DeliberateAudioRecordFullscreen,
+    DeliberateAudioRecordCount
+};
+
+static NSString *DeliberateAudioRecordName(DeliberateAudioRecord record) {
+    switch (record) {
+        case DeliberateAudioRecordAutoUnmuted: return @"auto-unmuted";
+        case DeliberateAudioRecordFeedAudible: return @"feed audible video";
+        case DeliberateAudioRecordHeaderUserUnmuted: return @"header user-unmuted";
+        case DeliberateAudioRecordFullscreen: return @"fullscreen viewer";
+        default: return @"?";
+    }
+}
+
+// The player a record names right now, or nil.
+static AVPlayer *DeliberateAudioRecordPlayer(DeliberateAudioRecord record) {
+    switch (record) {
+        case DeliberateAudioRecordAutoUnmuted: return sAutoUnmutedPlayer;
+        case DeliberateAudioRecordFeedAudible: {
+            id feedAudibleVideoNode = sFeedAudibleVideoNode;
+            return feedAudibleVideoNode ? GetPlayerFromVideoNode(feedAudibleVideoNode) : nil;
+        }
+        case DeliberateAudioRecordHeaderUserUnmuted: return sHeaderUserUnmutedPlayer;
+        case DeliberateAudioRecordFullscreen: return PresentedFullscreenPlayer();
+        default: return nil;
+    }
+}
+
 static BOOL PlayerIsDeliberatelyAudible(AVPlayer *player) {
     if (!player || [player isMuted]) return NO;
-    if (player == sAutoUnmutedPlayer) return YES;
-    if (player == sHeaderUserUnmutedPlayer) return YES;
-    id feedAudibleVideoNode = sFeedAudibleVideoNode;
-    if (feedAudibleVideoNode && GetPlayerFromVideoNode(feedAudibleVideoNode) == player) return YES;
-    return ApolloVideoUnmute_IsPlayerPresentedFullscreen(player);
+    for (NSUInteger record = 0; record < DeliberateAudioRecordCount; record++) {
+        if (DeliberateAudioRecordPlayer((DeliberateAudioRecord)record) == player) return YES;
+    }
+    return NO;
 }
 
 // While YouTube's system PiP holds the session at non-mixable Playback, an
@@ -2901,17 +2938,28 @@ static BOOL PlayerIsLiveAudible(AVPlayer *player) {
     return player && player.currentItem && ![player isMuted] && [player rate] != 0.0f;
 }
 
-// YES while this module still needs the Playback session: the auto-unmuted
-// player is live and audible, or Apollo's fullscreen viewer is up with a live
-// audible player (the user unmuted it there; Apollo's own unmute claimed
-// Playback for it). A record alone is not enough — an auto-unmuted video that
-// ran to its end, or sits paused, protects nothing, and treating it as a
-// protector would leave Playback stuck and the user's interrupted audio
-// without its resume cue. Read by the PiP card's keep-playing hand-back and by
-// YouTube PiP's restore before either hands the session back to Ambient.
+// YES while this module still needs the Playback session: a player with a
+// deliberate-unmute record (the same records PlayerIsDeliberatelyAudible
+// reads: the auto-unmuted player, the feed video the user unmuted, the
+// comments header the user unmuted with its button, the fullscreen viewer's
+// player) is live and audible. A manual feed or header unmute is the sound's
+// holder as much as an auto-unmute: handing the session back to Ambient under
+// it silences it on the ring/silent switch. A record alone is not enough — a
+// video that ran to its end, or sits paused, protects nothing, and treating it
+// as a protector would leave Playback stuck and the user's interrupted audio
+// without its resume cue. Read by the PiP card's close and keep-playing
+// hand-back and by YouTube PiP's restore before any of them hands the session
+// back to Ambient.
 BOOL ApolloVideoUnmute_ProtectsAudioSession(void) {
-    if (PlayerIsLiveAudible(sAutoUnmutedPlayer)) return YES;
-    return PlayerIsLiveAudible(PresentedFullscreenPlayer());
+    for (NSUInteger record = 0; record < DeliberateAudioRecordCount; record++) {
+        AVPlayer *player = DeliberateAudioRecordPlayer((DeliberateAudioRecord)record);
+        if (PlayerIsLiveAudible(player)) {
+            ApolloLog(@"[VideoUnmute] Audio session protected by the %@ player %p (live and audible)",
+                      DeliberateAudioRecordName((DeliberateAudioRecord)record), player);
+            return YES;
+        }
+    }
+    return NO;
 }
 
 // YouTube PiP just raised the session to non-mixable Playback: mute the

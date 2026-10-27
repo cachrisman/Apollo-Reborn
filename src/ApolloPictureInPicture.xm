@@ -1878,12 +1878,20 @@ static BOOL sPiPSessionHandbackInProgress = NO;
             // interrupted music gets its resume cue. self.active is already
             // NO so our own blocking predicate passes this; if ANOTHER
             // protected player exists, the ApolloVideoUnmute hooks block it,
-            // which is the correct outcome.
-            AVAudioSession *session = [AVAudioSession sharedInstance];
-            [session setCategory:AVAudioSessionCategoryAmbient error:nil];
-            [session setActive:NO
-                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
-                         error:nil];
+            // which is the correct outcome. Those hooks know only the
+            // auto-unmuted player, so ask first: a card the user muted keeps
+            // its claim, and a feed or comments-header video the user then
+            // unmuted by hand (Allow — the card did not hold the sound) owns
+            // the session now; Ambient would silence it.
+            if (ApolloVideoUnmute_ProtectsAudioSession()) {
+                ApolloLog(@"[PiP] Closing a card that claimed the session — leaving Playback, another video deliberately holds the sound");
+            } else {
+                AVAudioSession *session = [AVAudioSession sharedInstance];
+                [session setCategory:AVAudioSessionCategoryAmbient error:nil];
+                [session setActive:NO
+                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                             error:nil];
+            }
         }
     } else if (keepPlaying && player && sessionWasClaimed && cardMutedBeforeTeardown) {
         // The hand-back twin of the release above. This card claimed the
@@ -1895,8 +1903,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         // interrupted music never get its resume cue. An audible hand-back
         // never gets here: -prepareHandBackSound cleared the claim, and the
         // adopting home keeps Playback. Left alone while another protector is
-        // live right now: an auto-unmuted or audible fullscreen player (the
-        // home's adoption may just have made this very player audible), or
+        // live right now: a live audible player with a deliberate-unmute
+        // record — auto-unmuted, a feed or comments-header video the user
+        // unmuted by hand, or the fullscreen viewer's (the home's adoption may
+        // just have made this very player audible), or
         // YouTube PiP's raised session (its veto in the ApolloVideoUnmute
         // hooks covers PiP mode only; a PiP restored to fullscreen keeps the
         // session raised without it). Those hooks veto the auto-unmuted and
