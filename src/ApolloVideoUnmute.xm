@@ -225,6 +225,23 @@ static __weak id sHeaderUnmuteAfterPiPClose = nil;
 static id sHeaderUnmuteAfterPiPCloseLink = nil;
 static __weak id sHeaderUnmuteAfterPiPCloseOwner = nil;
 
+// A comments header the PiP card handed its video back to muted
+// (ApolloVideoUnmute_HeaderAdoptedPiPVideo). Its player has to read muted, not
+// only its flag and icon: a fresh or swapped-in header player reads
+// muted == NO, silent only while the session is Ambient, and would sound on
+// the next Playback raise. The player can attach or be replaced any time after
+// the hand-back, so the record stays for the life of the comments screen and
+// is re-applied from the header's visibility events, its player retries, and
+// every Playback raise (MuteSilentHandBackHeaderBeforePlaybackRaise). Keyed
+// like the records above (node, post link, comments screen), so a rebuilt
+// header of the same post on the same screen inherits it. Dropped when the
+// screen goes, when the user unmutes that header with its button, when the
+// tweak deliberately unmutes it (UnmuteRichMediaNode), or when its player is
+// found deliberately audible or owned by a PiP card.
+static __weak id sHeaderSilentHandBackNode = nil;
+static id sHeaderSilentHandBackLink = nil;
+static __weak id sHeaderSilentHandBackScreen = nil;
+
 // =============================================================================
 // MARK: - Helpers
 // =============================================================================
@@ -295,6 +312,32 @@ static BOOL PiPPendingCommentsHeaderMatches(id richMediaNode) {
     if (ObjectsMatch(sPiPPendingCommentsHeaderNode, richMediaNode)) return YES;
     id link = sPiPPendingCommentsHeaderLink;
     id screen = sPiPPendingCommentsHeaderScreen;
+    if (!link || !screen || screen != sCommentsVCOwner) return NO;
+    return ObjectsMatch(link, ApolloObjectIvar(richMediaNode, "link"));
+}
+
+// The silent hand-back record (sHeaderSilentHandBack*), same keying rules.
+static void SetHeaderSilentHandBack(id richMediaNode) {
+    sHeaderSilentHandBackNode = richMediaNode;
+    sHeaderSilentHandBackLink = CommentsScreenPostLink(ApolloObjectIvar(richMediaNode, "link"));
+    sHeaderSilentHandBackScreen = sHeaderSilentHandBackLink ? sCommentsVCOwner : nil;
+}
+
+static void ClearHeaderSilentHandBack(void) {
+    sHeaderSilentHandBackNode = nil;
+    sHeaderSilentHandBackLink = nil;
+    sHeaderSilentHandBackScreen = nil;
+}
+
+static BOOL HeaderSilentHandBackPending(void) {
+    return sHeaderSilentHandBackNode != nil || sHeaderSilentHandBackLink != nil;
+}
+
+static BOOL HeaderSilentHandBackMatches(id richMediaNode) {
+    if (!richMediaNode || !HeaderSilentHandBackPending()) return NO;
+    if (ObjectsMatch(sHeaderSilentHandBackNode, richMediaNode)) return YES;
+    id link = sHeaderSilentHandBackLink;
+    id screen = sHeaderSilentHandBackScreen;
     if (!link || !screen || screen != sCommentsVCOwner) return NO;
     return ObjectsMatch(link, ApolloObjectIvar(richMediaNode, "link"));
 }
@@ -989,6 +1032,14 @@ static BOOL UnmuteRichMediaNode(id richMediaNode, id videoNode) {
     if (!ApolloPiP_IsOwnedPlayer(player) && ApolloPiP_HoldsBackAutomaticUnmute()) {
         ApolloLog(@"[VideoUnmute] PiP card holds the sound - holds back the auto-unmute of %p", player);
         return NO;
+    }
+
+    // A header a silent PiP hand-back left muted is being deliberately given
+    // the sound: the record ends here, before the Playback raise below (whose
+    // hook would otherwise mute this very player again).
+    if (HeaderSilentHandBackMatches(richMediaNode)) {
+        ApolloLog(@"[VideoUnmute] UnmuteRichMediaNode: header was left muted by a silent PiP hand-back - it gets the sound now, dropping that record");
+        ClearHeaderSilentHandBack();
     }
 
     BOOL alreadyUnmuted = ![player isMuted];
@@ -1702,6 +1753,65 @@ static BOOL ConsumePiPPendingCommentsHeader(id visibilityOwner, id richMediaNode
     return YES;
 }
 
+// Re-apply a silent PiP hand-back (sHeaderSilentHandBack*) to this header: its
+// player, whichever one it has now, must read muted. YES = this is that header
+// and it stays muted (the caller skips the Always auto-unmute, as the
+// hand-back's applied mark does for the original node). NO = not that header,
+// or its player has since been made audible deliberately (the record ends).
+// visibilityOwner may be nil (player retries).
+static BOOL ReapplyHeaderSilentHandBack(id visibilityOwner, id richMediaNode, id videoNode,
+                                        NSString *contextLabel) {
+    if (!HeaderSilentHandBackMatches(richMediaNode)) return NO;
+    // A header rebuilt by the scroll back (same post, new node): the record
+    // follows it, and its owner gets the applied mark the hand-back gave the
+    // original node's owner.
+    if (!ObjectsMatch(sHeaderSilentHandBackNode, richMediaNode)) {
+        ApolloLog(@"[VideoUnmute] %@ is a rebuilt header of the post a silent PiP hand-back left muted - rebinding the record", contextLabel);
+        SetHeaderSilentHandBack(richMediaNode);
+        if (visibilityOwner) {
+            objc_setAssociatedObject(visibilityOwner, kAutoUnmuteAppliedKey, @YES,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+    // Under the fullscreen viewer the header holds the very player the viewer
+    // shows, and the viewer's controls own its sound.
+    if (sPresentedMediaPageVC != nil) return YES;
+    AVPlayer *player = videoNode ? GetPlayerFromVideoNode(videoNode) : nil;
+    // No player yet: it stays pending for the next event or Playback raise.
+    if (!player) return YES;
+    if ([player isMuted]) {
+        SetVideoNodeMutedFlag(videoNode, YES);
+        SyncMuteButtonIcon(richMediaNode, YES);
+        return YES;
+    }
+    if (PlayerIsDeliberatelyAudible(player) || ApolloPiP_IsOwnedPlayer(player)) {
+        ApolloLog(@"[VideoUnmute] %@ silent PiP hand-back - player %p was deliberately given the sound since, dropping the record",
+                  contextLabel, player);
+        ClearHeaderSilentHandBack();
+        return NO;
+    }
+    ApolloLog(@"[VideoUnmute] %@ silent PiP hand-back - player %p reads unmuted (attached or replaced since), muting it",
+              contextLabel, player);
+    [player setMuted:YES];
+    SetVideoNodeMutedFlag(videoNode, YES);
+    SyncMuteButtonIcon(richMediaNode, YES);
+    return YES;
+}
+
+// Something is raising the session to Playback, which would make a header
+// player that only Ambient kept silent audible. Called from the AVAudioSession
+// category hooks before the change; main thread only (the record and the
+// nodes are main-thread state). Cheap when no silent hand-back is pending.
+static void MuteSilentHandBackHeaderBeforePlaybackRaise(void) {
+    if (!HeaderSilentHandBackPending() || ![NSThread isMainThread]) return;
+    id richMediaNode = sCommentsRichMediaNode;
+    if (!HeaderSilentHandBackMatches(richMediaNode)) richMediaNode = sHeaderSilentHandBackNode;
+    if (!richMediaNode) return;
+    id videoNode = GetVideoNodeFromRichMediaNode(richMediaNode);
+    if (!videoNode) return;
+    ReapplyHeaderSilentHandBack(nil, richMediaNode, videoNode, @"Comments header (Playback raise)");
+}
+
 static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
                                                    id richMediaNode,
                                                    unsigned long long event,
@@ -1794,6 +1904,11 @@ static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
                 && ConsumePiPPendingCommentsHeader(strongOwner, rmNode, vNode, contextLabel)) {
                 return;
             }
+            // A silent PiP hand-back: the player that just attached is muted too.
+            if (ReapplyHeaderSilentHandBack(strongOwner, rmNode, vNode,
+                                            [contextLabel stringByAppendingString:@" retry"])) {
+                return;
+            }
 
             if (sUnmuteCommentsVideos == 2 && sPresentedMediaPageVC == nil
                 && !objc_getAssociatedObject(strongOwner, kAutoUnmuteAppliedKey)) {
@@ -1821,6 +1936,9 @@ static void HandleCommentsRichMediaVisibilityEvent(id visibilityOwner,
     // The card's release found this header off screen and left it pending.
     // Before the mode and applied gates for the same reason.
     if (ConsumePiPPendingCommentsHeader(visibilityOwner, richMediaNode, videoNode, contextLabel)) return;
+    // The card handed this header its video back muted: whatever player it
+    // has now stays muted, and Always does not unmute it.
+    if (ReapplyHeaderSilentHandBack(visibilityOwner, richMediaNode, videoNode, contextLabel)) return;
 
     if (sUnmuteCommentsVideos != 2) return;
     if (unmuteApplied) return;
@@ -2194,6 +2312,13 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
     // The tap toggles, so the pre-tap state names the direction unambiguously —
     // post-%orig state can't, because the mute dance only lands at T+100ms.
     BOOL wasMutedBeforeTap = playerForResume && [playerForResume isMuted];
+    // The user unmutes a header a silent PiP hand-back left muted: their tap
+    // ends that record (a mute tap keeps it; it says the same thing). Before
+    // %orig, so the Playback raise inside Apollo's unmute is not re-muted.
+    if (wasMutedBeforeTap && HeaderSilentHandBackMatches(self)) {
+        ApolloLog(@"[VideoUnmute] User unmuted the header a silent PiP hand-back left muted - dropping that record");
+        ClearHeaderSilentHandBack();
+    }
     // Whether the PiP card held the sound, read BEFORE %orig: Apollo's native
     // unmute (VideoSharingManager.setActiveAudioPlayer) mutes the card's
     // player inside %orig, so a reading taken afterwards would say the card
@@ -2699,6 +2824,9 @@ static BOOL ShouldProtectAudioSession(void) {
         ApolloLog(@"[VideoUnmute] Blocking setCategory:Ambient (mode:options: variant)");
         return YES;
     }
+    // A header a silent PiP hand-back left muted must not sound when the
+    // session is raised (see MuteSilentHandBackHeaderBeforePlaybackRaise).
+    if ([category isEqualToString:AVAudioSessionCategoryPlayback]) MuteSilentHandBackHeaderBeforePlaybackRaise();
     return %orig;
 }
 
@@ -2707,6 +2835,7 @@ static BOOL ShouldProtectAudioSession(void) {
         ApolloLog(@"[VideoUnmute] Blocking setCategory:Ambient (short variant)");
         return YES;
     }
+    if ([category isEqualToString:AVAudioSessionCategoryPlayback]) MuteSilentHandBackHeaderBeforePlaybackRaise();
     return %orig;
 }
 
@@ -2777,6 +2906,10 @@ static BOOL ShouldProtectAudioSession(void) {
         }
         ClearHeaderUnmuteAfterPiPClose();
         ClearPiPPendingCommentsHeader();
+        if (HeaderSilentHandBackPending()) {
+            ApolloLog(@"[VideoUnmute] CommentsVC viewWillAppear — dropping the previous post's silent PiP hand-back");
+        }
+        ClearHeaderSilentHandBack();
     }
     // When isSameVC=YES (returning from MediaPageVC or gesture cancel),
     // refs are preserved so MediaPageVC.viewDidDisappear's dispatch_after
@@ -2835,6 +2968,10 @@ static BOOL ShouldProtectAudioSession(void) {
         }
         ClearHeaderUnmuteAfterPiPClose();
         ClearPiPPendingCommentsHeader();
+        if (HeaderSilentHandBackPending()) {
+            ApolloLog(@"[VideoUnmute] CommentsVC viewDidDisappear — dropping the silent PiP hand-back");
+        }
+        ClearHeaderSilentHandBack();
 
         if (wasNavigatingBack && sAutoUnmutedPlayer) {
             // Back navigation: keep sAutoUnmutedPlayer alive briefly so
@@ -3421,11 +3558,12 @@ static void ScheduleFeedReapplyAfterPiP(UITableView *table) {
 
 // The silent hand-back found no player on the header yet, or a fresh one may
 // replace the card's: either attaches asynchronously after the hand-back, with
-// no visibility event of its own. Mute it when it shows up (same 500ms beat
-// as the header's own player retry), only while this is still the tracked
-// header and nothing deliberate has given that player the sound meanwhile
-// (the user's mute-button tap, an auto-unmute, the fullscreen viewer, or
-// another PiP card owning it).
+// no visibility event of its own. Re-check on the header's 500ms player-retry
+// beat for about 2 seconds (ReapplyHeaderSilentHandBack: mute whatever player
+// it has unless something deliberate gave it the sound). This is only the
+// quick path: the record (sHeaderSilentHandBack*) outlives these retries, so a
+// player that attaches or is swapped in later is still muted by the header's
+// next visibility event or the next Playback raise.
 static void MuteHeaderHandedBackSilentWhenPlayerAttaches(id richMediaNode, id videoNode,
                                                          NSUInteger attemptsRemaining) {
     if (attemptsRemaining == 0 || !richMediaNode || !videoNode) return;
@@ -3436,33 +3574,21 @@ static void MuteHeaderHandedBackSilentWhenPlayerAttaches(id richMediaNode, id vi
         id rmNode = weakRichMediaNode;
         id vNode = weakVideoNode;
         if (!rmNode || !vNode) return;
+        if (!HeaderSilentHandBackMatches(rmNode)) {
+            ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - record gone (post left, or the header was given the sound), stopping");
+            return;
+        }
         if (!ObjectsMatch(rmNode, sCommentsRichMediaNode)) {
-            ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - no longer the tracked header, stopping");
+            ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - no longer the tracked header, its next visible event re-applies");
             return;
         }
-        AVPlayer *player = GetPlayerFromVideoNode(vNode);
-        if (!player) {
-            if (attemptsRemaining > 1) {
-                MuteHeaderHandedBackSilentWhenPlayerAttaches(rmNode, vNode, attemptsRemaining - 1);
-            } else {
-                ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - still no player, giving up");
-            }
-            return;
+        if (!ReapplyHeaderSilentHandBack(nil, rmNode, vNode, @"Comments header silent hand-back retry")) return;
+        if (attemptsRemaining > 1) {
+            MuteHeaderHandedBackSilentWhenPlayerAttaches(rmNode, vNode, attemptsRemaining - 1);
+        } else {
+            ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - done; the record stays for later players (player=%p)",
+                      GetPlayerFromVideoNode(vNode));
         }
-        if ([player isMuted]) {
-            SetVideoNodeMutedFlag(vNode, YES);
-            SyncMuteButtonIcon(rmNode, YES);
-            return;
-        }
-        if (PlayerIsDeliberatelyAudible(player) || ApolloPiP_IsOwnedPlayer(player)) {
-            ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - player %p was given the sound meanwhile, leaving it",
-                      player);
-            return;
-        }
-        ApolloLog(@"[VideoUnmute] Comments header silent hand-back retry - player %p attached, muting it", player);
-        [player setMuted:YES];
-        SetVideoNodeMutedFlag(vNode, YES);
-        SyncMuteButtonIcon(rmNode, YES);
     });
 }
 
@@ -3482,6 +3608,9 @@ void ApolloVideoUnmute_HeaderAdoptedPiPVideo(id visibilityOwner, id richMediaNod
     if (PiPPendingCommentsHeaderMatches(richMediaNode)) {
         ClearPiPPendingCommentsHeader();
     }
+    // Nor does an earlier silent hand-back: the muted branch below records a
+    // fresh one, an audible hand-back ends it.
+    if (HeaderSilentHandBackMatches(richMediaNode)) ClearHeaderSilentHandBack();
 
     AVPlayer *player = GetPlayerFromVideoNode(videoNode);
     if (audible) {
@@ -3495,9 +3624,11 @@ void ApolloVideoUnmute_HeaderAdoptedPiPVideo(id visibilityOwner, id richMediaNod
         if (player && ![player isMuted]) [player setMuted:YES];
         SetVideoNodeMutedFlag(videoNode, YES);
         SyncMuteButtonIcon(richMediaNode, YES);
-        // No player yet: wait for it. A player now: one recheck, for a fresh
-        // player swapped in after -restoreInline (compact mode).
-        MuteHeaderHandedBackSilentWhenPlayerAttaches(richMediaNode, videoNode, player ? 1 : 4);
+        // Recorded for the life of the comments screen: whatever player the
+        // header has later (none yet, or a fresh one swapped in after
+        // -restoreInline in compact mode) is muted too.
+        SetHeaderSilentHandBack(richMediaNode);
+        MuteHeaderHandedBackSilentWhenPlayerAttaches(richMediaNode, videoNode, 4);
     }
 }
 
