@@ -5209,6 +5209,141 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
 %end
 
 // ---------------------------------------------------------------------------
+// Fullscreen page swipes and "When Another Video Gets Sound". The pager's
+// first appearance arms one decision (MediaPageViewController viewWillAppear:,
+// below), which the first viewer to lay out with a player makes. Swiping to
+// another video page of the same viewer is another video getting the sound
+// too, so each newly current video page is decided the same way: same helper,
+// same request, same conditions. The state lives on the pager and exists only
+// for a pager whose opening armed the first decision (a different post, a card
+// up, not the fullscreen→PiP round trip): a pager that made no first decision
+// makes none on a swipe either.
+// ---------------------------------------------------------------------------
+static char kPiPPagerSoundStateKey;
+
+@interface ApolloPiPPagerSoundState : NSObject
+// The page player this pager last decided for (or found adopting the card's
+// player). Repeat layout passes of the same page compare against it, so a
+// page is decided once per time it becomes current. Weak: a closed page's
+// player must not be kept alive for this; nil never matches a live player.
+@property (nonatomic, weak) AVPlayer *decidedPlayer;
+// The card's debounced sound reading taken when the current page change
+// began (an interactive swipe or a keyboard next/previous), before the new
+// page's player existed and Apollo's fullscreen unmute could mute the card —
+// the swipe's counterpart of soundHeldWhenViewerOpened. Meaningful only while
+// pageChangeReadingTaken; a page change with no reading uses the live value.
+@property (nonatomic, assign) BOOL heldSoundAtPageChange;
+@property (nonatomic, assign) BOOL pageChangeReadingTaken;
+@end
+
+@implementation ApolloPiPPagerSoundState
+@end
+
+static ApolloPiPPagerSoundState *PiPPagerSoundState(UIViewController *pager) {
+    return pager ? objc_getAssociatedObject(pager, &kPiPPagerSoundStateKey) : nil;
+}
+
+// A fullscreen viewer's player: the owned `player` ivar, else the adopted
+// shared layer's player (playerLayerContainerView.playerLayer). nil for an
+// image page and for a video page whose player is not attached yet.
+static AVPlayer *PiPFullscreenViewerPlayer(id viewer) {
+    AVPlayer *player = ApolloObjectIvar(viewer, "player");
+    if (!player) {
+        id container = ApolloObjectIvar(viewer, "playerLayerContainerView");
+        id playerLayer = ApolloObjectIvar(container, "playerLayer");
+        if ([playerLayer isKindOfClass:[AVPlayerLayer class]]) {
+            player = [(AVPlayerLayer *)playerLayer player];
+        }
+    }
+    return player;
+}
+
+// A page change is starting on an armed pager: read whether the card holds the
+// sound now, before the incoming page's player can take it.
+static void PiPNotePagerPageChangeStarting(UIViewController *pager) {
+    ApolloPiPPagerSoundState *state = PiPPagerSoundState(pager);
+    if (!state) return;
+    state.heldSoundAtPageChange = ApolloPiP_CardHoldsSound();
+    state.pageChangeReadingTaken = YES;
+}
+
+// The sound decision for the pager's CURRENT page, the per-page counterpart of
+// the first-appearance decision in MediaViewerController viewDidLayoutSubviews.
+// Returns NO only when the current page has no player yet (an image page, or a
+// video page still attaching one), so the caller may retry; YES when the page
+// was decided or needs no decision.
+static BOOL PiPDecideFullscreenPageSound(UIViewController *pager, UIViewController *viewer, AVPlayer *player) {
+    ApolloPiPPagerSoundState *state = PiPPagerSoundState(pager);
+    if (!state) return YES;
+    // Only the page on screen: a neighbour laid out mid-swipe may never become
+    // current (a cancelled swipe), and viewControllers updates on completion.
+    if (![pager respondsToSelector:@selector(viewControllers)]
+        || [[(UIPageViewController *)pager viewControllers] firstObject] != viewer) {
+        return YES;
+    }
+    if (!player) return NO;
+    if (player == state.decidedPlayer) return YES;
+    ApolloPiPController *controller = sPiPSharedController;
+    if (!controller || !controller.active || controller.restoring) return YES;
+    // The fullscreen→PiP button's own dismissal round trip, not a page change.
+    if (sFSPiPPending) return YES;
+    // Same conditions as the first appearance: the card's own post is not
+    // another video (a card opened since then, e.g. from a comments pane over
+    // this viewer, may be this pager's post).
+    id pageLink = ApolloObjectIvar(pager, "link");
+    id cardLink = controller.link;
+    if (pageLink && cardLink && (pageLink == cardLink || [pageLink isEqual:cardLink])) {
+        state.decidedPlayer = player;
+        return YES;
+    }
+    state.decidedPlayer = player;
+    // The first appearance's decision is still armed (the viewer opened on an
+    // image page): this page makes it, with the reading from the opening.
+    BOOL held;
+    if (controller.viewerDecisionPending) {
+        controller.viewerDecisionPending = NO;
+        held = controller.soundHeldWhenViewerOpened;
+    } else if (state.pageChangeReadingTaken) {
+        held = state.heldSoundAtPageChange;
+    } else {
+        held = ApolloPiP_CardHoldsSound();
+    }
+    state.pageChangeReadingTaken = NO;
+    if (player == controller.player) {
+        ApolloLog(@"[PiP] Fullscreen page adopted the card's player — no sound decision");
+        return YES;
+    }
+    ApolloLog(@"[PiP] Fullscreen viewer paged to another video, player %p (card held the sound when the page changed: %d)",
+              player, (int)held);
+    ApolloPiP_YieldAudioToPlayer(player, ApolloPiPSoundRequestFullscreen, held);
+    return YES;
+}
+
+// After a completed page change: the incoming viewer's layout passes ran while
+// it was not yet current, and no reliable layout pass follows, so decide here.
+// Its player may still be attaching: retry a few times (the viewer's own
+// layout pass, when the player materializes, decides too; whichever is first
+// wins and the other sees decidedPlayer).
+static void PiPDecideCurrentFullscreenPage(UIViewController *pager, NSUInteger attempts) {
+    if (!PiPPagerSoundState(pager) || ![pager respondsToSelector:@selector(viewControllers)]) return;
+    UIViewController *viewer = [[(UIPageViewController *)pager viewControllers] firstObject];
+    // Only MediaViewerController pages can hold a player.
+    if (!viewer || (sPiPMediaViewerClass && ![viewer isMemberOfClass:sPiPMediaViewerClass])) return;
+    if (PiPDecideFullscreenPageSound(pager, viewer, PiPFullscreenViewerPlayer(viewer))) return;
+    if (attempts <= 1) {
+        ApolloLog(@"[PiP] Fullscreen page has no player after the page change (image page, or still loading) — no sound decision yet");
+        return;
+    }
+    __weak UIViewController *weakPager = pager;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIViewController *strongPager = weakPager;
+        if (!strongPager) return;
+        PiPDecideCurrentFullscreenPage(strongPager, attempts - 1);
+    });
+}
+
+// ---------------------------------------------------------------------------
 // MediaViewerController adopts the shared player layer in viewDidLayoutSubviews
 // (sub_100366fa4) when fullscreen opens. If fullscreen takes the player we own,
 // yield: close the card but keep playback running — fullscreen owns it now.
@@ -5232,14 +5367,7 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
     if (!controller) return;
     if (!controller.active && !controller.inlineNativePiP) return;
 
-    AVPlayer *fullscreenPlayer = ApolloObjectIvar(self, "player");
-    if (!fullscreenPlayer) {
-        id container = ApolloObjectIvar(self, "playerLayerContainerView");
-        id playerLayer = ApolloObjectIvar(container, "playerLayer");
-        if ([playerLayer isKindOfClass:[AVPlayerLayer class]]) {
-            fullscreenPlayer = [(AVPlayerLayer *)playerLayer player];
-        }
-    }
+    AVPlayer *fullscreenPlayer = PiPFullscreenViewerPlayer(self);
     if (!fullscreenPlayer) return;
 
     if (controller.active && fullscreenPlayer == controller.player
@@ -5295,8 +5423,14 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
     // it here would open fullscreen stopped (Review Focus 5). The branches
     // above run first, so an adopted or same-content card is already gone
     // (teardown clears the flag) and never reaches the decision.
+    UIViewController *soundPager = PiPMediaPageVCForChild((UIViewController *)self);
     if (controller.viewerDecisionPending) {
         controller.viewerDecisionPending = NO;
+        // Later page swipes compare against this player and take their own
+        // reading (PiPDecideFullscreenPageSound).
+        ApolloPiPPagerSoundState *pagerSound = PiPPagerSoundState(soundPager);
+        pagerSound.decidedPlayer = fullscreenPlayer;
+        pagerSound.pageChangeReadingTaken = NO;
         if (controller.active && fullscreenPlayer != controller.player) {
             ApolloLog(@"[PiP] Fullscreen viewer of another video has its player %p (card held the sound when it opened: %d)",
                       fullscreenPlayer, (int)controller.soundHeldWhenViewerOpened);
@@ -5305,6 +5439,10 @@ BOOL ApolloPiP_WillHandleFullscreenDismiss(void) {
         } else {
             ApolloLog(@"[PiP] Fullscreen viewer adopted the card's player — no sound decision");
         }
+    } else {
+        // A page this viewer paged to after the first decision (no-op unless
+        // this viewer is the armed pager's current page with a new player).
+        PiPDecideFullscreenPageSound(soundPager, (UIViewController *)self, fullscreenPlayer);
     }
     // Fullscreen creates its own (dormant) AVPictureInPictureController on the
     // shared layer — retire our inline one to avoid two controllers on it.
@@ -5362,8 +5500,29 @@ static char kPiPPagerAppearedKey;
     // instant must not read as "not holding".
     controller.soundHeldWhenViewerOpened = ApolloPiP_CardHoldsSound();
     controller.viewerDecisionPending = YES;
+    // This pager also decides each video page it is swiped to.
+    objc_setAssociatedObject(pager, &kPiPPagerSoundStateKey, [ApolloPiPPagerSoundState new],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     ApolloLog(@"[PiP] Fullscreen viewer of another post opening (card holds the sound: %d) — deciding once its player is known",
               (int)controller.soundHeldWhenViewerOpened);
+}
+
+// Interactive swipe starting: read the card's sound before the incoming
+// page's player can take it.
+- (void)pageViewController:(id)pageViewController willTransitionToViewControllers:(id)pendingViewControllers {
+    %orig;
+    PiPNotePagerPageChangeStarting((UIViewController *)self);
+}
+
+// Hardware-keyboard paging (keyCommands): same reading as a swipe.
+- (void)nextPicture {
+    PiPNotePagerPageChangeStarting((UIViewController *)self);
+    %orig;
+}
+
+- (void)previousPicture {
+    PiPNotePagerPageChangeStarting((UIViewController *)self);
+    %orig;
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -5375,16 +5534,30 @@ static char kPiPPagerAppearedKey;
         ApolloLog(@"[PiP] Fullscreen viewer closed before its player was known — dropping the sound decision");
         controller.viewerDecisionPending = NO;
     }
+    // A closing viewer makes no more page decisions (its pages can lay out
+    // once more on the way out). One that is only covered keeps its state.
+    UIViewController *pager = (UIViewController *)self;
+    if (pager.isBeingDismissed || pager.isMovingFromParentViewController) {
+        objc_setAssociatedObject(pager, &kPiPPagerSoundStateKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
     PiPResolveFullscreenPiPRequest();
 }
 
 // Album page swipes: viewControllers (and so the current page's player) only
 // updates when the transition completes — no reliable layout pass follows, so
-// refresh the button's visibility here too.
+// refresh the button's visibility here too, and make the new page's sound
+// decision (retrying while its player attaches). A cancelled swipe drops the
+// reading it took: the page on screen did not change.
 - (void)pageViewController:(id)pageViewController didFinishAnimating:(BOOL)finished
    previousViewControllers:(id)previousViewControllers transitionCompleted:(BOOL)completed {
     %orig;
     if (completed) PiPRefreshFullscreenPiPButton(self);
+    UIViewController *pager = (UIViewController *)self;
+    if (completed) {
+        PiPDecideCurrentFullscreenPage(pager, 4);
+    } else {
+        PiPPagerSoundState(pager).pageChangeReadingTaken = NO;
+    }
 }
 
 %new
