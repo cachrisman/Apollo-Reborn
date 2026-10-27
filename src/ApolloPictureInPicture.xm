@@ -140,6 +140,106 @@ static AVPlayerLayer *PiPInlinePlayerLayerForVideoNode(id videoNode) {
     return [layer isKindOfClass:[AVPlayerLayer class]] ? layer : nil;
 }
 
+// A comments-header video node has no poster: lldb showed image=nil, URL=nil,
+// placeholderEnabled=0, and its AVPlayerLayer is the only content. Hiding that
+// layer under a card that holds over the header would leave an empty grey box
+// (feed cells have a preview image, so there hiding the layer shows a poster).
+// So while a hold/pin hides a header's layers we give the node the post's
+// preview image as its URL, and take it away when the layers come back. Only
+// nodes the tweak set it on are tracked (associated object holding the URL we
+// set); a node whose image or URL Apollo set is never touched. Main thread only.
+static const void *kPiPHeaderPosterKey = &kPiPHeaderPosterKey;
+static NSHashTable *sPiPHeaderPosterNodes; // weak; every node we set a poster on
+
+// Apollo hands feed cells the link's Reddit preview image as their poster; the
+// comments header's video node gets none, so we derive the same URL from the
+// RDKLink (a RedditKit class in Apollo's binary, reached by selector only).
+// Order: previewMedia.sourceImage, else the widest previewMedia.images item,
+// else thumbnailURL. Reddit's "self"/"default"/"nsfw" thumbnail placeholders
+// are not URLs, so only http(s) NSURLs are accepted. Preview URLs are sometimes
+// HTML-escaped ("&amp;"), which Reddit's CDN rejects, so unescape them.
+static NSURL *PiPHeaderPosterURLForLink(id link) {
+    if (!link) return nil;
+    NSURL *(^usable)(id) = ^NSURL *(id candidate) {
+        if (![candidate isKindOfClass:[NSURL class]]) return nil;
+        NSURL *url = candidate;
+        NSString *scheme = url.scheme.lowercaseString;
+        if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) return nil;
+        NSString *abs = url.absoluteString;
+        if ([abs containsString:@"&amp;"]) {
+            NSURL *fixed = [NSURL URLWithString:[abs stringByReplacingOccurrencesOfString:@"&amp;" withString:@"&"]];
+            return fixed ?: url;
+        }
+        return url;
+    };
+    id media = ApolloSendObject(link, @selector(previewMedia));
+    NSURL *url = usable(ApolloSendObject(ApolloSendObject(media, @selector(sourceImage)), @selector(URL)));
+    if (!url) {
+        id best = nil;
+        CGFloat bestWidth = -1;
+        id images = ApolloSendObject(media, @selector(images));
+        if ([images isKindOfClass:[NSArray class]]) {
+            for (id item in (NSArray *)images) {
+                if (!usable(ApolloSendObject(item, @selector(URL)))) continue;
+                // KVC: the scalar type of `width` is not known here, NSNumber covers any.
+                CGFloat width = 0;
+                if ([item respondsToSelector:@selector(width)]) {
+                    width = [[item valueForKey:@"width"] doubleValue];
+                }
+                if (width > bestWidth) { bestWidth = width; best = item; }
+            }
+        }
+        if (best) url = usable(ApolloSendObject(best, @selector(URL)));
+    }
+    if (!url) url = usable(ApolloSendObject(link, @selector(thumbnailURL)));
+    return url;
+}
+
+static void PiPApplyHeaderPoster(id videoNode, id link) {
+    if (!videoNode || objc_getAssociatedObject(videoNode, kPiPHeaderPosterKey)) return;
+    SEL imageSel = @selector(image);
+    SEL urlSel = @selector(URL);
+    SEL setURLSel = @selector(setURL:);
+    if (![videoNode respondsToSelector:imageSel] || ![videoNode respondsToSelector:urlSel]
+        || ![videoNode respondsToSelector:setURLSel]) return;
+    // Apollo's own poster (or an image already loaded) wins: setURL: after an
+    // image was set is ignored by ASNetworkImageNode anyway.
+    if (((id (*)(id, SEL))objc_msgSend)(videoNode, imageSel)
+        || ((id (*)(id, SEL))objc_msgSend)(videoNode, urlSel)) return;
+    NSURL *url = PiPHeaderPosterURLForLink(link);
+    if (!url) {
+        ApolloLog(@"[PiP] Header video node %p has no poster and the post has no usable preview URL — leaving it", videoNode);
+        return;
+    }
+    ((void (*)(id, SEL, NSURL *))objc_msgSend)(videoNode, setURLSel, url);
+    objc_setAssociatedObject(videoNode, kPiPHeaderPosterKey, url, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!sPiPHeaderPosterNodes) sPiPHeaderPosterNodes = [NSHashTable weakObjectsHashTable];
+    [sPiPHeaderPosterNodes addObject:videoNode];
+    ApolloLog(@"[PiP] Gave header video node %p a poster from the post preview (%@)", videoNode, url.host);
+}
+
+static void PiPClearHeaderPoster(id videoNode) {
+    if (!videoNode) return;
+    NSURL *ours = objc_getAssociatedObject(videoNode, kPiPHeaderPosterKey);
+    if (!ours) return;
+    objc_setAssociatedObject(videoNode, kPiPHeaderPosterKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    [sPiPHeaderPosterNodes removeObject:videoNode];
+    // Only take the URL away if it is still the one we set.
+    SEL urlSel = @selector(URL);
+    SEL setURLSel = @selector(setURL:);
+    if ([videoNode respondsToSelector:urlSel] && [videoNode respondsToSelector:setURLSel]) {
+        NSURL *current = ((NSURL * (*)(id, SEL))objc_msgSend)(videoNode, urlSel);
+        if ([current isEqual:ours]) {
+            ((void (*)(id, SEL, NSURL *))objc_msgSend)(videoNode, setURLSel, nil);
+        }
+    }
+    ApolloLog(@"[PiP] Removed the header video node %p's poster", videoNode);
+}
+
+static void PiPClearAllHeaderPosters(void) {
+    for (id node in sPiPHeaderPosterNodes.allObjects) PiPClearHeaderPoster(node);
+}
+
 // Suppress (or restore) an inline AVPlayerLayer while the pinned card shows
 // its player. `hidden` alone is not enough: the layer reports hidden=1 yet its
 // remote video sublayers (FigVideoContainerLayerForVideoReceiver) keep drawing
@@ -1490,6 +1590,10 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     if (!self.pinnedHiddenLayers) self.pinnedHiddenLayers = [NSHashTable weakObjectsHashTable];
     [self hidePinnedInlineLayer:inlineLayer home:videoNode];
     [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
+    // A comments-header home has no poster to show through the hidden layer.
+    if (origin == ApolloPiPCardOriginComments) {
+        PiPApplyHeaderPoster(videoNode, ApolloObjectIvar(richMediaNode, "link") ?: self.link);
+    }
     ApolloLog(@"[PiP] Pinned takeover of player %p (inline layers hidden: %lu)",
               player, (unsigned long)self.pinnedHiddenLayers.count);
     // Diagnostic: confirm nothing (Texture state sync, Apollo's layer sharing)
@@ -1568,7 +1672,11 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         [self.pinnedHiddenLayers removeObject:layer];
         restored++;
     }
-    if (homeLayers.allObjects.count == 0) [self.hiddenLayersByHome removeObjectForKey:homeVideoNode];
+    if (homeLayers.allObjects.count == 0) {
+        [self.hiddenLayersByHome removeObjectForKey:homeVideoNode];
+        // Nothing hidden under this home any more: its header poster (if we set one) goes too.
+        PiPClearHeaderPoster(homeVideoNode);
+    }
     return restored;
 }
 
@@ -1585,6 +1693,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.heldHomeIsCommentsHeader = NO;
     // Every per-home layer is also in pinnedHiddenLayers, unhidden below.
     [self.hiddenLayersByHome removeAllObjects];
+    PiPClearAllHeaderPosters();
     // The table alone decides whether there is anything to unhide: a hold with
     // Return Video to Post OFF hides layers on a card that was never pinned.
     if (self.pinnedHiddenLayers.count == 0) return;
@@ -1640,8 +1749,13 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     id previousHeld = self.heldHomeVideoNode;
     if (self.homeVisibleUnderCard && previousHeld && previousHeld != videoNode) {
         [self restoreStaleLayersOfHome:previousHeld includeDetached:NO];
+        PiPClearHeaderPoster(previousHeld);
     }
     [self hidePinnedLayersOfVideoNode:videoNode richMediaNode:richMediaNode];
+    // The header's video node has no poster of its own (see PiPApplyHeaderPoster).
+    if (inCommentsHeader) {
+        PiPApplyHeaderPoster(videoNode, ApolloObjectIvar(richMediaNode, "link") ?: self.link);
+    }
     // Log on a new hold only: visibility events arrive on every scroll tick.
     BOOL newHold = !self.homeVisibleUnderCard || previousHeld != videoNode
                 || self.heldHomeIsCommentsHeader != inCommentsHeader;
@@ -1673,6 +1787,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
     self.heldHomeVideoNode = nil;
     self.heldHomeIsCommentsHeader = NO;
     NSUInteger restored = [self restoreStaleLayersOfHome:videoNode includeDetached:NO];
+    PiPClearHeaderPoster(videoNode); // the hold ended
     ApolloLog(@"[PiP] Held home left the screen — no longer holding over it (stale layers restored=%lu)",
               (unsigned long)restored);
 }
@@ -1698,6 +1813,7 @@ static BOOL sPiPSessionHandbackInProgress = NO;
         return;
     }
     NSUInteger restored = [self restoreStaleLayersOfHome:videoNode includeDetached:YES];
+    PiPClearHeaderPoster(videoNode); // reused for another video
     // The node's own layer hidden without a recorded home (the fullscreen
     // shared path passes the layer alone).
     if (ownLayer && [self.pinnedHiddenLayers containsObject:ownLayer]) {
