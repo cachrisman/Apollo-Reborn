@@ -241,6 +241,11 @@ static __weak id sHeaderUnmuteAfterPiPCloseOwner = nil;
 static __weak id sHeaderSilentHandBackNode = nil;
 static id sHeaderSilentHandBackLink = nil;
 static __weak id sHeaderSilentHandBackScreen = nil;
+// YES from Set to Clear. The only part of the record read off the main thread
+// (the Playback-raise hook, which can run on any thread): atomic loads and
+// stores only. It can stay YES after the weak node dies with no link; the
+// main-thread path re-checks the record itself.
+static BOOL sHeaderSilentHandBackArmed = NO;
 
 // =============================================================================
 // MARK: - Helpers
@@ -321,9 +326,11 @@ static void SetHeaderSilentHandBack(id richMediaNode) {
     sHeaderSilentHandBackNode = richMediaNode;
     sHeaderSilentHandBackLink = CommentsScreenPostLink(ApolloObjectIvar(richMediaNode, "link"));
     sHeaderSilentHandBackScreen = sHeaderSilentHandBackLink ? sCommentsVCOwner : nil;
+    __atomic_store_n(&sHeaderSilentHandBackArmed, (BOOL)(richMediaNode != nil), __ATOMIC_RELEASE);
 }
 
 static void ClearHeaderSilentHandBack(void) {
+    __atomic_store_n(&sHeaderSilentHandBackArmed, (BOOL)NO, __ATOMIC_RELEASE);
     sHeaderSilentHandBackNode = nil;
     sHeaderSilentHandBackLink = nil;
     sHeaderSilentHandBackScreen = nil;
@@ -1773,12 +1780,15 @@ static BOOL ReapplyHeaderSilentHandBack(id visibilityOwner, id richMediaNode, id
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
     }
-    // Under the fullscreen viewer the header holds the very player the viewer
-    // shows, and the viewer's controls own its sound.
-    if (sPresentedMediaPageVC != nil) return YES;
     AVPlayer *player = videoNode ? GetPlayerFromVideoNode(videoNode) : nil;
     // No player yet: it stays pending for the next event or Playback raise.
     if (!player) return YES;
+    // The fullscreen viewer is showing this very player (a shareable header
+    // video opened fullscreen): the viewer's controls own its sound, and the
+    // record waits. A viewer swiped to another video does not count: the
+    // header's player is then an inline player like any other, and must not
+    // sound next to the fullscreen video.
+    if (PlayerIsPresentedFullscreen(player)) return YES;
     if ([player isMuted]) {
         SetVideoNodeMutedFlag(videoNode, YES);
         SyncMuteButtonIcon(richMediaNode, YES);
@@ -1800,10 +1810,21 @@ static BOOL ReapplyHeaderSilentHandBack(id visibilityOwner, id richMediaNode, id
 
 // Something is raising the session to Playback, which would make a header
 // player that only Ambient kept silent audible. Called from the AVAudioSession
-// category hooks before the change; main thread only (the record and the
-// nodes are main-thread state). Cheap when no silent hand-back is pending.
+// category hooks before the change. The record and the nodes are main-thread
+// state: on the main thread the re-mute runs synchronously, before the raise;
+// a raise from another thread only reads the atomic armed flag and queues the
+// re-mute to the main queue (asynchronously: the main thread may itself be
+// waiting on the calling thread). One atomic BOOL read when nothing is pending.
 static void MuteSilentHandBackHeaderBeforePlaybackRaise(void) {
-    if (!HeaderSilentHandBackPending() || ![NSThread isMainThread]) return;
+    if (!__atomic_load_n(&sHeaderSilentHandBackArmed, __ATOMIC_ACQUIRE)) return;
+    if (![NSThread isMainThread]) {
+        ApolloLog(@"[VideoUnmute] Playback raised off the main thread with a silent PiP hand-back pending - re-muting the header on the main queue");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MuteSilentHandBackHeaderBeforePlaybackRaise();
+        });
+        return;
+    }
+    if (!HeaderSilentHandBackPending()) return;
     id richMediaNode = sCommentsRichMediaNode;
     if (!HeaderSilentHandBackMatches(richMediaNode)) richMediaNode = sHeaderSilentHandBackNode;
     if (!richMediaNode) return;
