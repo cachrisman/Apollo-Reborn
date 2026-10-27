@@ -5601,7 +5601,11 @@ static char kPiPPagerAppearedKey;
     // restoring "unmuted" from that would claim the exclusive Playback session
     // for content the user never audibly played (issue #560).
     sFSPiPWasMuted = !PiPPlayerIsDeliberatelyAudible(player);
-    sFSPiPWasPlaying = player.rate != 0;
+    // A video that played to its end was not paused by the user, so the card
+    // keeps its sound and restarts it (PiPScheduleFullscreenFixup already
+    // rewinds with PiPRewindIfStoppedAtEnd before play). A video the user
+    // paused mid-way still opens paused and silent (phone pass F1).
+    sFSPiPWasPlaying = player.rate != 0 || PiPPlayerStoppedAtEnd(player);
     sFSPiPLink = ApolloObjectIvar(self, "link");
     NSUInteger token = ++sFSPiPRequestToken;
     ApolloLog(@"[PiP] Fullscreen PiP button tapped (muted=%d, playing=%d, shared=%d, overComments=%d) — dismissing viewer",
