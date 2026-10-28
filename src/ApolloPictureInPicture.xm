@@ -726,16 +726,25 @@ static void PiPNoteItemPlayedToEnd(AVPlayerItem *item) {
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
 }
 
+// Drops the end mark. Called on any time jump (AVPlayerItemTimeJumpedNotification)
+// so a replay, loop seek or scrub can't leave a stale mark behind that a later
+// scrub back to the old end time would match.
+static void PiPClearItemPlayedToEnd(AVPlayerItem *item) {
+    if (!item) return;
+    objc_setAssociatedObject(item, kPiPPlayedToEndTimeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
 // YES only while paused with the playhead exactly where the end notification
-// left it. A loop, replay or seek moves the playhead, which makes the mark
-// stale without any extra bookkeeping; a stale mark is cleared here.
+// left it. Any time jump drops the mark (see PiPClearItemPlayedToEnd), so only
+// an item that reached its end by playing and hasn't been moved since keeps
+// it; the time compare stays as a second guard and clears a stale mark here.
 static BOOL PiPPlayerPlayedToEndAndParked(AVPlayer *player) {
     if (!player || player.rate != 0) return NO;
     AVPlayerItem *item = player.currentItem;
     NSValue *mark = item ? objc_getAssociatedObject(item, kPiPPlayedToEndTimeKey) : nil;
     if (!mark) return NO;
     if (CMTimeCompare(item.currentTime, mark.CMTimeValue) == 0) return YES;
-    objc_setAssociatedObject(item, kPiPPlayedToEndTimeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    PiPClearItemPlayedToEnd(item);
     return NO;
 }
 
@@ -6123,13 +6132,27 @@ static UIMenu *PiPLongPressAddItem(UIMenu *menu, ApolloPiPLongPressContext *cont
 
     // Mark every item that plays to its end (see PiPPlayerPlayedToEndAndParked).
     // Fires for every video in the app, feed loops included, so it only records
-    // the playhead and never logs.
+    // the playhead and never logs. The mark is dropped again on any time jump
+    // (see the TimeJumped observer below).
     [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
                                                       object:nil
                                                        queue:[NSOperationQueue mainQueue]
                                                   usingBlock:^(NSNotification *note) {
         if ([note.object isKindOfClass:[AVPlayerItem class]]) {
             PiPNoteItemPlayedToEnd((AVPlayerItem *)note.object);
+        }
+    }];
+
+    // Any time jump (replay or loop seek to zero, a scrub, the card's own
+    // rewind) drops the end mark, so only an item that reached its end by
+    // playing and hasn't been moved since keeps it. Same rule: every video
+    // fires this, so no logging.
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemTimeJumpedNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        if ([note.object isKindOfClass:[AVPlayerItem class]]) {
+            PiPClearItemPlayedToEnd((AVPlayerItem *)note.object);
         }
     }];
 
