@@ -112,6 +112,7 @@ extern BOOL ApolloPiP_ShouldBlockAudioSessionDowngrade(void);
 // pending comments header (ApolloVideoUnmute.xm), unless a card holds the sound.
 extern void ApolloVideoUnmute_PiPReleasedSound(void);
 extern void ApolloVideoUnmute_PiPClaimedSound(void);
+extern void ApolloVideoUnmute_YouTubePiPTookSound(void);
 extern BOOL ApolloPiP_CardHoldsSound(void);
 extern void ApolloPiP_YieldAudioToPlayer(AVPlayer *newAudiblePlayer, ApolloPiPSoundRequest request,
                                          BOOL cardHeldSound);
@@ -336,6 +337,11 @@ BOOL ApolloYTPiP_HoldsBackAutomaticUnmute(void) {
 //     ApolloYTPiP_HoldsBackAutomaticUnmute) is true, and the release path's
 //     header and feed re-applies bail out and keep their records for the
 //     YouTube PiP's own release.
+//     With no card, every audible Apollo video goes quiet: the feed's audible
+//     video, the tweak's auto-unmuted player, a comments header the user
+//     unmuted by hand and the fullscreen viewer's player
+//     (ApolloVideoUnmute_YouTubePiPTookSound). None of them is re-unmuted when
+//     YouTube stops holding; the sound returns on a speaker tap.
 //   - Stops holding (paused, or PiP ended): what it held back is re-applied
 //     through the card's release path, unless a card holds the sound (that
 //     card's release re-applies it later).
@@ -352,7 +358,11 @@ static void ApolloYTPiPNoteHoldChanged(BOOL wasHolding, NSString *why) {
             // so WebKit's YouTube session is not interrupted (F3).
             ApolloYTPiP_ReassertMixableSession(@"a PiP card yielded to the YouTube PiP");
         } else {
-            ApolloVideoUnmute_PiPClaimedSound();
+            // No card: silence every Apollo video that is audible, not just
+            // the feed's and the auto-unmuted one - also a comments header the
+            // user unmuted by hand and the fullscreen viewer's player, so none
+            // is audible next to the YouTube PiP.
+            ApolloVideoUnmute_YouTubePiPTookSound();
         }
         return;
     }

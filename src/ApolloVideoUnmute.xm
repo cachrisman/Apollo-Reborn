@@ -3338,7 +3338,10 @@ BOOL ApolloVideoUnmute_IsPlayerPresentedFullscreen(AVPlayer *player) {
 // dropped first (our AVPlayer.setMuted: hook would veto the mute). It is not
 // the user's choice: no Remember memory, no user-muted mark. Never enumerates
 // visible cells (the claim can run inside a takeover from a visibility tick).
-static void SilencePlayerForPiPClaim(AVPlayer *player, NSString *what) {
+//
+// `who` names the claimant for the log ("Card" or "YouTube PiP"); the silencing
+// is identical for both.
+static void SilencePlayerForPiPClaim(AVPlayer *player, NSString *what, NSString *who) {
     if (!player || ApolloPiP_IsOwnedPlayer(player) || [player isMuted]) return;
     id richMediaNode = InlineRichMediaNodeForAudiblePlayer(player);
     BOOL wasTweakAudible = (sAutoUnmutedPlayer == player);
@@ -3359,13 +3362,13 @@ static void SilencePlayerForPiPClaim(AVPlayer *player, NSString *what) {
         SetVideoNodeMutedFlag(GetVideoNodeFromRichMediaNode(richMediaNode), YES);
         SyncMuteButtonIcon(richMediaNode, YES);
     }
-    ApolloLog(@"[PiP] Card took the sound - silenced the %@ %p (%@)", what, player,
+    ApolloLog(@"[PiP] %@ took the sound - silenced the %@ %p (%@)", who, what, player,
               richMediaNode == nil ? @"no tracked node"
               : ObjectsMatch(richMediaNode, sCommentsRichMediaNode) ? @"comments header" : @"feed video");
 }
 
 static void SilenceAutoUnmutedPlayerForPiPClaim(void) {
-    SilencePlayerForPiPClaim(sAutoUnmutedPlayer, @"auto-unmuted video");
+    SilencePlayerForPiPClaim(sAutoUnmutedPlayer, @"auto-unmuted video", @"Card");
 }
 
 // A speaker tap on a feed-origin PiP card (ApolloPiPController -muteTapped):
@@ -3407,7 +3410,7 @@ void ApolloVideoUnmute_SilenceYieldedPlayerForPiPClaim(AVPlayer *player) {
         SilenceFeedHolderForPiPClaim();
         return;
     }
-    SilencePlayerForPiPClaim(player, @"video it had yielded to");
+    SilencePlayerForPiPClaim(player, @"video it had yielded to", @"Card");
 }
 
 void ApolloVideoUnmute_PiPClaimedSound(void) {
@@ -3416,6 +3419,27 @@ void ApolloVideoUnmute_PiPClaimedSound(void) {
     // After the feed holder, which already dropped protection if it was the
     // protected player, so only a different protected video is left here.
     SilenceAutoUnmutedPlayerForPiPClaim();
+}
+
+// A YouTube video started or resumed playing in system PiP while no card holds
+// the sound. Beyond the card-claim silencing (feed holder + auto-unmuted
+// player, same hold-back bookkeeping), also silence the two deliberately
+// audible players the card claim does not reach: a comments header the user
+// unmuted by hand (sHeaderUserUnmutedPlayer) and the fullscreen viewer's player.
+// The caller makes the session mixable again afterwards, so without this such
+// a player and YouTube would be audible together.
+//
+// The fullscreen player is muted only: the tweak has no way to sync the
+// viewer's own mute button (it is Apollo's UI; the only icon sync here is the
+// inline RichMediaNode's, which SilencePlayerForPiPClaim does when the player
+// is also an inline node's), and none is invented here. Neither player is
+// re-unmuted when YouTube stops holding: ApolloVideoUnmute_PiPReleasedSound
+// only re-applies the feed and the comments rules' pending header record, so
+// the sound returns on a speaker tap ("stay muted until a speaker tap").
+void ApolloVideoUnmute_YouTubePiPTookSound(void) {
+    ApolloVideoUnmute_PiPClaimedSound();
+    SilencePlayerForPiPClaim(sHeaderUserUnmutedPlayer, @"hand-unmuted comments header", @"YouTube PiP");
+    SilencePlayerForPiPClaim(PresentedFullscreenPlayer(), @"fullscreen viewer's video", @"YouTube PiP");
 }
 
 // The feed holder goes quiet for the card's claim: muted, marked so Always
