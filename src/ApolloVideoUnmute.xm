@@ -2534,8 +2534,25 @@ static BOOL PlayerWasDeliberatelyStopped(AVPlayer *player);
     // A viewer the user opened that plays its video with sound took the sound
     // deliberately: a YouTube PiP pauses (phone pass F7). An image page or a
     // muted video leaves YouTube alone.
+    //
+    // "Unmuted and playing" alone would not prove the viewer is audible:
+    // Apollo's default Ambient session is silenced by the ring/silent switch
+    // and keeps an unmuted player quiet. The reading holds only while the
+    // YouTube PiP raise is active, so ApolloYTPiP_SessionRaised() is required
+    // explicitly. Under the raise (and ApolloYTPiP_PauseForAppAudio only acts
+    // while the video is in PiP, which is when the raise holds):
+    //   - the session is Playback, and our AVAudioSession hooks veto Ambient
+    //     downgrades (ApolloYTPiP_ShouldBlockAudioSessionDowngrade), so the
+    //     silent switch no longer applies and an unmuted, playing player is
+    //     audible;
+    //   - the raise already muted every player that only Ambient kept silent
+    //     (MuteSilentPlayerForYouTubePiP skips players with a deliberate-unmute
+    //     record, and this viewer's player always has one:
+    //     DeliberateAudioRecordFullscreen), so an unmuted viewer player is the
+    //     user's deliberate choice, not an accident of the session.
+    // Not raised means YouTube is not in PiP and the pause would be a no-op.
     AVPlayer *player = PresentedFullscreenPlayer();
-    if (player && ![player isMuted] && [player rate] > 0.0f) {
+    if (player && ApolloYTPiP_SessionRaised() && ![player isMuted] && [player rate] > 0.0f) {
         ApolloYTPiP_PauseForAppAudio(@"the fullscreen viewer opened with sound");
     }
 }
