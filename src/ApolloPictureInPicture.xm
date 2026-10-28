@@ -713,6 +713,32 @@ static BOOL PiPPlayerParkedAtExactEnd(AVPlayer *player) {
     return CMTimeGetSeconds(item.currentTime) >= duration - 0.05;
 }
 
+// AVPlayer's own "ended" signal, for deciding whether a paused video was
+// finished or paused by the user. A time tolerance can't tell a pause in the
+// last frames from a real end (and an end can park a frame short of duration),
+// so the DidPlayToEndTime notification records the item's playhead on the item.
+static const void *kPiPPlayedToEndTimeKey = &kPiPPlayedToEndTimeKey;
+
+static void PiPNoteItemPlayedToEnd(AVPlayerItem *item) {
+    if (!item) return;
+    objc_setAssociatedObject(item, kPiPPlayedToEndTimeKey,
+                             [NSValue valueWithCMTime:item.currentTime],
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// YES only while paused with the playhead exactly where the end notification
+// left it. A loop, replay or seek moves the playhead, which makes the mark
+// stale without any extra bookkeeping; a stale mark is cleared here.
+static BOOL PiPPlayerPlayedToEndAndParked(AVPlayer *player) {
+    if (!player || player.rate != 0) return NO;
+    AVPlayerItem *item = player.currentItem;
+    NSValue *mark = item ? objc_getAssociatedObject(item, kPiPPlayedToEndTimeKey) : nil;
+    if (!mark) return NO;
+    if (CMTimeCompare(item.currentTime, mark.CMTimeValue) == 0) return YES;
+    objc_setAssociatedObject(item, kPiPPlayedToEndTimeKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return NO;
+}
+
 // =============================================================================
 // MARK: - Window / views
 // =============================================================================
@@ -5785,15 +5811,17 @@ static char kPiPPagerAppearedKey;
     // A video that played to its end was not paused by the user, so the card
     // keeps its sound and restarts it (PiPScheduleFullscreenFixup already
     // rewinds with PiPRewindIfStoppedAtEnd before play). An ended video is one
-    // parked at its exact end; the broader 0.25 s PiPPlayerStoppedAtEnd window
-    // would swallow a deliberate pause just before the end. A video the user
-    // paused mid-way still opens paused and silent (phone pass F1).
-    sFSPiPWasPlaying = player.rate != 0 || PiPPlayerParkedAtExactEnd(player);
+    // AVPlayer reported as played to its end (DidPlayToEndTime) and that has not
+    // moved since; a time tolerance can't tell that from a pause in the last
+    // frames. A pause just before the end, or a paused scrub to the end, is a
+    // pause and opens the card paused and silent (phone pass F1).
+    BOOL ended = PiPPlayerPlayedToEndAndParked(player);
+    sFSPiPWasPlaying = player.rate != 0 || ended;
     sFSPiPAudibleHandoff = !sFSPiPWasMuted && sFSPiPWasPlaying;
     sFSPiPLink = ApolloObjectIvar(self, "link");
     NSUInteger token = ++sFSPiPRequestToken;
-    ApolloLog(@"[PiP] Fullscreen PiP button tapped (muted=%d, playing=%d, shared=%d, overComments=%d) — dismissing viewer",
-              sFSPiPWasMuted, sFSPiPWasPlaying, shared, (int)sFSPiPFromComments);
+    ApolloLog(@"[PiP] Fullscreen PiP button tapped (muted=%d, playing=%d, ended=%d, shared=%d, overComments=%d) — dismissing viewer",
+              sFSPiPWasMuted, sFSPiPWasPlaying, (int)ended, shared, (int)sFSPiPFromComments);
     // Failsafe: if the dismissal never completes, drop the request so stale
     // state can't hijack a later dismissal. Token-keyed — a second request can
     // legitimately start within this window, which the first request's expiry
@@ -6092,6 +6120,18 @@ static UIMenu *PiPLongPressAddItem(UIMenu *menu, ApolloPiPLongPressContext *cont
 
     sPiPMediaViewerClass = mediaViewerClass;
     sPiPMediaPageVCClass = mediaPageVCClass;
+
+    // Mark every item that plays to its end (see PiPPlayerPlayedToEndAndParked).
+    // Fires for every video in the app, feed loops included, so it only records
+    // the playhead and never logs.
+    [[NSNotificationCenter defaultCenter] addObserverForName:AVPlayerItemDidPlayToEndTimeNotification
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        if ([note.object isKindOfClass:[AVPlayerItem class]]) {
+            PiPNoteItemPlayedToEnd((AVPlayerItem *)note.object);
+        }
+    }];
 
     %init(
         TouchHintVideoNode = touchHintVideoNodeClass,
