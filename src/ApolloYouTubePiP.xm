@@ -47,6 +47,7 @@
 #import "ApolloClasses.h"
 #import "ApolloCommon.h"
 #import "ApolloState.h"
+#import "ApolloPiPPolicy.h"
 
 static NSString *const kYTPiPMessageName = @"apolloYouTubePiP";
 
@@ -112,6 +113,8 @@ extern BOOL ApolloPiP_ShouldBlockAudioSessionDowngrade(void);
 extern void ApolloVideoUnmute_PiPReleasedSound(void);
 extern void ApolloVideoUnmute_PiPClaimedSound(void);
 extern BOOL ApolloPiP_CardHoldsSound(void);
+extern void ApolloPiP_YieldAudioToPlayer(AVPlayer *newAudiblePlayer, ApolloPiPSoundRequest request,
+                                         BOOL cardHeldSound);
 
 // Present in kYTPiPScript's source; lets a reused content controller be checked
 // for an existing copy. Keep the two in step.
@@ -319,8 +322,20 @@ BOOL ApolloYTPiP_HoldsBackAutomaticUnmute(void) {
 // Call after any change to sYTPiPPlaying or sYTPiPMode, with what
 // ApolloYTPiP_HoldsBackAutomaticUnmute() returned before it.
 //   - Starts holding: the YouTube PiP now has the sound, so an Apollo video
-//     that had it goes quiet (muted and marked, as for a card's claim), unless
-//     a card holds it (the card handles its own lost session).
+//     that had it goes quiet (muted and marked, as for a card's claim). If a
+//     card holds the sound, it yields as for a deliberate request (starting or
+//     resuming YouTube PiP is never automatic): the user's "When Another Video
+//     Gets Sound" setting decides (pause / mute / close), so two videos are
+//     never audible together. The card's claim had made the session
+//     non-mixable Playback, which interrupts WebKit's YouTube session (F3), so
+//     the session is made mixable again afterwards. When the card stops
+//     holding as a result (muted/rate KVO -> noteSoundHoldingChanged ->
+//     ApolloVideoUnmute_PiPReleasedSound), no feed or header auto-unmute is
+//     re-applied: sYTPiPPlaying/sYTPiPMode are already updated here, so
+//     AutomaticUnmuteHeldBack() (which includes
+//     ApolloYTPiP_HoldsBackAutomaticUnmute) is true, and the release path's
+//     header and feed re-applies bail out and keep their records for the
+//     YouTube PiP's own release.
 //   - Stops holding (paused, or PiP ended): what it held back is re-applied
 //     through the card's release path, unless a card holds the sound (that
 //     card's release re-applies it later).
@@ -330,7 +345,12 @@ static void ApolloYTPiPNoteHoldChanged(BOOL wasHolding, NSString *why) {
     if (holds) {
         ApolloLog(@"[YTPiP] YouTube PiP playing (%@) — Apollo videos stay muted until a speaker tap", why);
         if (ApolloPiP_CardHoldsSound()) {
-            ApolloLog(@"[YTPiP] a PiP card holds the sound — leaving it to the card");
+            ApolloLog(@"[YTPiP] a PiP card holds the sound — it yields to the YouTube PiP per the user's setting");
+            // nil player: no Apollo video is taking the sound, the YouTube PiP is.
+            ApolloPiP_YieldAudioToPlayer(nil, ApolloPiPSoundRequestManualTap, YES);
+            // The card's claim made the session non-mixable Playback; mix again
+            // so WebKit's YouTube session is not interrupted (F3).
+            ApolloYTPiP_ReassertMixableSession(@"a PiP card yielded to the YouTube PiP");
         } else {
             ApolloVideoUnmute_PiPClaimedSound();
         }
@@ -397,6 +417,19 @@ void ApolloYTPiP_PauseForAppAudio(NSString *why) {
         BOOL wasHolding = ApolloYTPiP_HoldsBackAutomaticUnmute();
         sYTPiPPlaying = playing;
         ApolloYTPiPNoteHoldChanged(wasHolding, playing ? @"play" : @"pause");
+        // Resuming in PiP: an Apollo video may have taken the sound while
+        // YouTube was paused, leaving the session non-mixable Playback
+        // (ActivatePlaybackAudioSession uses options 0). A non-mixable Apollo
+        // session and WebKit's YouTube session interrupt each other (F3), so
+        // make it mixable again. Order matters: NoteHoldChanged above has
+        // silenced whatever Apollo video had the sound first.
+        if (playing && [sYTPiPMode isEqualToString:@"picture-in-picture"]) {
+            if (sYTPiPSessionRaised) {
+                ApolloYTPiP_ReassertMixableSession(@"YouTube PiP resumed");
+            } else {
+                ApolloYTPiPRaiseSession();
+            }
+        }
         return;
     }
     NSString *mode = [body substringFromIndex:5];
