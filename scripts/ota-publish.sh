@@ -21,6 +21,8 @@ set -euo pipefail
 #   - App Groups cannot be provisioned: group.com.christianselig.apollo is owned
 #     by Apollo's original team, so Apple refuses it for other teams. The app
 #     runs without a working App Group (see rebrand-ipa.sh for the consequences).
+#   - --profile must be a wildcard (TEAMID.*) development profile: the same profile
+#     signs the app and every extension, so an explicit App ID profile won't do.
 #   - Tailscale on macOS cannot serve a folder directly, so --serve runs a small
 #     loopback-only python http.server over <out-dir> and points
 #     `tailscale serve` at it under the /ota path. --stop undoes both.
@@ -76,18 +78,34 @@ done
 case "$OUT_DIR" in /*) : ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
 PIDFILE="$OUT_DIR/.server.pid"
 
+# True when <pid> is alive and is this script's own http.server over $OUT_DIR
+# (guards against a recycled pid or an unrelated process holding the port).
+is_our_server() {
+    local pid="$1" cmd
+    [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
+    cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 1
+    [[ "$cmd" == *http.server* && "$cmd" == *"$OUT_DIR"* ]]
+}
+
 # --stop: tear down the server and the tailscale mapping, then exit.
 if [[ $STOP -eq 1 ]]; then
     if [[ -f "$PIDFILE" ]]; then
         pid="$(cat "$PIDFILE")"
-        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        if is_our_server "$pid"; then
             kill "$pid" && echo "Stopped server (pid $pid)"
+        else
+            echo "pid file $PIDFILE is stale (pid '$pid' is not our http.server); removing it"
         fi
         rm -f "$PIDFILE"
     else
         echo "No server pid file at $PIDFILE"
     fi
-    tailscale serve --https=443 --set-path /ota off || echo "Warning: could not remove tailscale serve /ota mapping"
+    # Only remove the /ota route if it proxies to this script's port.
+    if tailscale serve status 2>/dev/null | grep -Eq "/ota[[:space:]]+proxy[[:space:]]+http://127\.0\.0\.1:$PORT/?([[:space:]]|\$)"; then
+        tailscale serve --https=443 --set-path /ota off || echo "Warning: could not remove tailscale serve /ota mapping"
+    else
+        echo "tailscale serve /ota route does not proxy to http://127.0.0.1:$PORT; left it alone"
+    fi
     exit 0
 fi
 
@@ -97,9 +115,26 @@ fi
 case "$IPA" in /*) : ;; *) IPA="$PWD/$IPA" ;; esac
 case "$PROFILE" in /*) : ;; *) PROFILE="$PWD/$PROFILE" ;; esac
 
+# The embedded profile signs the app and every extension, so it must be a
+# wildcard App ID profile (TEAMID.*).
+profile_plist="$(mktemp)"
+security cms -D -i "$PROFILE" > "$profile_plist" 2>/dev/null || { rm -f "$profile_plist"; echo "Error: could not decode profile: $PROFILE"; exit 1; }
+app_id="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$profile_plist" 2>/dev/null || true)"
+rm -f "$profile_plist"
+if [[ "$app_id" != *'.*' ]]; then
+    echo "Error: a wildcard (TEAMID.*) development profile is required because the extensions are signed with the same profile."
+    echo "       This profile's application-identifier is '${app_id:-<unreadable>}'; an explicit App ID profile (e.g. for Push) cannot cover the $BUNDLE_ID.<extension> ids."
+    exit 1
+fi
+
 if [[ -z "$NAME" ]]; then
     NAME="$(basename "$IPA" .ipa)"
     [[ -z "$VERSION_OVERRIDE" ]] || NAME="$NAME-$VERSION_OVERRIDE"
+    # Names end up in URLs: replace anything outside A-Za-z0-9._- .
+    NAME="$(printf '%s' "$NAME" | LC_ALL=C sed 's/[^A-Za-z0-9._-]/-/g')"
+elif [[ ! "$NAME" =~ ^[A-Za-z0-9._-]+$ ]]; then
+    echo "Error: --name may only contain A-Z a-z 0-9 . _ - (got '$NAME')"
+    exit 1
 fi
 [[ -n "$TITLE" ]] || TITLE="$NAME"
 
@@ -152,7 +187,7 @@ info="$(find "$work/x/Payload" -maxdepth 2 -name Info.plist -print -quit)"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")"
 
 # XML/HTML-escape for values interpolated into the manifest and index page.
-esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g' -e 's/"/\&quot;/g'; }
 
 # (d) itms-services manifest.
 cat > "$OUT_DIR/$NAME.plist" <<EOF
@@ -217,7 +252,15 @@ EOF
 # Serving: loopback http.server + tailnet-only `tailscale serve`.
 if [[ $SERVE -eq 1 ]]; then
     if (lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1); then
-        echo "Something already listens on port $PORT; not starting a server"
+        # Reuse only our own server; never point tailscale serve at a foreign listener.
+        existing_pid=""
+        [[ ! -f "$PIDFILE" ]] || existing_pid="$(cat "$PIDFILE")"
+        if is_our_server "$existing_pid"; then
+            echo "Reusing our server on port $PORT (pid $existing_pid)"
+        else
+            echo "Error: another process listens on port $PORT; pick another --port"
+            exit 1
+        fi
     else
         nohup python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$OUT_DIR" >/dev/null 2>&1 &
         echo $! > "$PIDFILE"
