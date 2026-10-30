@@ -3800,6 +3800,7 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyPictureInPictureProgressBar: @NO,
                                     UDKeyPictureInPictureSoundConflict: @(ApolloPiPSoundConflictClosePiP),
                                     UDKeyPictureInPictureUnmuteOnOpen: @(ApolloPiPUnmuteOnOpenNever),
+                                    UDKeyPictureInPictureReturnToPost: @YES,
                                     UDKeyTagFilterEnabled: @NO,
                                     UDKeyNSFWBlurOverride: @0,
                                     UDKeyTagFilterMode: @"blur",
@@ -4288,6 +4289,8 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     if (sPiPUnmuteOnOpen != storedUnmuteOnOpen) {
         [standardDefaults setInteger:sPiPUnmuteOnOpen forKey:UDKeyPictureInPictureUnmuteOnOpen];
     }
+    // PiP return-to-post toggle (registered default YES).
+    sPiPReturnToPost = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyPictureInPictureReturnToPost];
 
     // Tag filter feature hydration.
     sNSFWBlurOverride = [[NSUserDefaults standardUserDefaults] integerForKey:UDKeyNSFWBlurOverride];

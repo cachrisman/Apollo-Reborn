@@ -578,6 +578,10 @@ static NSString *const UDKeyPictureInPictureSoundConflict = @"PictureInPictureSo
 // 0 = always, 1 = only when the user opened it explicitly, 2 = never (default).
 // Out-of-range falls back to 2.
 static NSString *const UDKeyPictureInPictureUnmuteOnOpen = @"PictureInPictureUnmuteOnOpen";
+// Whether the in-app PiP card returns the video to its post when the post
+// scrolls back on screen. Default YES (today's behaviour); when NO the card
+// keeps playing until closed.
+static NSString *const UDKeyPictureInPictureReturnToPost = @"PictureInPictureReturnToPost";
 // Internal (no settings UI): persisted floating-card geometry. The resting
 // position is a normalized center (fraction of window bounds) so it survives
 // rotation and differing video aspect ratios. The size is stored as an AREA
