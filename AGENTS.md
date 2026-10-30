@@ -58,6 +58,29 @@ The SDK lives outside the repo and must be installed separately on a new develop
 
 **CI** selects `/Applications/Xcode_26.0.1.app` before `make package`, which supplies the same pinned iOS 26.0 SDK and iOS 14 release floor directly. Local developers with newer Xcode should keep the 26.0 SDK in Theos instead of changing the global Xcode selection.
 
+### Installing a test build on your own iPhone (OTA)
+
+`scripts/ota-publish.sh` publishes an injected IPA as an over-the-air install page, so a phone on your tailnet can install a test build without a cable. It rebrands the bundle id (`rebrand-ipa.sh`), re-signs with your development identity (`resign-ipa-codesign.sh`) and writes the `itms-services` manifest plus an index page.
+
+```bash
+make package
+./build-ipa.sh --ipa /tmp/Apollo-base-liquid-glass.ipa --deb ./packages/<tweak>.deb -o ./packages/NAME.ipa
+scripts/ota-publish.sh --ipa packages/NAME.ipa --identity 'Apple Development: you@example.com (ABCDE12345)' \
+  --profile WILDCARD.mobileprovision --version X.Y.Z-buildN --serve
+# On the phone (Tailscale connected): open https://MAGICDNS-NAME/ota/ and tap Install
+scripts/ota-publish.sh --stop   # takes the page down
+```
+
+**Requirements:** a paid Apple developer account, and a wildcard `TEAMID.*` development provisioning profile that includes the phone's UDID. One profile signs the app and every extension, so an explicit App ID profile will not work. The page is tailnet-only via `tailscale serve`; the script never uses `tailscale funnel`.
+
+**Why codesign, not Sideloadly:** the script re-signs with Apple's `codesign` through `resign-ipa-codesign.sh`, which marks the main binary so the app extensions launch on iOS 26 (otherwise AMFI kills them with "has entitlements but is not a main binary"). Sideloadly does not do this. Install the output as-is; re-signing it through another signer undoes the fix.
+
+**`--version`** stamps `CFBundleShortVersionString` in the app and its extensions so it shows in the About screen. The update checker reads only the leading digits of each dot component, so `4.0.1-build7` compares equal to `4.0.1` and does not trigger an update prompt.
+
+**No App Group for sideloads:** App Group ids are globally unique and Apple refuses `group.com.christianselig.apollo` to other teams, so the tweak's settings fall back to the app container and widgets use the setup code (see `widgets/WIDGETS.md`).
+
+**Dead ends, don't retry:** the device install service (lockdownd, port 62078) is not reachable over Tailscale, so remote installs must be OTA. Sideloadly has no CLI or headless mode.
+
 ### Fast iteration in the iOS Simulator
 
 For UI/settings/nav-bar/Liquid Glass work, `scripts/run-in-sim.sh` runs the tweak inside the iOS Simulator so you can test a change in seconds without building an IPA, signing, or sideloading. **Use this as the default inner loop**; fall back to a device IPA only for the things the simulator can't do (see limits below).
