@@ -77,7 +77,8 @@ done
 
 case "$OUT_DIR" in /*) : ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
 # The port goes into commands and a regex, so it must be a plain port number.
-[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || { echo "Error: --port must be a number from 1 to 65535"; exit 1; }
+[[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo "Error: --port must be a number from 1 to 65535"; exit 1; }
+PORT=$((10#$PORT))
 PIDFILE="$OUT_DIR/.server.pid"
 
 # True when <pid> is alive and is this script's own http.server over $OUT_DIR
