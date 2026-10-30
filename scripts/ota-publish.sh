@@ -80,11 +80,13 @@ PIDFILE="$OUT_DIR/.server.pid"
 
 # True when <pid> is alive and is this script's own http.server over $OUT_DIR
 # (guards against a recycled pid or an unrelated process holding the port).
+# With a second argument, the server must also be the one on that port.
 is_our_server() {
-    local pid="$1" cmd
+    local pid="$1" port="${2:-}" cmd
     [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
     cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 1
-    [[ "$cmd" == *http.server* && "$cmd" == *"$OUT_DIR"* ]]
+    [[ "$cmd" == *http.server* && "$cmd" == *"$OUT_DIR"* ]] || return 1
+    [[ -z "$port" || "$cmd" == *"http.server $port "* ]]
 }
 
 # --stop: tear down the server and the tailscale mapping, then exit.
@@ -255,7 +257,7 @@ if [[ $SERVE -eq 1 ]]; then
         # Reuse only our own server; never point tailscale serve at a foreign listener.
         existing_pid=""
         [[ ! -f "$PIDFILE" ]] || existing_pid="$(cat "$PIDFILE")"
-        if is_our_server "$existing_pid"; then
+        if is_our_server "$existing_pid" "$PORT"; then
             echo "Reusing our server on port $PORT (pid $existing_pid)"
         else
             echo "Error: another process listens on port $PORT; pick another --port"
