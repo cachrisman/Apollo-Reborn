@@ -76,6 +76,8 @@ while [[ $# -gt 0 ]]; do
 done
 
 case "$OUT_DIR" in /*) : ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
+# The port goes into commands and a regex, so it must be a plain port number.
+[[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) || { echo "Error: --port must be a number from 1 to 65535"; exit 1; }
 PIDFILE="$OUT_DIR/.server.pid"
 
 # True when <pid> is alive and is this script's own http.server over $OUT_DIR
@@ -85,7 +87,7 @@ is_our_server() {
     local pid="$1" port="${2:-}" cmd
     [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null || return 1
     cmd="$(ps -o command= -p "$pid" 2>/dev/null)" || return 1
-    [[ "$cmd" == *http.server* && "$cmd" == *"$OUT_DIR"* ]] || return 1
+    [[ "$cmd" == *http.server* && "$cmd" == *" --directory $OUT_DIR" ]] || return 1
     [[ -z "$port" || "$cmd" == *"http.server $port "* ]]
 }
 
@@ -93,7 +95,7 @@ is_our_server() {
 if [[ $STOP -eq 1 ]]; then
     if [[ -f "$PIDFILE" ]]; then
         pid="$(cat "$PIDFILE")"
-        if is_our_server "$pid"; then
+        if is_our_server "$pid" "$PORT"; then
             kill "$pid" && echo "Stopped server (pid $pid)"
         else
             echo "pid file $PIDFILE is stale (pid '$pid' is not our http.server); removing it"
@@ -123,7 +125,7 @@ profile_plist="$(mktemp)"
 security cms -D -i "$PROFILE" > "$profile_plist" 2>/dev/null || { rm -f "$profile_plist"; echo "Error: could not decode profile: $PROFILE"; exit 1; }
 app_id="$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' "$profile_plist" 2>/dev/null || true)"
 rm -f "$profile_plist"
-if [[ "$app_id" != *'.*' ]]; then
+if [[ ! "$app_id" =~ ^[A-Z0-9]{10}\.\*$ ]]; then
     echo "Error: a wildcard (TEAMID.*) development profile is required because the extensions are signed with the same profile."
     echo "       This profile's application-identifier is '${app_id:-<unreadable>}'; an explicit App ID profile (e.g. for Push) cannot cover the $BUNDLE_ID.<extension> ids."
     exit 1
