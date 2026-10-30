@@ -1,0 +1,230 @@
+#!/bin/bash
+set -euo pipefail
+
+# Publish an already-injected Apollo IPA (e.g. packages/<name>.ipa from
+# build-ipa.sh) for over-the-air install on your own devices over Tailscale.
+#
+# Why: iOS installs apps from a web page via an itms-services:// manifest link,
+# which needs an HTTPS URL with a trusted certificate. `tailscale serve` provides
+# exactly that (a real cert for this machine's MagicDNS name), so a phone on the
+# tailnet can tap a link instead of cabling in for every test build.
+#
+# Pipeline: rebrand-ipa.sh (bundle id) -> resign-ipa-codesign.sh (your dev
+# identity + profile) -> <out-dir>/<name>.ipa + <name>.plist manifest, plus an
+# index.html listing every manifest in the out dir.
+#
+# Notes / limits:
+#   - The page is TAILNET-ONLY. This script never uses `tailscale funnel`.
+#   - The phone needs Tailscale connected to open the page and download the IPA.
+#   - The phone's UDID must be in the development provisioning profile, or the
+#     install fails.
+#   - App Groups cannot be provisioned: group.com.christianselig.apollo is owned
+#     by Apollo's original team, so Apple refuses it for other teams. The app
+#     runs without a working App Group (see rebrand-ipa.sh for the consequences).
+#   - Tailscale on macOS cannot serve a folder directly, so --serve runs a small
+#     loopback-only python http.server over <out-dir> and points
+#     `tailscale serve` at it under the /ota path. --stop undoes both.
+#   - --version overrides CFBundleShortVersionString (like Sideloadly) so it shows
+#     in Apollo's About screen; Apollo Reborn's update checker reads only the
+#     leading digits of each dot component, so '4.0.1-build7' compares equal to
+#     4.0.1 (src/ApolloUpdateManifest.m ApolloUpdateVersionComponents).
+
+usage() {
+    echo "Usage: $0 --ipa <input.ipa> --identity <signing-identity> --profile <p.mobileprovision> [options]"
+    echo "       $0 --stop [--out-dir <dir>] [--port <n>]"
+    echo ""
+    echo "  --ipa <file>          injected Apollo IPA to publish (required)"
+    echo "  --identity <id>       codesign identity, as resign-ipa-codesign.sh takes (required)"
+    echo "  --profile <file>      development .mobileprovision (required)"
+    echo "  --bundle-id <id>      default: com.example.ApolloReborn"
+    echo "  --name <name>         file/manifest name; default: derived from the IPA basename"
+    echo "  --version <string>    override CFBundleShortVersionString (e.g. 4.0.1-build7); --name then"
+    echo "                        defaults to <ipa basename>-<version>"
+    echo "  --title <title>      title shown on the install page; default: the name"
+    echo "  --out-dir <dir>       default: \$HOME/.apollo-ota"
+    echo "  --base-url <url>      default: https://<Tailscale MagicDNS name>/ota"
+    echo "  --serve               start the local server (if needed) and 'tailscale serve' /ota"
+    echo "  --port <n>            local server port for --serve (default: 8765)"
+    echo "  --stop                stop the server and remove the /ota tailscale serve mapping"
+}
+
+IPA=""; IDENTITY=""; PROFILE=""; BUNDLE_ID="com.example.ApolloReborn"
+NAME=""; VERSION_OVERRIDE=""; TITLE=""; OUT_DIR="$HOME/.apollo-ota"; BASE_URL=""
+SERVE=0; STOP=0; PORT=8765
+
+need_val() { [[ $# -ge 2 ]] || { echo "Error: $1 needs a value"; usage; exit 1; }; }
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --ipa) need_val "$@"; IPA="$2"; shift 2 ;;
+        --identity) need_val "$@"; IDENTITY="$2"; shift 2 ;;
+        --profile) need_val "$@"; PROFILE="$2"; shift 2 ;;
+        --bundle-id) need_val "$@"; BUNDLE_ID="$2"; shift 2 ;;
+        --name) need_val "$@"; NAME="$2"; shift 2 ;;
+        --version) need_val "$@"; VERSION_OVERRIDE="$2"; shift 2 ;;
+        --title) need_val "$@"; TITLE="$2"; shift 2 ;;
+        --out-dir) need_val "$@"; OUT_DIR="$2"; shift 2 ;;
+        --base-url) need_val "$@"; BASE_URL="$2"; shift 2 ;;
+        --port) need_val "$@"; PORT="$2"; shift 2 ;;
+        --serve) SERVE=1; shift ;;
+        --stop) STOP=1; shift ;;
+        *) echo "Unknown argument: $1"; usage; exit 1 ;;
+    esac
+done
+
+case "$OUT_DIR" in /*) : ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
+PIDFILE="$OUT_DIR/.server.pid"
+
+# --stop: tear down the server and the tailscale mapping, then exit.
+if [[ $STOP -eq 1 ]]; then
+    if [[ -f "$PIDFILE" ]]; then
+        pid="$(cat "$PIDFILE")"
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            kill "$pid" && echo "Stopped server (pid $pid)"
+        fi
+        rm -f "$PIDFILE"
+    else
+        echo "No server pid file at $PIDFILE"
+    fi
+    tailscale serve --https=443 --set-path /ota off || echo "Warning: could not remove tailscale serve /ota mapping"
+    exit 0
+fi
+
+[[ -n "$IPA" && -n "$IDENTITY" && -n "$PROFILE" ]] || { echo "Error: --ipa, --identity and --profile are required"; usage; exit 1; }
+[[ -f "$IPA" ]] || { echo "Error: IPA not found: $IPA"; exit 1; }
+[[ -f "$PROFILE" ]] || { echo "Error: profile not found: $PROFILE"; exit 1; }
+case "$IPA" in /*) : ;; *) IPA="$PWD/$IPA" ;; esac
+case "$PROFILE" in /*) : ;; *) PROFILE="$PWD/$PROFILE" ;; esac
+
+if [[ -z "$NAME" ]]; then
+    NAME="$(basename "$IPA" .ipa)"
+    [[ -z "$VERSION_OVERRIDE" ]] || NAME="$NAME-$VERSION_OVERRIDE"
+fi
+[[ -n "$TITLE" ]] || TITLE="$NAME"
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+for tool in unzip /usr/libexec/PlistBuddy python3; do
+    command -v "$tool" >/dev/null 2>&1 || [[ -x "$tool" ]] || { echo "Error: missing tool: $tool"; exit 1; }
+done
+
+# Default base URL from this machine's MagicDNS name (trailing dot stripped).
+if [[ -z "$BASE_URL" ]]; then
+    command -v tailscale >/dev/null 2>&1 || { echo "Error: tailscale not found; pass --base-url"; exit 1; }
+    dns="$(tailscale status --json | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["Self"]["DNSName"])')"
+    dns="${dns%.}"
+    [[ -n "$dns" ]] || { echo "Error: could not read Tailscale DNS name; pass --base-url"; exit 1; }
+    BASE_URL="https://$dns/ota"
+fi
+BASE_URL="${BASE_URL%/}"
+
+mkdir -p "$OUT_DIR"
+work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
+
+# (a) rebrand, (b) re-sign.
+"$SCRIPT_DIR/rebrand-ipa.sh" "$IPA" "$BUNDLE_ID" -o "$work/rebranded.ipa"
+resign_input="$work/rebranded.ipa"
+
+# Optional version override: stamp CFBundleShortVersionString into the app and
+# every appex, then re-zip (symlinks preserved) as the resign input. CFBundleVersion
+# is left untouched.
+if [[ -n "$VERSION_OVERRIDE" ]]; then
+    command -v zip >/dev/null 2>&1 || { echo "Error: missing tool: zip"; exit 1; }
+    mkdir -p "$work/v"
+    unzip -q -o "$work/rebranded.ipa" -d "$work/v"
+    for plist in "$work"/v/Payload/*.app/Info.plist "$work"/v/Payload/*.app/PlugIns/*.appex/Info.plist; do
+        [[ -f "$plist" ]] || continue
+        /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION_OVERRIDE" "$plist" 2>/dev/null \
+            || /usr/libexec/PlistBuddy -c "Add :CFBundleShortVersionString string $VERSION_OVERRIDE" "$plist"
+    done
+    (cd "$work/v" && zip -qry "$work/versioned.ipa" Payload)
+    resign_input="$work/versioned.ipa"
+fi
+
+"$SCRIPT_DIR/resign-ipa-codesign.sh" "$resign_input" "$IDENTITY" --profile "$PROFILE" -o "$OUT_DIR/$NAME.ipa"
+
+# (c) version from the signed IPA.
+mkdir -p "$work/x"
+unzip -q -o "$OUT_DIR/$NAME.ipa" 'Payload/*.app/Info.plist' -d "$work/x"
+info="$(find "$work/x/Payload" -maxdepth 2 -name Info.plist -print -quit)"
+[[ -n "$info" ]] || { echo "Error: no Info.plist in signed IPA"; exit 1; }
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$info")"
+
+# XML/HTML-escape for values interpolated into the manifest and index page.
+esc() { printf '%s' "$1" | sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+
+# (d) itms-services manifest.
+cat > "$OUT_DIR/$NAME.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>items</key>
+    <array>
+        <dict>
+            <key>assets</key>
+            <array>
+                <dict>
+                    <key>kind</key>
+                    <string>software-package</string>
+                    <key>url</key>
+                    <string>$(esc "$BASE_URL/$NAME.ipa")</string>
+                </dict>
+            </array>
+            <key>metadata</key>
+            <dict>
+                <key>bundle-identifier</key>
+                <string>$(esc "$BUNDLE_ID")</string>
+                <key>bundle-version</key>
+                <string>$(esc "$VERSION")</string>
+                <key>kind</key>
+                <string>software</string>
+                <key>title</key>
+                <string>$(esc "$TITLE")</string>
+            </dict>
+        </dict>
+    </array>
+</dict>
+</plist>
+EOF
+
+# index.html: one install link per manifest in the out dir.
+{
+    cat <<'EOF'
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Apollo OTA</title>
+</head>
+<body>
+<h1>Apollo OTA</h1>
+<ul>
+EOF
+    for m in "$OUT_DIR"/*.plist; do
+        [[ -e "$m" ]] || continue
+        n="$(basename "$m" .plist)"
+        printf '<li><a href="itms-services://?action=download-manifest&amp;url=%s/%s.plist">%s</a></li>\n' \
+            "$(esc "$BASE_URL")" "$(esc "$n")" "$(esc "$n")"
+    done
+    echo '</ul>'
+    echo '</body>'
+    echo '</html>'
+} > "$OUT_DIR/index.html"
+
+# Serving: loopback http.server + tailnet-only `tailscale serve`.
+if [[ $SERVE -eq 1 ]]; then
+    if (lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1); then
+        echo "Something already listens on port $PORT; not starting a server"
+    else
+        nohup python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$OUT_DIR" >/dev/null 2>&1 &
+        echo $! > "$PIDFILE"
+        echo "Started server on 127.0.0.1:$PORT (pid $(cat "$PIDFILE"))"
+    fi
+    tailscale serve --bg --set-path /ota "http://127.0.0.1:$PORT"
+fi
+
+echo "Published $NAME $VERSION"
+echo "Page URL: $BASE_URL/"

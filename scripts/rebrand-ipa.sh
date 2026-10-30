@@ -27,8 +27,12 @@ set -euo pipefail
 #   - The App Group `group.com.christianselig.apollo`. The ApolloReborn tweak
 #     hardcodes this group and reads it "no matter the bundle ID"
 #     (src/CustomAPIViewController.m), and Apollo's own binaries reference it too;
-#     rewriting only the plist would desync the binaries. The group id is team-
-#     scoped (not globally unique), so your signer can provision it as-is.
+#     rewriting only the plist would desync the binaries. App Group ids are
+#     globally unique, and Apple's developer portal refuses this one for other
+#     teams ("An Application Group with Identifier ... is not available",
+#     observed 2026-10-30). Consequence: a sideload has no working App Group,
+#     the tweak's group-suite settings fall back to the app's own container,
+#     and the widgets use the setup code (widgets/WIDGETS.md).
 #   - The `apollo://` URL scheme (literal in CFBundleURLTypes, not derived from the
 #     bundle id) — so the share action still routes to the app after rebranding.
 #   - `com.christianselig.Apollo.StateRestoration.activity` (an NSUserActivityType
