@@ -267,6 +267,14 @@ EOF
 
 # Serving: loopback http.server + tailnet-only `tailscale serve`.
 if [[ $SERVE -eq 1 ]]; then
+    # Never overwrite an /ota route we don't own: it must proxy to our port (or not exist).
+    serve_status="$(tailscale serve status 2>/dev/null || true)"
+    if grep -Eq "/ota([[:space:]]|\$)" <<< "$serve_status" \
+        && ! grep -Eq "/ota[[:space:]]+proxy[[:space:]]+http://127\.0\.0\.1:$PORT/?([[:space:]]|\$)" <<< "$serve_status"; then
+        echo "Error: a tailscale serve /ota route this script does not own already exists (it does not proxy to http://127.0.0.1:$PORT)."
+        echo "Remove it by hand with: tailscale serve --https=443 --set-path /ota off"
+        exit 1
+    fi
     if (lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null 2>&1); then
         # Reuse only our own server; never point tailscale serve at a foreign listener.
         existing_pid=""
@@ -280,9 +288,26 @@ if [[ $SERVE -eq 1 ]]; then
         fi
     else
         nohup python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$OUT_DIR" >/dev/null 2>&1 &
-        echo $! > "$PIDFILE"
+        new_pid=$!
+        echo "$new_pid" > "$PIDFILE"
         echo "$PORT" > "$PORTFILE"
-        echo "Started server on 127.0.0.1:$PORT (pid $(cat "$PIDFILE"))"
+        # Confirm the server really owns the port before pointing tailscale serve at it.
+        owns_port=0
+        for _ in {1..15}; do
+            if is_our_server "$new_pid" "$PORT" \
+                && lsof -nP -t -iTCP:"$PORT" -sTCP:LISTEN 2>/dev/null | grep -qx "$new_pid"; then
+                owns_port=1
+                break
+            fi
+            sleep 0.2
+        done
+        if [[ $owns_port -ne 1 ]]; then
+            kill -0 "$new_pid" 2>/dev/null && kill "$new_pid" 2>/dev/null
+            rm -f "$PIDFILE" "$PORTFILE"
+            echo "Error: server failed to start on port $PORT"
+            exit 1
+        fi
+        echo "Started server on 127.0.0.1:$PORT (pid $new_pid)"
     fi
     tailscale serve --bg --set-path /ota "http://127.0.0.1:$PORT"
 fi
