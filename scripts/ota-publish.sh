@@ -80,6 +80,7 @@ case "$OUT_DIR" in /*) : ;; *) OUT_DIR="$PWD/$OUT_DIR" ;; esac
 [[ "$PORT" =~ ^[0-9]{1,5}$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo "Error: --port must be a number from 1 to 65535"; exit 1; }
 PORT=$((10#$PORT))
 PIDFILE="$OUT_DIR/.server.pid"
+PORTFILE="$OUT_DIR/.server.port"
 
 # True when <pid> is alive and is this script's own http.server over $OUT_DIR
 # (guards against a recycled pid or an unrelated process holding the port).
@@ -94,22 +95,32 @@ is_our_server() {
 
 # --stop: tear down the server and the tailscale mapping, then exit.
 if [[ $STOP -eq 1 ]]; then
-    if [[ -f "$PIDFILE" ]]; then
-        pid="$(cat "$PIDFILE")"
-        if is_our_server "$pid" "$PORT"; then
-            kill "$pid" && echo "Stopped server (pid $pid)"
-        else
-            echo "pid file $PIDFILE is stale (pid '$pid' is not our http.server); removing it"
-        fi
-        rm -f "$PIDFILE"
-    else
-        echo "No server pid file at $PIDFILE"
+    # Without a pid file there is nothing of ours to stop; leave tailscale alone
+    # so a manually configured /ota route is never removed.
+    if [[ ! -f "$PIDFILE" ]]; then
+        echo "No server pid file at $PIDFILE; nothing of ours to stop"
+        exit 0
     fi
-    # Only remove the /ota route if it proxies to this script's port.
-    if tailscale serve status 2>/dev/null | grep -Eq "/ota[[:space:]]+proxy[[:space:]]+http://127\.0\.0\.1:$PORT/?([[:space:]]|\$)"; then
+    # The server may have been started with a custom --port; prefer the recorded one.
+    stop_port="$PORT"
+    if [[ -f "$PORTFILE" ]]; then
+        recorded_port="$(cat "$PORTFILE" 2>/dev/null || true)"
+        if [[ "$recorded_port" =~ ^[0-9]{1,5}$ ]]; then
+            stop_port=$((10#$recorded_port))
+        fi
+    fi
+    pid="$(cat "$PIDFILE")"
+    if is_our_server "$pid" "$stop_port"; then
+        kill "$pid" && echo "Stopped server (pid $pid)"
+    else
+        echo "pid file $PIDFILE is stale (pid '$pid' is not our http.server on port $stop_port); removing it"
+    fi
+    rm -f "$PIDFILE" "$PORTFILE"
+    # Only remove the /ota route if it proxies to the port we served on.
+    if tailscale serve status 2>/dev/null | grep -Eq "/ota[[:space:]]+proxy[[:space:]]+http://127\.0\.0\.1:$stop_port/?([[:space:]]|\$)"; then
         tailscale serve --https=443 --set-path /ota off || echo "Warning: could not remove tailscale serve /ota mapping"
     else
-        echo "tailscale serve /ota route does not proxy to http://127.0.0.1:$PORT; left it alone"
+        echo "tailscale serve /ota route does not proxy to http://127.0.0.1:$stop_port; left it alone"
     fi
     exit 0
 fi
@@ -262,6 +273,7 @@ if [[ $SERVE -eq 1 ]]; then
         [[ ! -f "$PIDFILE" ]] || existing_pid="$(cat "$PIDFILE")"
         if is_our_server "$existing_pid" "$PORT"; then
             echo "Reusing our server on port $PORT (pid $existing_pid)"
+            echo "$PORT" > "$PORTFILE"
         else
             echo "Error: another process listens on port $PORT; pick another --port"
             exit 1
@@ -269,6 +281,7 @@ if [[ $SERVE -eq 1 ]]; then
     else
         nohup python3 -I -m http.server "$PORT" --bind 127.0.0.1 --directory "$OUT_DIR" >/dev/null 2>&1 &
         echo $! > "$PIDFILE"
+        echo "$PORT" > "$PORTFILE"
         echo "Started server on 127.0.0.1:$PORT (pid $(cat "$PIDFILE"))"
     fi
     tailscale serve --bg --set-path /ota "http://127.0.0.1:$PORT"
