@@ -66,14 +66,14 @@ The SDK lives outside the repo and must be installed separately on a new develop
 make package
 ./build-ipa.sh --ipa /tmp/Apollo-base-liquid-glass.ipa --deb ./packages/<tweak>.deb -o ./packages/NAME.ipa
 scripts/ota-publish.sh --ipa packages/NAME.ipa --identity 'Apple Development: you@example.com (ABCDE12345)' \
-  --profile WILDCARD.mobileprovision --version X.Y.Z-buildN --serve
-# On the phone (Tailscale connected): open https://MAGICDNS-NAME/ota/ and tap Install
+  --profile WILDCARD.mobileprovision --bundle-id com.yourteam.ApolloReborn --version X.Y.Z-buildN --serve
+# On the phone (Tailscale connected, Developer Mode on): open https://MAGICDNS-NAME/ota/ and tap Install
 scripts/ota-publish.sh --stop   # takes the page down
 ```
 
-**Requirements:** a paid Apple developer account, and a wildcard `TEAMID.*` development provisioning profile that includes the phone's UDID. One profile signs the app and every extension, so an explicit App ID profile will not work. The page is tailnet-only via `tailscale serve`; the script never uses `tailscale funnel`.
+**Requirements:** a paid Apple developer account, and a wildcard `TEAMID.*` development provisioning profile that includes the phone's UDID. One profile signs the app and every extension, so an explicit App ID profile will not work. The page is tailnet-only via `tailscale serve`; the script never uses `tailscale funnel`. Without `--bundle-id` the script uses its built-in default `com.example.ApolloReborn`, so pick an identifier your team owns and pass it. The phone needs Developer Mode on (Settings → Privacy & Security → Developer Mode, then reboot) to launch an app signed with an Apple Development certificate.
 
-**Why codesign, not Sideloadly:** the script re-signs with Apple's `codesign` through `resign-ipa-codesign.sh`, which marks the main binary so the app extensions launch on iOS 26 (otherwise AMFI kills them with "has entitlements but is not a main binary"). Sideloadly does not do this. Install the output as-is; re-signing it through another signer undoes the fix.
+**Why codesign, not Sideloadly:** the script re-signs with Apple's `codesign` through `resign-ipa-codesign.sh`, which marks the main binary so the app extensions launch on iOS 26 (otherwise AMFI kills them with "has entitlements but is not a main binary"). Sideloadly does not set the main-binary flag (AltStore/SideStore do, per `scripts/rebrand-ipa.sh`), so do not re-sign the output with Sideloadly. Install the output as-is.
 
 **`--version`** stamps `CFBundleShortVersionString` in the app and its extensions so it shows in the About screen. The update checker reads only the leading digits of each dot component, so `4.0.1-build7` compares equal to `4.0.1` and does not trigger an update prompt.
 
