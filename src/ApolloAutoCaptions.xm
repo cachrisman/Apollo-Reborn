@@ -47,6 +47,8 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
 @property (nonatomic, weak) UIViewController *mediaViewer;
 @property (nonatomic) BOOL appeared;
 - (void)attemptInstall;
+- (void)scheduleInstallAttempt;
+- (void)didAppear;
 - (void)layoutChanged;
 - (void)teardown;
 @end
@@ -61,6 +63,9 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
     AVPlayerItem *_playerItem;                // identity only: detects an item swap
     BOOL _observingItem;
     BOOL _swapCheckPending;
+    BOOL _installAttemptPending;
+    BOOL _loggedModelUnsupported;
+    BOOL _notRedditVideo;
     id _timeObserver;
     BOOL _observingMuted;
     UIView *_controlsView;                    // strong, same reason (cf. ApolloPiPFullscreenButtonMirror)
@@ -81,10 +86,41 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
 
 #pragma mark - Install
 
+// viewDidAppear: a fresh appearance re-evaluates a page previously judged not v.redd.it.
+- (void)didAppear {
+    self.appeared = YES;
+    _notRedditVideo = NO;
+    [self attemptInstall];
+}
+
+// Coalesced, deferred install retry (follows scheduleSwapCheck). Main queue only.
+- (void)scheduleInstallAttempt {
+    if (_installAttemptPending) return;
+    _installAttemptPending = YES;
+    NSUInteger gen = _generation;
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong __typeof__(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_installAttemptPending = NO;
+        if (strongSelf->_generation != gen || !strongSelf.appeared) return;
+        [strongSelf attemptInstall];
+    });
+}
+
 - (void)attemptInstall {
     if (_installed || _checking) return;
     if (!(sAutoCaptionsEnabled && sAutoCaptionsFullscreen)) return;
     if (![ApolloAutoCaptionsService shared].supported) return;
+    if ([ApolloAutoCaptionsService shared].modelState == ApolloCaptionModelStateUnsupported) {
+        if (!_loggedModelUnsupported) {
+            _loggedModelUnsupported = YES;
+            ApolloLog(@"AutoCaptions: speech model unsupported; no CC button");
+        }
+        return;
+    }
+    // A player whose asset isn't v.redd.it stays that way until the next viewDidAppear.
+    if (_notRedditVideo) return;
 
     UIViewController *mvc = self.mediaViewer;
     if (!(mvc.isViewLoaded && mvc.view.window)) return;
@@ -96,6 +132,7 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
     NSURL *url = [asset isKindOfClass:[AVURLAsset class]] ? ((AVURLAsset *)asset).URL : nil;
     NSString *assetID = ApolloRedditVideoAssetID(url);
     if (!assetID) {
+        _notRedditVideo = YES;   // player and item exist, so this is definitively not v.redd.it
         if (!_loggedMissingAssetID) {
             _loggedMissingAssetID = YES;
             ApolloLog(@"AutoCaptions: no v.redd.it asset (host=%@)", url.host ?: @"(none)");
@@ -291,13 +328,24 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
     if (![self captionsWanted]) {
         [_overlay showText:nil];
         _button.captionState = ApolloCaptionButtonStateOff;
-        if (_track.state == ApolloCaptionTrackStateFailed) [self releaseTrack];   // a later want retries
+        // In When Muted mode an unmute without an override keeps the track (re-muting brings
+        // captions back), but an explicit CC Off stops an unfinished transcription; a later CC
+        // tap re-acquires.
+        if (_track.state == ApolloCaptionTrackStateFailed ||
+            (_override == ApolloAutoCaptionsOverrideOff && _track &&
+             _track.state != ApolloCaptionTrackStateFinished)) {
+            [self releaseTrack];   // a later want retries
+        }
         return;
     }
 
     if (service.modelState == ApolloCaptionModelStateFailed || service.modelState == ApolloCaptionModelStateUnsupported) {
-        [_button flashMessage:@"Captions aren't available right now"];
-        _override = ApolloAutoCaptionsOverrideOff;
+        // Only an explicit CC On is answered with a message; the automatic When Muted / Always
+        // path stays quiet and leaves the override alone.
+        if (_override == ApolloAutoCaptionsOverrideOn) {
+            [_button flashMessage:@"Captions aren't available right now"];
+            _override = ApolloAutoCaptionsOverrideOff;
+        }
         [_overlay showText:nil];
         _button.captionState = ApolloCaptionButtonStateOff;
         return;
@@ -328,7 +376,7 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
         _button.captionState = ApolloCaptionButtonStateOff;
         return;
     }
-    if ((track.state == ApolloCaptionTrackStateFinished && track.cues.count == 0) ||
+    if ((track.state == ApolloCaptionTrackStateFinished && track.transcribedThrough <= 0) ||
         track.state == ApolloCaptionTrackStateNoAudio) {
         [_button flashMessage:@"No speech found"];
         _override = ApolloAutoCaptionsOverrideOff;
@@ -340,9 +388,10 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
     NSTimeInterval t = CMTimeGetSeconds(_player.currentTime);
     if (!isfinite(t)) t = 0;
     [_overlay showText:[track cueAtTime:t].text];
+    // One scalar read per tick (track.cues would copy the whole array under a lock).
+    NSTimeInterval through = track.transcribedThrough;
     BOOL working = track.state == ApolloCaptionTrackStatePending ||
-        (track.state == ApolloCaptionTrackStateTranscribing &&
-         (track.cues.count == 0 || track.cues.lastObject.end < t));
+        (track.state == ApolloCaptionTrackStateTranscribing && (through <= 0 || through < t));
     _button.captionState = working ? ApolloCaptionButtonStateWorking : ApolloCaptionButtonStateOn;
 }
 
@@ -354,6 +403,17 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
     if (_installed && [self playerSwapped]) {
         ApolloLog(@"AutoCaptions: CC tap found a swapped player; re-gating");
         [self handlePlayerSwap];
+        return;
+    }
+    // A failed model install is retried by an explicit CC tap; the serviceStateChanged -> tick
+    // path acquires the track once the model is Ready (a repeat failure flashes once, override Off).
+    if ([ApolloAutoCaptionsService shared].modelState == ApolloCaptionModelStateFailed) {
+        _override = ApolloAutoCaptionsOverrideOn;
+        ApolloLog(@"AutoCaptions: CC tap retrying model install");
+        _modelInstallRequested = YES;
+        [[ApolloAutoCaptionsService shared] installModelIfNeeded];
+        _button.captionState = ApolloCaptionButtonStateWorking;
+        [self tick];
         return;
     }
     BOOL wanted = [self captionsWanted];
@@ -463,6 +523,7 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
     [self applyPlacement];
     [self applyButtonVisibility];
     [self updateBottomInsetAnimated:YES];
+    [_overlay refitToCurrentWidth];
 }
 
 #pragma mark - Overlay inset
@@ -493,7 +554,16 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
 
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context == kMutedContext) {
-        [self tick];
+        // `muted` can change off the main thread; tick touches UIKit state, so hop to main.
+        if ([NSThread isMainThread]) {
+            [self tick];
+        } else {
+            __weak __typeof__(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong __typeof__(self) strongSelf = weakSelf;
+                [strongSelf tick];
+            });
+        }
     } else if (context == kItemContext) {
         if ([NSThread isMainThread]) {
             [self scheduleSwapCheck];
@@ -576,16 +646,17 @@ static ApolloAutoCaptionsPageController *AutoCaptionsPage(UIViewController *mvc,
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     ApolloAutoCaptionsPageController *page = AutoCaptionsPage((UIViewController *)self, YES);
-    page.appeared = YES;
-    [page attemptInstall];
+    [page didAppear];
 }
 
 // Retry while appeared: the controls/player may not exist yet at viewDidAppear (same approach as
-// InstallHoldSpeed in ApolloVideoHoldSpeed.xm). Nothing here writes frames or constraints.
+// InstallHoldSpeed in ApolloVideoHoldSpeed.xm). The attempt is deferred to the next main-queue
+// turn and coalesced, because the install adds subviews, activates constraints and calls
+// layoutIfNeeded, none of which may happen inside the layout pass.
 - (void)viewDidLayoutSubviews {
     %orig;
     ApolloAutoCaptionsPageController *page = AutoCaptionsPage((UIViewController *)self, NO);
-    if (page.appeared) [page attemptInstall];
+    if (page.appeared) [page scheduleInstallAttempt];
 }
 
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {

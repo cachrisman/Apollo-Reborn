@@ -13,15 +13,17 @@ static NSString *const kPulseAnimationKey = @"apolloCaptionPulse";
     UIFont *_font;
     UIColor *_foreground;
     UIColor *_background;
+    CGFloat _renderedWidth;   // available width the shown text was last fitted to
 }
 
-// MediaAccessibility posts this on any change to the user's caption style.
-static void CaptionStyleChanged(CFNotificationCenterRef center, void *observer, CFNotificationName name,
-                                const void *object, CFDictionaryRef userInfo) {
-    __weak ApolloCaptionOverlayView *weakView = (__bridge ApolloCaptionOverlayView *)observer;
-    dispatch_async(dispatch_get_main_queue(), ^{
-        [weakView reloadCaptionStyle];
-    });
+// Single-line width of a string at a font.
+static CGFloat CaptionLineWidth(NSString *s, UIFont *font) {
+    return ceil([s sizeWithAttributes:@{NSFontAttributeName: font}].width);
+}
+
+// Width the label can use: the overlay minus the 16 pt side margins.
+- (CGFloat)availableWidth {
+    return floor(self.bounds.size.width - 32);
 }
 
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -35,7 +37,8 @@ static void CaptionStyleChanged(CFNotificationCenterRef center, void *observer, 
         _label.translatesAutoresizingMaskIntoConstraints = NO;
         _label.numberOfLines = 2;
         _label.textAlignment = NSTextAlignmentCenter;
-        _label.lineBreakMode = NSLineBreakByTruncatingTail;
+        // Never a truncating mode; the overlay re-breaks the text itself (see -attributedTextFor:).
+        _label.lineBreakMode = NSLineBreakByWordWrapping;
         _label.alpha = 0;
         [self addSubview:_label];
 
@@ -48,16 +51,31 @@ static void CaptionStyleChanged(CFNotificationCenterRef center, void *observer, 
         ]];
 
         [self reloadCaptionStyle];
-        CFNotificationCenterAddObserver(CFNotificationCenterGetLocalCenter(), (__bridge const void *)self,
-                                        CaptionStyleChanged, kMACaptionAppearanceSettingsChangedNotification,
-                                        NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
+        // MediaAccessibility posts this on any change to the user's caption style. The selector form is
+        // used so no weak reference is formed on the posting thread (forming one off-main against an
+        // object deallocating on main is fatal).
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(captionStyleDidChange:)
+                                                     name:(__bridge NSString *)kMACaptionAppearanceSettingsChangedNotification
+                                                   object:nil];
     }
     return self;
 }
 
 - (void)dealloc {
-    CFNotificationCenterRemoveObserver(CFNotificationCenterGetLocalCenter(), (__bridge const void *)self,
-                                       kMACaptionAppearanceSettingsChangedNotification, NULL);
+    [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                    name:(__bridge NSString *)kMACaptionAppearanceSettingsChangedNotification
+                                                  object:nil];
+}
+
+- (void)captionStyleDidChange:(NSNotification *)note {
+    if ([NSThread isMainThread]) {
+        [self reloadCaptionStyle];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self reloadCaptionStyle];
+        });
+    }
 }
 
 - (void)setBottomInset:(CGFloat)bottomInset {
@@ -97,11 +115,86 @@ static UIColor *CaptionColor(CGColorRef _Nullable cg, CGFloat opacity, UIColor *
     if (_shownText.length) _label.attributedText = [self attributedTextFor:_shownText];
 }
 
+- (void)refitToCurrentWidth {
+    if (!_shownText.length || [self availableWidth] == _renderedWidth) return;
+    _label.attributedText = [self attributedTextFor:_shownText];
+}
+
+// Fits the cue to the label width: keep the track's own break if every line fits, else re-break at
+// the best space, else shrink the font for this text only. Text is never dropped or truncated.
 - (NSAttributedString *)attributedTextFor:(NSString *)text {
+    CGFloat W = [self availableWidth];
+    _renderedWidth = W;
+    NSString *fitted = text;
+    UIFont *font = _font;
+
+    if (W > 0) {
+        BOOL allFit = YES;
+        for (NSString *line in [text componentsSeparatedByString:@"\n"]) {
+            if (CaptionLineWidth(line, _font) > W) { allFit = NO; break; }
+        }
+        if (!allFit) {
+            NSString *flat = [text stringByReplacingOccurrencesOfString:@"\n" withString:@" "];
+            if (CaptionLineWidth(flat, _font) <= W) {
+                fitted = flat;
+            } else {
+                // Every space is a break point, nearest the middle first.
+                NSMutableArray<NSNumber *> *spaces = [NSMutableArray array];
+                for (NSUInteger i = 0; i < flat.length; i++) {
+                    if ([flat characterAtIndex:i] == ' ') [spaces addObject:@(i)];
+                }
+                NSInteger mid = (NSInteger)(flat.length / 2);
+                [spaces sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+                    NSInteger da = labs(a.integerValue - mid), db = labs(b.integerValue - mid);
+                    return da < db ? NSOrderedAscending : (da > db ? NSOrderedDescending : NSOrderedSame);
+                }];
+                NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+                NSString *bestText = nil;
+                CGFloat bestWider = CGFLOAT_MAX;
+                BOOL found = NO;
+                for (NSNumber *n in spaces) {
+                    NSUInteger idx = n.unsignedIntegerValue;
+                    NSString *left = [[flat substringToIndex:idx] stringByTrimmingCharactersInSet:ws];
+                    NSString *right = [[flat substringFromIndex:idx + 1] stringByTrimmingCharactersInSet:ws];
+                    CGFloat wider = MAX(CaptionLineWidth(left, _font), CaptionLineWidth(right, _font));
+                    if (wider <= W) {
+                        fitted = [NSString stringWithFormat:@"%@\n%@", left, right];
+                        found = YES;
+                        break;
+                    }
+                    if (wider < bestWider) {
+                        bestWider = wider;
+                        bestText = [NSString stringWithFormat:@"%@\n%@", left, right];
+                    }
+                }
+                if (!found) {
+                    // No break fits: shrink the font (no floor) so nothing is dropped.
+                    if (bestText) {
+                        fitted = bestText;
+                    } else {
+                        fitted = flat;
+                        bestWider = CaptionLineWidth(flat, _font);
+                    }
+                    if (bestWider > 0) {
+                        CGFloat size = floor(_font.pointSize * (W / bestWider) * 2) / 2;
+                        font = [_font fontWithSize:MAX(size, 0.5)];
+                        // Width doesn't scale exactly with point size (tracking grows at small sizes): verify.
+                        NSArray<NSString *> *lines = [fitted componentsSeparatedByString:@"\n"];
+                        for (CGFloat w = CGFLOAT_MAX; size > 1; size -= 0.5, font = [_font fontWithSize:size]) {
+                            w = 0;
+                            for (NSString *l in lines) w = MAX(w, CaptionLineWidth(l, font));
+                            if (w <= W) break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     NSMutableParagraphStyle *para = [[NSMutableParagraphStyle alloc] init];
     para.alignment = NSTextAlignmentCenter;
-    return [[NSAttributedString alloc] initWithString:text attributes:@{
-        NSFontAttributeName: _font,
+    return [[NSAttributedString alloc] initWithString:fitted attributes:@{
+        NSFontAttributeName: font,
         NSForegroundColorAttributeName: _foreground,
         NSBackgroundColorAttributeName: _background,
         NSParagraphStyleAttributeName: para,
@@ -109,7 +202,9 @@ static UIColor *CaptionColor(CGColorRef _Nullable cg, CGFloat opacity, UIColor *
 }
 
 - (void)showText:(NSString *)text {
-    if ((!_shownText && !text) || [_shownText isEqualToString:text]) return;
+    // An unchanged text is skipped only if it was fitted to the current width.
+    if (!_shownText && !text) return;
+    if ([_shownText isEqualToString:text] && [self availableWidth] == _renderedWidth) return;
     if (text.length == 0) {
         _shownText = nil;
         [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
