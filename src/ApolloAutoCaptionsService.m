@@ -8,6 +8,13 @@
 #define CaptionLog(fmt, ...) ApolloLog(@"AutoCaptions: " fmt, ##__VA_ARGS__)
 #endif
 
+#ifndef APOLLO_AUTOCAPTIONS_HOST_TESTS
+#if __has_include("ApolloReborn-Swift.h")
+#import "ApolloReborn-Swift.h"
+#define APOLLO_CAPTIONS_HAS_SPEECH 1
+#endif
+#endif
+
 NSNotificationName const ApolloCaptionTrackDidChangeNotification = @"ApolloCaptionTrackDidChangeNotification";
 NSNotificationName const ApolloAutoCaptionsServiceStateDidChangeNotification = @"ApolloAutoCaptionsServiceStateDidChangeNotification";
 
@@ -19,7 +26,7 @@ static void CaptionRunOnMain(dispatch_block_t block) {
     }
 }
 
-#pragma mark - Unsupported transcriber (placeholder until the Swift-backed adapter lands)
+#pragma mark - Unsupported transcriber (fallback when the Swift bridge is unavailable)
 
 @interface ApolloCaptionUnsupportedTranscriber : NSObject <ApolloCaptionTranscribing>
 @end
@@ -42,6 +49,24 @@ static void CaptionRunOnMain(dispatch_block_t block) {
 - (void)cancelJobID:(NSString *)jobID {
 }
 @end
+
+#ifdef APOLLO_CAPTIONS_HAS_SPEECH
+@interface ApolloCaptionSpeechTranscriber : NSObject <ApolloCaptionTranscribing>
+@end
+@implementation ApolloCaptionSpeechTranscriber
+- (void)checkSupport:(void (^)(BOOL))completion { [ApolloCaptionTranscriber.shared checkSupport:completion]; }
+- (void)modelState:(void (^)(ApolloCaptionModelState))completion {
+    [ApolloCaptionTranscriber.shared modelState:^(NSInteger raw) { completion((ApolloCaptionModelState)raw); }];
+}
+- (void)installModel:(void (^)(BOOL))completion { [ApolloCaptionTranscriber.shared installModel:completion]; }
+- (void)transcribeFileAtURL:(NSURL *)fileURL jobID:(NSString *)jobID
+                      words:(void (^)(NSArray<NSString *> *, NSArray<NSNumber *> *, NSArray<NSNumber *> *))words
+                 completion:(void (^)(BOOL))completion {
+    [ApolloCaptionTranscriber.shared transcribeFileAt:fileURL jobID:jobID words:words completion:completion];
+}
+- (void)cancelJobID:(NSString *)jobID { [ApolloCaptionTranscriber.shared cancelJob:jobID]; }
+@end
+#endif
 
 #pragma mark - Manifest classification
 
@@ -274,9 +299,13 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
     static ApolloAutoCaptionsService *service;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        // Task 4 swaps in the Swift-backed adapter here.
+#ifdef APOLLO_CAPTIONS_HAS_SPEECH
+        id<ApolloCaptionTranscribing> transcriber = [ApolloCaptionSpeechTranscriber new];
+#else
+        id<ApolloCaptionTranscribing> transcriber = [ApolloCaptionUnsupportedTranscriber new];
+#endif
         service = [[ApolloAutoCaptionsService alloc] initWithFetcher:[ApolloCaptionAudioFetcher new]
-                                                         transcriber:[ApolloCaptionUnsupportedTranscriber new]
+                                                         transcriber:transcriber
                                                           cacheLimit:10];
     });
     return service;
