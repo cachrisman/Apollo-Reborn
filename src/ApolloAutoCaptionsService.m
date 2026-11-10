@@ -290,6 +290,9 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
     id<ApolloCaptionAudioFetching> _fetcher;
     id<ApolloCaptionTranscribing> _transcriber;
     NSUInteger _cacheLimit;
+    // Set when installModelIfNeeded is called while the model state is still Unknown (the async
+    // modelState: callback has not landed); honored when it lands.
+    BOOL _installWhenStateKnown;
     NSMutableDictionary<NSString *, ApolloCaptionEntry *> *_entries;
     NSMutableArray<NSString *> *_cacheOrder;   // unheld Finished/NoAudio entries, oldest first
     NSMutableDictionary<NSString *, NSNumber *> *_hasAudioKnown;
@@ -337,6 +340,7 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
         strongSelf->_supported = supported;
         if (!supported) {
             strongSelf->_modelState = ApolloCaptionModelStateUnsupported;
+            strongSelf->_installWhenStateKnown = NO;
             [strongSelf postStateChange];
             return;
         }
@@ -347,11 +351,21 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
             inner->_modelState = state;
             CaptionLog(@"model state %ld", (long)state);
             [inner postStateChange];
+            BOOL installRequested = inner->_installWhenStateKnown;
+            inner->_installWhenStateKnown = NO;
+            if (installRequested && (state == ApolloCaptionModelStateNotInstalled || state == ApolloCaptionModelStateFailed)) {
+                [inner installModelIfNeeded];
+            }
         }];
     }];
 }
 
 - (void)installModelIfNeeded {
+    if (_modelState == ApolloCaptionModelStateUnknown) {
+        _installWhenStateKnown = YES;
+        CaptionLog(@"model install deferred until state is known");
+        return;
+    }
     if (_modelState != ApolloCaptionModelStateNotInstalled && _modelState != ApolloCaptionModelStateFailed) return;
     _modelState = ApolloCaptionModelStateDownloading;
     [self postStateChange];
