@@ -47,6 +47,37 @@ static void TestManifestCDATA(void) {
     CHECK([ApolloRedditVideoLowestAudioURL(cdata, m).absoluteString isEqualToString:@"https://v.redd.it/abc123/audio.mp4"], @"CDATA BaseURL");
 }
 
+static void TestManifestClassification(NSString *fixtures) {
+    NSURL *m = [NSURL URLWithString:@"https://v.redd.it/abc123/DASHPlaylist.mpd"];
+    NSURL *audio = nil;
+    NSData *cmaf = Fixture(fixtures, @"dash_cmaf.mpd");
+    CHECK(ApolloCaptionClassifyManifest(cmaf, m, &audio) == ApolloCaptionManifestKindAudio && audio != nil, @"valid audio");
+    audio = nil;
+    CHECK(ApolloCaptionClassifyManifest(Fixture(fixtures, @"dash_video_only.mpd"), m, &audio) == ApolloCaptionManifestKindNoAudio && audio == nil, @"video only is NoAudio");
+    NSData *half = [cmaf subdataWithRange:NSMakeRange(0, cmaf.length / 2)];
+    CHECK(ApolloCaptionClassifyManifest(half, m, NULL) == ApolloCaptionManifestKindInvalid, @"truncated is Invalid");
+    CHECK(ApolloCaptionClassifyManifest(nil, m, NULL) == ApolloCaptionManifestKindInvalid, @"nil is Invalid");
+    CHECK(ApolloCaptionClassifyManifest([NSData data], m, NULL) == ApolloCaptionManifestKindInvalid, @"empty is Invalid");
+    CHECK(ApolloCaptionClassifyManifest([@"<html><body>oops</body></html>" dataUsingEncoding:NSUTF8StringEncoding], m, NULL) == ApolloCaptionManifestKindInvalid, @"non-MPD root is Invalid");
+    NSData *offHost = [@"<MPD><Period><AdaptationSet contentType=\"audio\"><Representation bandwidth=\"1\"><BaseURL>https://evil.example/a.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>" dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK(ApolloCaptionClassifyManifest(offHost, m, NULL) == ApolloCaptionManifestKindInvalid, @"rejected audio URL is Invalid, not NoAudio");
+}
+static void TestDownloadFileURL(void) {
+    NSURL *dir = [NSURL fileURLWithPath:@"/tmp/caps" isDirectory:YES];
+    NSURL *one = ApolloCaptionDownloadFileURL(dir, @"a", @"T1");
+    NSURL *two = ApolloCaptionDownloadFileURL(dir, @"a", @"T2");
+    CHECK([one.lastPathComponent isEqualToString:@"a-T1.mp4"], @"file name, got %@", one.lastPathComponent);
+    CHECK(![one isEqual:two], @"two jobs of one asset never share a file");
+    CHECK([one.URLByDeletingLastPathComponent.path isEqualToString:@"/tmp/caps"], @"directory");
+}
+static void TestFetcherRejectsUnsafeAssetID(void) {
+    ApolloCaptionAudioFetcher *fetcher = [ApolloCaptionAudioFetcher new];
+    __block int audioCalls = 0, hasCalls = 0;
+    [fetcher fetchAudioForAssetID:@"../x" completion:^(NSURL *file, BOOL hasAudio) { audioCalls++; CHECK(file == nil && hasAudio, @"unsafe id -> (nil, YES)"); }];
+    [fetcher fetchHasAudioForAssetID:@"../x" completion:^(BOOL known, BOOL hasAudio) { hasCalls++; CHECK(!known && !hasAudio, @"unsafe id -> (NO, NO)"); }];
+    CHECK(audioCalls == 1 && hasCalls == 1, @"completed synchronously");
+}
+
 static void TestTrackCueAtTime(void) {
     ApolloCaptionTrack *t = [[ApolloCaptionTrack alloc] initWithAssetID:@"a"];
     CHECK(([t appendWords:@[@"Hello", @"world."] starts:@[@1.0, @1.5] ends:@[@1.4, @2.0]]), @"append");
@@ -302,6 +333,7 @@ int main(int argc, const char *argv[]) {
         TestManifestVideoOnly(fixtures);
         TestManifestFirstBaseURL();
         TestManifestCDATA();
+        TestManifestClassification(fixtures); TestDownloadFileURL(); TestFetcherRejectsUnsafeAssetID();
         TestTrackCueAtTime(); TestTrackHoldStopsAtNextCue(); TestTrackSeekBackwards(); TestTrackSplitsLongPhrase(); TestTrackRejectsBadInput(); TestTrackPunctuation(); TestBreakLines(); TestPolicy();
         TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceHasAudio();
     }

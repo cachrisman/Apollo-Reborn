@@ -43,19 +43,73 @@ static void CaptionRunOnMain(dispatch_block_t block) {
 }
 @end
 
+#pragma mark - Manifest classification
+
+// Records the root element and whether any audio set/representation exists, mirroring the audio
+// rules in ApolloRedditVideoAudio.m. URL extraction stays in ApolloRedditVideoLowestAudioURL.
+@interface ApolloCaptionManifestScanner : NSObject <NSXMLParserDelegate>
+@property (nonatomic) NSString *rootName;
+@property (nonatomic) BOOL sawAudio;
+@end
+
+@implementation ApolloCaptionManifestScanner {
+    BOOL _setIsAudio;
+}
+- (void)parser:(NSXMLParser *)parser didStartElement:(NSString *)elementName namespaceURI:(NSString *)namespaceURI qualifiedName:(NSString *)qName attributes:(NSDictionary<NSString *, NSString *> *)attributeDict {
+    if (!_rootName) _rootName = elementName;
+    NSString *name = [elementName componentsSeparatedByString:@":"].lastObject;
+    if ([name isEqualToString:@"AdaptationSet"]) {
+        _setIsAudio = [attributeDict[@"contentType"] isEqualToString:@"audio"] || [attributeDict[@"mimeType"] hasPrefix:@"audio/"];
+        if (_setIsAudio) _sawAudio = YES;
+    } else if ([name isEqualToString:@"Representation"]) {
+        if (_setIsAudio || [attributeDict[@"mimeType"] hasPrefix:@"audio/"]) _sawAudio = YES;
+    }
+}
+@end
+
+ApolloCaptionManifestKind ApolloCaptionClassifyManifest(NSData *data, NSURL *manifestURL, NSURL **audioURL) {
+    if (audioURL) *audioURL = nil;
+    if (data.length == 0) return ApolloCaptionManifestKindInvalid;
+    NSXMLParser *parser = [[NSXMLParser alloc] initWithData:data];
+    ApolloCaptionManifestScanner *scanner = [ApolloCaptionManifestScanner new];
+    parser.delegate = scanner;
+    if (![parser parse] || parser.parserError) return ApolloCaptionManifestKindInvalid;
+    NSString *root = scanner.rootName;
+    if (!([root isEqualToString:@"MPD"] || [root hasSuffix:@":MPD"])) return ApolloCaptionManifestKindInvalid;
+    NSURL *url = ApolloRedditVideoLowestAudioURL(data, manifestURL);
+    if (url) {
+        if (audioURL) *audioURL = url;
+        return ApolloCaptionManifestKindAudio;
+    }
+    return scanner.sawAudio ? ApolloCaptionManifestKindInvalid : ApolloCaptionManifestKindNoAudio;
+}
+
+NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSString *token) {
+    return [directory URLByAppendingPathComponent:[NSString stringWithFormat:@"%@-%@.mp4", assetID, token]];
+}
+
 #pragma mark - Production audio fetcher
+
+// One download of one asset. Owns exactly one file path (unique per job), so a superseded job can
+// never delete or overwrite the file of its successor. Main thread only.
+@interface ApolloCaptionFetchJob : NSObject
+@property (nonatomic, copy) NSString *token;
+@property (nonatomic) NSMutableArray<NSURLSessionTask *> *tasks;
+@property (nonatomic, nullable) NSURL *fileURL;
+@property (nonatomic) BOOL done;
+@end
+@implementation ApolloCaptionFetchJob
+@end
 
 @implementation ApolloCaptionAudioFetcher {
     NSMutableDictionary<NSString *, NSNumber *> *_hasAudioCache;               // assetID -> BOOL, main only
-    NSMutableDictionary<NSString *, NSMutableArray<NSURLSessionTask *> *> *_tasks; // main only
-    NSMutableDictionary<NSString *, NSString *> *_tokens;                      // assetID -> current job token, main only
+    NSMutableDictionary<NSString *, ApolloCaptionFetchJob *> *_jobs;           // main only
 }
 
 - (instancetype)init {
     if ((self = [super init])) {
         _hasAudioCache = [NSMutableDictionary dictionary];
-        _tasks = [NSMutableDictionary dictionary];
-        _tokens = [NSMutableDictionary dictionary];
+        _jobs = [NSMutableDictionary dictionary];
     }
     return self;
 }
@@ -88,26 +142,23 @@ static void CaptionRunOnMain(dispatch_block_t block) {
     NSURL *manifestURL = ApolloRedditVideoManifestURL(assetID);
     __weak __typeof__(self) weakSelf = self;
     [[[NSURLSession sharedSession] dataTaskWithURL:manifestURL completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        if (error || ![ApolloCaptionAudioFetcher statusIsOK:response] || data.length == 0) {
+        if (error || ![ApolloCaptionAudioFetcher statusIsOK:response]) {
             dispatch_async(dispatch_get_main_queue(), ^{ completion(NO, NO); });
             return;
         }
-        NSURL *audio = ApolloRedditVideoLowestAudioURL(data, manifestURL);
+        ApolloCaptionManifestKind kind = ApolloCaptionClassifyManifest(data, manifestURL, NULL);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (kind == ApolloCaptionManifestKindInvalid) {
+                // A truncated/garbled manifest says nothing about audio: report unknown, cache nothing.
+                completion(NO, NO);
+                return;
+            }
             ApolloCaptionAudioFetcher *strongSelf = weakSelf;
-            if (strongSelf) strongSelf->_hasAudioCache[assetID] = @(audio != nil);
-            completion(YES, audio != nil);
+            BOOL hasAudio = kind == ApolloCaptionManifestKindAudio;
+            if (strongSelf) strongSelf->_hasAudioCache[assetID] = @(hasAudio);
+            completion(YES, hasAudio);
         });
     }] resume];
-}
-
-- (void)registerTask:(NSURLSessionTask *)task forAssetID:(NSString *)assetID {
-    NSMutableArray *list = _tasks[assetID];
-    if (!list) {
-        list = [NSMutableArray array];
-        _tasks[assetID] = list;
-    }
-    [list addObject:task];
 }
 
 - (void)fetchAudioForAssetID:(NSString *)assetID completion:(void (^)(NSURL *, BOOL))completion {
@@ -116,36 +167,46 @@ static void CaptionRunOnMain(dispatch_block_t block) {
         return;
     }
     [self cancelAssetID:assetID];
-    NSString *token = [NSUUID UUID].UUIDString;
-    _tokens[assetID] = token;
+    ApolloCaptionFetchJob *job = [ApolloCaptionFetchJob new];
+    job.token = [NSUUID UUID].UUIDString;
+    job.tasks = [NSMutableArray array];
+    NSURL *dir = [ApolloCaptionAudioFetcher captionsDirectoryURL];
+    NSURL *jobFile = ApolloCaptionDownloadFileURL(dir, assetID, job.token);
+    job.fileURL = jobFile;
+    _jobs[assetID] = job;
 
     __weak __typeof__(self) weakSelf = self;
-    // Hops to main; a stale token (cancelled/superseded) deletes any produced file and drops the result.
+    // Hops to main; a stale job (cancelled/superseded) deletes only the file it produced and drops the result.
     void (^finish)(NSURL *, BOOL) = ^(NSURL *file, BOOL hasAudio) {
         dispatch_async(dispatch_get_main_queue(), ^{
             ApolloCaptionAudioFetcher *strongSelf = weakSelf;
-            if (!strongSelf || ![strongSelf->_tokens[assetID] isEqualToString:token]) {
+            if (!strongSelf || strongSelf->_jobs[assetID] != job) {
                 if (file) [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
                 return;
             }
-            [strongSelf->_tasks removeObjectForKey:assetID];
-            [strongSelf->_tokens removeObjectForKey:assetID];
+            job.done = YES;
+            [job.tasks removeAllObjects];
             completion(file, hasAudio);
         });
     };
 
     NSURL *manifestURL = ApolloRedditVideoManifestURL(assetID);
     NSURLSessionTask *manifestTask = [[NSURLSession sharedSession] dataTaskWithURL:manifestURL completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
-        if (error || ![ApolloCaptionAudioFetcher statusIsOK:response] || data.length == 0) {
+        if (error || ![ApolloCaptionAudioFetcher statusIsOK:response]) {
             finish(nil, YES);
             return;
         }
-        NSURL *audio = ApolloRedditVideoLowestAudioURL(data, manifestURL);
+        NSURL *audio = nil;
+        ApolloCaptionManifestKind kind = ApolloCaptionClassifyManifest(data, manifestURL, &audio);
         dispatch_async(dispatch_get_main_queue(), ^{
             ApolloCaptionAudioFetcher *strongSelf = weakSelf;
-            if (!strongSelf || ![strongSelf->_tokens[assetID] isEqualToString:token]) return;
-            strongSelf->_hasAudioCache[assetID] = @(audio != nil);
-            if (!audio) {
+            if (!strongSelf || strongSelf->_jobs[assetID] != job) return;
+            if (kind == ApolloCaptionManifestKindInvalid) {
+                finish(nil, YES);
+                return;
+            }
+            strongSelf->_hasAudioCache[assetID] = @(kind == ApolloCaptionManifestKindAudio);
+            if (kind == ApolloCaptionManifestKindNoAudio) {
                 finish(nil, NO);
                 return;
             }
@@ -154,38 +215,36 @@ static void CaptionRunOnMain(dispatch_block_t block) {
                     finish(nil, YES);
                     return;
                 }
-                // The temp file only lives for the duration of this handler, so move it now.
+                // The temp file only lives for the duration of this handler, so move it now, to this job's own path.
                 NSFileManager *fm = [NSFileManager defaultManager];
-                NSURL *dir = [ApolloCaptionAudioFetcher captionsDirectoryURL];
-                NSURL *dest = [dir URLByAppendingPathComponent:[assetID stringByAppendingPathExtension:@"mp4"]];
                 if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
                     finish(nil, YES);
                     return;
                 }
-                [fm removeItemAtURL:dest error:nil];
-                if (![fm moveItemAtURL:location toURL:dest error:nil]) {
+                [fm removeItemAtURL:jobFile error:nil];
+                if (![fm moveItemAtURL:location toURL:jobFile error:nil]) {
                     finish(nil, YES);
                     return;
                 }
-                finish(dest, YES);
+                finish(jobFile, YES);
             }];
-            [strongSelf registerTask:download forAssetID:assetID];
+            [job.tasks addObject:download];
             [download resume];
         });
     }];
-    [self registerTask:manifestTask forAssetID:assetID];
+    [job.tasks addObject:manifestTask];
     [manifestTask resume];
 }
 
 - (void)cancelAssetID:(NSString *)assetID {
     if (![ApolloCaptionAudioFetcher assetIDIsSafe:assetID]) return;
-    for (NSURLSessionTask *task in _tasks[assetID]) {
+    ApolloCaptionFetchJob *job = _jobs[assetID];
+    if (!job) return;
+    for (NSURLSessionTask *task in job.tasks) {
         [task cancel];
     }
-    [_tasks removeObjectForKey:assetID];
-    [_tokens removeObjectForKey:assetID];
-    NSURL *file = [[ApolloCaptionAudioFetcher captionsDirectoryURL] URLByAppendingPathComponent:[assetID stringByAppendingPathExtension:@"mp4"]];
-    [[NSFileManager defaultManager] removeItemAtURL:file error:nil];
+    if (job.fileURL) [[NSFileManager defaultManager] removeItemAtURL:job.fileURL error:nil];
+    [_jobs removeObjectForKey:assetID];
 }
 @end
 

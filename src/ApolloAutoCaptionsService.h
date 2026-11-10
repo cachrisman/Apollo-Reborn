@@ -28,6 +28,13 @@ typedef NS_ENUM(NSInteger, ApolloCaptionModelState) {
 FOUNDATION_EXPORT NSNotificationName const ApolloCaptionTrackDidChangeNotification;        // object = ApolloCaptionTrack
 FOUNDATION_EXPORT NSNotificationName const ApolloAutoCaptionsServiceStateDidChangeNotification; // supported/modelState changed
 
+typedef NS_ENUM(NSInteger, ApolloCaptionManifestKind) { ApolloCaptionManifestKindAudio, ApolloCaptionManifestKindNoAudio, ApolloCaptionManifestKindInvalid };
+// Audio: *audioURL set to the lowest audio URL. NoAudio: the XML parsed, root is MPD, and there is no audio AdaptationSet/Representation.
+// Invalid: nil/empty data, NSXMLParser fails (truncated/malformed), root element is not MPD, or an audio set exists but ApolloRedditVideoLowestAudioURL rejects it (off-host / not https / no BaseURL).
+FOUNDATION_EXPORT ApolloCaptionManifestKind ApolloCaptionClassifyManifest(NSData *_Nullable data, NSURL *manifestURL, NSURL *_Nullable *_Nullable audioURL);
+// <directory>/<assetID>-<token>.mp4 : the per-download file name.
+FOUNDATION_EXPORT NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSString *token);
+
 @interface ApolloCaptionAudioFetcher : NSObject <ApolloCaptionAudioFetching>
 @end
 
