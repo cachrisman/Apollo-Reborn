@@ -347,6 +347,15 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
 }
 
 - (void)captionButtonTapped:(id)sender {
+    // A viewer that swaps its whole AVPlayer while paused is undetectable by
+    // the currentItem KVO or the time observer, so the tap re-checks
+    // synchronously (no polling by design). The new video gets its own gate;
+    // handlePlayerSwap resets the override, so leave it untouched here.
+    if (_installed && [self playerSwapped]) {
+        ApolloLog(@"AutoCaptions: CC tap found a swapped player; re-gating");
+        [self handlePlayerSwap];
+        return;
+    }
     BOOL wanted = [self captionsWanted];
     _override = wanted ? ApolloAutoCaptionsOverrideOff : ApolloAutoCaptionsOverrideOn;
     ApolloLog(@"AutoCaptions: CC tap override=%ld", (long)_override);
