@@ -150,9 +150,13 @@ public final class ApolloCaptionTranscriber: NSObject {
 
     // MARK: Jobs
 
+    /// Must be called on the main queue. Callbacks are delivered on the main queue, and each one re-checks
+    /// that its job is still current within the same main-queue turn, so a cancel made on the main queue
+    /// always prevents later callbacks.
     @objc public func transcribeFile(at url: URL, jobID: String,
                                      words: @escaping ([String], [NSNumber], [NSNumber]) -> Void,
                                      completion: @escaping (Bool) -> Void) {
+        assert(Thread.isMainThread, "ApolloCaptionTranscriber.transcribeFile must be called on the main queue")
         #if canImport(Speech)
         if #available(iOS 26.0, macOS 26.0, *) {
             lock.lock()
@@ -163,7 +167,7 @@ public final class ApolloCaptionTranscriber: NSObject {
             jobs[jobID] = Task {
                 let ok = await self.run(url: url, jobID: jobID, generation: generation, words: words)
                 Self.deliver {
-                    if self.isCurrent(jobID, generation) && !Task.isCancelled {
+                    if self.isCurrent(jobID, generation) {
                         completion(ok)
                     }
                     self.finishJob(jobID, generation)
@@ -176,7 +180,11 @@ public final class ApolloCaptionTranscriber: NSObject {
         Self.deliver { completion(false) }
     }
 
+    /// Must be called on the main queue. Callbacks are delivered on the main queue, and each one re-checks
+    /// that its job is still current within the same main-queue turn, so a cancel made on the main queue
+    /// always prevents later callbacks.
     @objc public func cancelJob(_ jobID: String) {
+        assert(Thread.isMainThread, "ApolloCaptionTranscriber.cancelJob must be called on the main queue")
         lock.lock()
         jobGenerations.removeValue(forKey: jobID)
         let task = jobs.removeValue(forKey: jobID)
