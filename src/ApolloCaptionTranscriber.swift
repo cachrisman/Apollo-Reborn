@@ -239,11 +239,25 @@ public final class ApolloCaptionTranscriber: NSObject {
             reader.add(output)
             guard reader.startReading() else { return false }
 
-            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+            // Bounded analyzer input. The reader decodes far faster than the analyzer
+            // consumes, so an unbounded stream would queue the whole decoded file. The
+            // stream holds at most `capacity` buffers; a second stream of permits (one
+            // yielded per buffer the analyzer pulls) lets the reader await capacity
+            // instead of yielding past it, so the bounded stream never drops audio.
+            let capacity = 8
+            let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream(bufferingPolicy: .bufferingOldest(capacity))
+            let (permitStream, permitContinuation) = AsyncStream<Void>.makeStream()
+            defer { permitContinuation.finish() }
+            let analyzerInput = stream.map { @Sendable input -> AnalyzerInput in
+                permitContinuation.yield(())
+                return input
+            }
             let analyzer = SpeechAnalyzer(modules: [transcriber])
 
             // Start collecting before the analyzer so no early result is missed.
             let resultsTask = Task { () throws -> Int in
+                // Wake a reader waiting for a permit if the analyzer stops consuming.
+                defer { permitContinuation.finish() }
                 var resultCount = 0
                 for try await result in transcriber.results {
                     resultCount += 1
@@ -264,9 +278,12 @@ public final class ApolloCaptionTranscriber: NSObject {
             }
             collector = resultsTask
 
-            try await analyzer.start(inputSequence: stream)
+            try await analyzer.start(inputSequence: analyzerInput)
 
             var frames: AVAudioFrameCount = 0
+            var yielded = 0
+            var inputFailed = false
+            var permits = permitStream.makeAsyncIterator()
             while let sampleBuffer = output.copyNextSampleBuffer() {
                 if Task.isCancelled { break }
                 let n = AVAudioFrameCount(CMSampleBufferGetNumSamples(sampleBuffer))
@@ -275,16 +292,35 @@ public final class ApolloCaptionTranscriber: NSObject {
                 let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(sampleBuffer, at: 0, frameCount: Int32(n), into: buffer.mutableAudioBufferList)
                 if status != noErr { continue }
                 frames += n
-                continuation.yield(AnalyzerInput(buffer: buffer))
+                // Back-pressure: once `capacity` buffers are in flight, wait for the
+                // analyzer to take one. nil means the permits ended or we were cancelled.
+                if yielded >= capacity {
+                    guard await permits.next() != nil else {
+                        if !Task.isCancelled { inputFailed = true }
+                        break
+                    }
+                }
+                switch continuation.yield(AnalyzerInput(buffer: buffer)) {
+                case .enqueued:
+                    yielded += 1
+                case .dropped:
+                    captionLog.error("analyzer input dropped a buffer")
+                    inputFailed = true
+                case .terminated:
+                    inputFailed = true
+                @unknown default:
+                    inputFailed = true
+                }
+                if inputFailed { break }
                 await Task.yield()
             }
             continuation.finish()
 
-            if Task.isCancelled || reader.status == .failed {
+            if Task.isCancelled || inputFailed || reader.status == .failed {
                 reader.cancelReading()
                 await analyzer.cancelAndFinishNow()
                 resultsTask.cancel()
-                captionLog.info("transcription aborted (cancelled=\(Task.isCancelled), readerStatus=\(reader.status.rawValue))")
+                captionLog.info("transcription aborted (cancelled=\(Task.isCancelled), inputFailed=\(inputFailed), readerStatus=\(reader.status.rawValue))")
                 return false
             }
 
