@@ -35,6 +35,8 @@
 #import "ApolloPerAccountFavorites.h"
 #import "ApolloFavoritesSorting.h"
 #import "ApolloState.h"
+#import "ApolloAutoCaptionsService.h"
+#import "ApolloAutoCaptionsPolicy.h"
 #import "ApolloScrollToTop.h"
 #import "ApolloSessionRestoration.h"
 #import "ApolloTabBarHideStyle.h"
@@ -2832,6 +2834,64 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                               rows:@[ gifFallback, unmuteFeed, unmuteComments, holdSpeed, holdSpeedValue ]];
 }
 
+// Auto Captions: two sections. "Captions" (master switch + Sound) is shown only on
+// devices whose OS can run the on-device speech model; "Show Captions In" only while
+// the master switch is on. The footer's status line is derived from the service's
+// model state at build time, so the screen rebuilds when that state changes.
+- (NSArray<ApolloSettingsSection *> *)buildMediaCaptionsSections {
+    __weak typeof(self) weakSelf = self;
+
+    void (^disclosure)(UITableViewCell *) = ^(UITableViewCell *cell) {
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    };
+
+    ApolloSettingsRow *master =
+        [ApolloSettingsRow switchRowWithID:@"media.autoCaptions"
+                                     title:@"Auto Captions"
+                                      isOn:^BOOL { return sAutoCaptionsEnabled; }
+                                  onToggle:^(UISwitch *sender) { [weakSelf autoCaptionsSwitchToggled:sender]; }];
+
+    ApolloSettingsRow *sound =
+        [ApolloSettingsRow valueRowWithID:@"media.autoCaptionsSound"
+                                    title:@"Sound"
+                                   detail:^NSString * { return [weakSelf autoCaptionsSoundModeText]; }
+                                 onSelect:^{
+            [weakSelf presentAutoCaptionsSoundSheetFromSourceView:[weakSelf cellForRowID:@"media.autoCaptionsSound"]];
+        }];
+    sound.configure = disclosure;
+    sound.visible = ^BOOL { return sAutoCaptionsEnabled; };
+
+    NSMutableString *footer = [@"Your iPhone listens to each video and writes captions as it plays, so you can follow along with the sound off. All transcription happens on your device, and audio never leaves it." mutableCopy];
+    if (sAutoCaptionsEnabled) {
+        NSString *status = nil;
+        switch (ApolloAutoCaptionsService.shared.modelState) {
+            case ApolloCaptionModelStateDownloading: status = @"Downloading speech model…"; break;
+            case ApolloCaptionModelStateReady: status = @"Speech model ready."; break;
+            case ApolloCaptionModelStateFailed: status = @"The speech model couldn't download. Turn Auto Captions off and on to try again."; break;
+            case ApolloCaptionModelStateNotInstalled: status = @"The speech model downloads when you turn this on."; break;
+            default: break;
+        }
+        if (status) [footer appendFormat:@"\n\n%@", status];
+    }
+
+    ApolloSettingsSection *captions = [ApolloSettingsSection sectionWithTitle:@"Captions"
+                                                                       footer:footer
+                                                                         rows:@[ master, sound ]];
+    captions.visible = ^BOOL { return ApolloAutoCaptionsService.shared.supported; };
+
+    ApolloSettingsRow *fullscreen =
+        [ApolloSettingsRow switchRowWithID:@"media.autoCaptionsFullscreen"
+                                     title:@"Fullscreen Viewer"
+                                      isOn:^BOOL { return sAutoCaptionsFullscreen; }
+                                  onToggle:^(UISwitch *sender) { [weakSelf autoCaptionsFullscreenSwitchToggled:sender]; }];
+    ApolloSettingsSection *surfaces = [ApolloSettingsSection sectionWithTitle:@"Show Captions In"
+                                                                       footer:nil
+                                                                         rows:@[ fullscreen ]];
+    surfaces.visible = ^BOOL { return ApolloAutoCaptionsService.shared.supported && sAutoCaptionsEnabled; };
+
+    return @[ captions, surfaces ];
+}
+
 - (ApolloSettingsSection *)buildMediaInlineSection {
     return [ApolloSettingsSection sectionWithTitle:@"Inline Media"
                                             footer:@"Show images and play GIFs inline in the feed."
@@ -5104,6 +5164,46 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 // Inline Media Previews / Alignment / Autoplay Inline GIFs UI moved to
 // InlineMediaSettingsViewController (see -buildInlineMediaSection).
 
+#pragma mark - Auto Captions
+
+- (void)autoCaptionsSwitchToggled:(UISwitch *)sender {
+    BOOL wasOn = sAutoCaptionsEnabled;
+    sAutoCaptionsEnabled = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sAutoCaptionsEnabled forKey:UDKeyAutoCaptionsEnabled];
+    if (sAutoCaptionsEnabled == wasOn) return;
+    ApolloLog(@"AutoCaptions: main switch %@", sAutoCaptionsEnabled ? @"on" : @"off");
+    if (sAutoCaptionsEnabled) [ApolloAutoCaptionsService.shared installModelIfNeeded];
+    // Sound / Show Captions In appear only while this is on, and the Captions footer's
+    // status line follows it; footers are measured from the model string, so rebuild.
+    [self performUpdateKeepingVisibleRowsInPlace:^{ [self rebuildForm]; }];
+}
+
+- (void)autoCaptionsFullscreenSwitchToggled:(UISwitch *)sender {
+    sAutoCaptionsFullscreen = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sAutoCaptionsFullscreen forKey:UDKeyAutoCaptionsFullscreen];
+}
+
+- (NSString *)autoCaptionsSoundModeText {
+    switch (ApolloAutoCaptionsSanitizedSoundMode(sAutoCaptionsSoundMode)) {
+        case ApolloAutoCaptionsSoundModeAlways: return @"Always";
+        case ApolloAutoCaptionsSoundModeTapOnly: return @"Only When I Tap CC";
+        case ApolloAutoCaptionsSoundModeWhenMuted:
+        default: return @"When Muted";
+    }
+}
+
+- (void)presentAutoCaptionsSoundSheetFromSourceView:(UIView *)sourceView {
+    __weak typeof(self) weakSelf = self;
+    ApolloSettingsPresentPicker(self, sourceView, @"Sound",
+                                @[@"When Muted", @"Always", @"Only When I Tap CC"],
+                                ApolloAutoCaptionsSanitizedSoundMode(sAutoCaptionsSoundMode),
+                                ^(NSInteger pickedIndex) {
+        sAutoCaptionsSoundMode = ApolloAutoCaptionsSanitizedSoundMode(pickedIndex);
+        [[NSUserDefaults standardUserDefaults] setInteger:sAutoCaptionsSoundMode forKey:UDKeyAutoCaptionsSoundMode];
+        [weakSelf reloadRowWithID:@"media.autoCaptionsSound"];
+    });
+}
+
 #pragma mark - Hold for Video Speed
 
 - (void)videoHoldSpeedSwitchToggled:(UISwitch *)sender {
@@ -5354,14 +5454,38 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 
 @implementation ApolloMediaSettingsViewController
 - (NSString *)apollo_screenTitle { return @"Media"; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    if (!ApolloAutoCaptionsService.shared.supported) [ApolloAutoCaptionsService.shared refreshSupport];
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(apollo_autoCaptionsStateDidChange:)
+                                                 name:ApolloAutoCaptionsServiceStateDidChangeNotification
+                                               object:nil];
+}
+- (void)apollo_autoCaptionsStateDidChange:(NSNotification *)notification {
+    (void)notification;
+    // Support or the model state changed: the Captions section's visibility and its footer
+    // status line are both derived from the model, so rebuild.
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self apollo_autoCaptionsStateDidChange:nil]; });
+        return;
+    }
+    [self performUpdateKeepingVisibleRowsInPlace:^{ [self rebuildForm]; }];
+}
+- (void)dealloc {
+    [[NSNotificationCenter defaultCenter] removeObserver:self];
+}
 - (NSArray<ApolloSettingsSection *> *)buildForm {
-    return @[ [self buildMediaBrowsingSection],
-              [self buildMediaNSFWSection],
-              [self buildMediaPlaybackSection],
-              [self buildMediaInlineSection],
-              [self buildMediaSharingSection],
-              [self buildMediaUploadsSection],
-              [self buildMediaNetworkSection] ];
+    NSMutableArray<ApolloSettingsSection *> *sections = [NSMutableArray arrayWithObjects:
+        [self buildMediaBrowsingSection],
+        [self buildMediaNSFWSection],
+        [self buildMediaPlaybackSection], nil];
+    [sections addObjectsFromArray:[self buildMediaCaptionsSections]];
+    [sections addObjectsFromArray:@[ [self buildMediaInlineSection],
+                                     [self buildMediaSharingSection],
+                                     [self buildMediaUploadsSection],
+                                     [self buildMediaNetworkSection] ]];
+    return sections;
 }
 @end
 
