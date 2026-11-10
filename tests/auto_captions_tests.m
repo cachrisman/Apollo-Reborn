@@ -378,15 +378,35 @@ static void TestServiceStaleModelStateDuringInstall(void) {
     CHECK(t.modelStateCompletions.count == 2, @"two overlapping requests, got %lu", (unsigned long)t.modelStateCompletions.count);
     void (^first)(ApolloCaptionModelState) = t.modelStateCompletions[0];
     void (^second)(ApolloCaptionModelState) = t.modelStateCompletions[1];
-    first(ApolloCaptionModelStateNotInstalled);
+    second(ApolloCaptionModelStateNotInstalled);
     [s installModelIfNeeded];
     CHECK(s.modelState == ApolloCaptionModelStateDownloading && t.installCalls == 1, @"installing");
-    second(ApolloCaptionModelStateNotInstalled);
+    first(ApolloCaptionModelStateNotInstalled);
     CHECK(s.modelState == ApolloCaptionModelStateDownloading, @"stale answer ignored");
     [s installModelIfNeeded];
     CHECK(t.installCalls == 1, @"no second install, got %ld", (long)t.installCalls);
     t.installCompletion(YES);
     CHECK(s.modelState == ApolloCaptionModelStateReady, @"ready");
+}
+
+static void TestServiceStaleModelStateAfterInstall(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new]; t.deferModelState = YES;
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    [s refreshSupport];
+    [s refreshSupport];
+    CHECK(t.modelStateCompletions.count == 2, @"two overlapping requests, got %lu", (unsigned long)t.modelStateCompletions.count);
+    void (^first)(ApolloCaptionModelState) = t.modelStateCompletions[0];
+    void (^second)(ApolloCaptionModelState) = t.modelStateCompletions[1];
+    [s installModelIfNeeded];
+    CHECK(t.installCalls == 0, @"deferred until state known");
+    second(ApolloCaptionModelStateNotInstalled);
+    CHECK(s.modelState == ApolloCaptionModelStateDownloading && t.installCalls == 1, @"installing");
+    t.installCompletion(YES);
+    CHECK(s.modelState == ApolloCaptionModelStateReady, @"ready");
+    first(ApolloCaptionModelStateNotInstalled);
+    CHECK(s.modelState == ApolloCaptionModelStateReady, @"late stale answer must not overwrite Ready");
+    [s installModelIfNeeded];
+    CHECK(t.installCalls == 1, @"install ran once, got %ld", (long)t.installCalls);
 }
 
 int main(int argc, const char *argv[]) {
@@ -399,7 +419,7 @@ int main(int argc, const char *argv[]) {
         TestManifestCDATA();
         TestManifestClassification(fixtures); TestDownloadFileURL(); TestFetcherRejectsUnsafeAssetID();
         TestTrackCueAtTime(); TestTrackHoldStopsAtNextCue(); TestTrackSeekBackwards(); TestTrackSplitsLongPhrase(); TestTrackSplitsLongDuration(); TestTrackRejectsBadInput(); TestTrackPunctuation(); TestBreakLines(); TestPolicy();
-        TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceInstallBeforeStateKnown(); TestServiceStaleModelStateDuringInstall(); TestServiceHasAudio();
+        TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceInstallBeforeStateKnown(); TestServiceStaleModelStateDuringInstall(); TestServiceStaleModelStateAfterInstall(); TestServiceHasAudio();
     }
     if (sFailures > 0) {
         fprintf(stderr, "%d failure(s)\n", sFailures);

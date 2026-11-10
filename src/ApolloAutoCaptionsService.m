@@ -295,6 +295,9 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
     // Set when installModelIfNeeded is called while the model state is still Unknown (the async
     // modelState: callback has not landed); honored when it lands.
     BOOL _installWhenStateKnown;
+    // Bumped when a modelState: query is issued and when an install starts or completes. A query
+    // reply that finds the generation moved on is older than the current state and is dropped.
+    NSUInteger _modelStateGeneration;
     NSMutableDictionary<NSString *, ApolloCaptionEntry *> *_entries;
     NSMutableArray<NSString *> *_cacheOrder;   // unheld Finished/NoAudio entries, oldest first
     NSMutableDictionary<NSString *, NSNumber *> *_hasAudioKnown;
@@ -359,13 +362,14 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
             return;
         }
         [strongSelf postStateChange];
+        NSUInteger generation = ++strongSelf->_modelStateGeneration;
         [strongSelf->_transcriber modelState:^(ApolloCaptionModelState state) {
             ApolloAutoCaptionsService *inner = weakSelf;
             if (!inner) return;
-            // While the service's own install is in flight its completion owns _modelState; an older
-            // modelState: answer (requested before the install started) must not overwrite Downloading.
-            if (inner->_modelState == ApolloCaptionModelStateDownloading) {
-                CaptionLog(@"model state %ld ignored while installing", (long)state);
+            // A newer query, or an install starting/finishing, supersedes this answer. Drop it but
+            // leave _installWhenStateKnown set so the current query's reply still honours it.
+            if (generation != inner->_modelStateGeneration) {
+                CaptionLog(@"model state %ld ignored (stale)", (long)state);
                 return;
             }
             inner->_modelState = state;
@@ -388,12 +392,14 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
     }
     if (_modelState != ApolloCaptionModelStateNotInstalled && _modelState != ApolloCaptionModelStateFailed) return;
     _modelState = ApolloCaptionModelStateDownloading;
+    _modelStateGeneration++;
     [self postStateChange];
     __weak __typeof__(self) weakSelf = self;
     [_transcriber installModel:^(BOOL success) {
         ApolloAutoCaptionsService *strongSelf = weakSelf;
         if (!strongSelf) return;
         strongSelf->_modelState = success ? ApolloCaptionModelStateReady : ApolloCaptionModelStateFailed;
+        strongSelf->_modelStateGeneration++;
         CaptionLog(@"model install %@", success ? @"succeeded" : @"failed");
         [strongSelf postStateChange];
     }];

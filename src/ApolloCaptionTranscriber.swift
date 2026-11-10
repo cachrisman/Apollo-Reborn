@@ -28,7 +28,13 @@ public final class ApolloCaptionTranscriber: NSObject {
         static let failed = 4
     }
 
-    private let lock = NSLock()
+    // Serial queue rather than NSLock: NSLock.lock()/unlock() are unavailable from async contexts
+    // (an error in Swift 6 mode), and this state is touched from async functions and Task closures.
+    // Only ever used through withState; never nest withState calls (sync on the same queue deadlocks).
+    private let stateQueue = DispatchQueue(label: "app.apolloreborn.captiontranscriber.state")
+    private func withState<T>(_ body: () throws -> T) rethrows -> T {
+        return try stateQueue.sync(execute: body)
+    }
     private var jobs: [String: Task<Void, Never>] = [:]
     private var jobGenerations: [String: UInt64] = [:]
     private var nextGeneration: UInt64 = 0
@@ -81,10 +87,7 @@ public final class ApolloCaptionTranscriber: NSObject {
 
     @available(iOS 26.0, macOS 26.0, *)
     private func currentModelState() async -> Int {
-        lock.lock()
-        let installing = installTask != nil
-        let failed = installFailed
-        lock.unlock()
+        let (installing, failed) = withState { (installTask != nil, installFailed) }
         if installing { return ModelStateRaw.downloading }
         if failed { return ModelStateRaw.failed }
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) else {
@@ -104,44 +107,41 @@ public final class ApolloCaptionTranscriber: NSObject {
     @objc public func installModel(_ completion: @escaping (Bool) -> Void) {
         #if canImport(Speech)
         if #available(iOS 26.0, macOS 26.0, *) {
-            lock.lock()
-            if let existing = installTask {
-                // Join the in-flight install and report its outcome.
-                Task {
-                    await existing.value
-                    self.lock.lock()
-                    let ok = !self.installFailed
-                    self.lock.unlock()
-                    Self.deliver { completion(ok) }
-                }
-                lock.unlock()
-                return
-            }
-            installFailed = false
-            installGeneration += 1
-            let generation = installGeneration
-            // Held across create+store: the body's cleanup takes the lock too, so it cannot beat the store.
-            installTask = Task {
-                var success = false
-                do {
-                    guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) else {
-                        throw CancellationError()
+            withState {
+                if let existing = installTask {
+                    // Join the in-flight install and report its outcome.
+                    Task {
+                        await existing.value
+                        let ok = self.withState { !self.installFailed }
+                        Self.deliver { completion(ok) }
                     }
-                    let transcriber = self.makeTranscriber(locale: locale)
-                    if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
-                        try await request.downloadAndInstall()
-                    }
-                    success = true
-                } catch {
-                    captionLog.error("model install failed: \(error.localizedDescription, privacy: .public)")
+                    return
                 }
-                self.lock.lock()
-                self.installFailed = !success
-                if self.installGeneration == generation { self.installTask = nil }
-                self.lock.unlock()
-                Self.deliver { completion(success) }
+                installFailed = false
+                installGeneration += 1
+                let generation = installGeneration
+                // Held across create+store: the body's cleanup takes the state queue too, so it cannot beat the store.
+                installTask = Task {
+                    var success = false
+                    do {
+                        guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale.current) else {
+                            throw CancellationError()
+                        }
+                        let transcriber = self.makeTranscriber(locale: locale)
+                        if let request = try await AssetInventory.assetInstallationRequest(supporting: [transcriber]) {
+                            try await request.downloadAndInstall()
+                        }
+                        success = true
+                    } catch {
+                        captionLog.error("model install failed: \(error.localizedDescription, privacy: .public)")
+                    }
+                    self.withState {
+                        self.installFailed = !success
+                        if self.installGeneration == generation { self.installTask = nil }
+                    }
+                    Self.deliver { completion(success) }
+                }
             }
-            lock.unlock()
             return
         }
         #endif
@@ -159,21 +159,21 @@ public final class ApolloCaptionTranscriber: NSObject {
         assert(Thread.isMainThread, "ApolloCaptionTranscriber.transcribeFile must be called on the main queue")
         #if canImport(Speech)
         if #available(iOS 26.0, macOS 26.0, *) {
-            lock.lock()
-            jobs[jobID]?.cancel()
-            nextGeneration += 1
-            let generation = nextGeneration
-            jobGenerations[jobID] = generation
-            jobs[jobID] = Task {
-                let ok = await self.run(url: url, jobID: jobID, generation: generation, words: words)
-                Self.deliver {
-                    if self.isCurrent(jobID, generation) {
-                        completion(ok)
+            withState {
+                jobs[jobID]?.cancel()
+                nextGeneration += 1
+                let generation = nextGeneration
+                jobGenerations[jobID] = generation
+                jobs[jobID] = Task {
+                    let ok = await self.run(url: url, jobID: jobID, generation: generation, words: words)
+                    Self.deliver {
+                        if self.isCurrent(jobID, generation) {
+                            completion(ok)
+                        }
+                        self.finishJob(jobID, generation)
                     }
-                    self.finishJob(jobID, generation)
                 }
             }
-            lock.unlock()
             return
         }
         #endif
@@ -185,25 +185,23 @@ public final class ApolloCaptionTranscriber: NSObject {
     /// always prevents later callbacks.
     @objc public func cancelJob(_ jobID: String) {
         assert(Thread.isMainThread, "ApolloCaptionTranscriber.cancelJob must be called on the main queue")
-        lock.lock()
-        jobGenerations.removeValue(forKey: jobID)
-        let task = jobs.removeValue(forKey: jobID)
-        lock.unlock()
+        let task = withState { () -> Task<Void, Never>? in
+            jobGenerations.removeValue(forKey: jobID)
+            return jobs.removeValue(forKey: jobID)
+        }
         task?.cancel()
     }
 
     private func isCurrent(_ jobID: String, _ generation: UInt64) -> Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return jobGenerations[jobID] == generation
+        return withState { jobGenerations[jobID] == generation }
     }
 
     private func finishJob(_ jobID: String, _ generation: UInt64) {
-        lock.lock()
-        defer { lock.unlock() }
-        if jobGenerations[jobID] == generation {
-            jobGenerations.removeValue(forKey: jobID)
-            jobs.removeValue(forKey: jobID)
+        withState {
+            if jobGenerations[jobID] == generation {
+                jobGenerations.removeValue(forKey: jobID)
+                jobs.removeValue(forKey: jobID)
+            }
         }
     }
 
