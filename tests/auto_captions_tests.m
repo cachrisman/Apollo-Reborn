@@ -2,6 +2,7 @@
 #import "ApolloRedditVideoAudio.h"
 #import "ApolloCaptionTrack.h"
 #import "ApolloAutoCaptionsPolicy.h"
+#import "ApolloAutoCaptionsService.h"
 
 static int sFailures = 0;
 
@@ -112,6 +113,187 @@ static void TestPolicy(void) {
     CHECK(ApolloAutoCaptionsSanitizedSoundMode(7) == ApolloAutoCaptionsSoundModeWhenMuted, @"sanitize");
 }
 
+// ---- Auto captions service fakes ----
+@interface FakeFetcher : NSObject <ApolloCaptionAudioFetching>
+@property (nonatomic) NSMutableArray<NSString *> *audioFetches;
+@property (nonatomic) NSMutableArray<NSString *> *cancelledAssets;
+@property (nonatomic) NSMutableArray *audioCompletions;   // void (^)(NSURL *, BOOL)
+@end
+@implementation FakeFetcher
+- (instancetype)init { if ((self = [super init])) { _audioFetches = [NSMutableArray array]; _cancelledAssets = [NSMutableArray array]; _audioCompletions = [NSMutableArray array]; } return self; }
+- (void)fetchHasAudioForAssetID:(NSString *)assetID completion:(void (^)(BOOL, BOOL))completion { completion(YES, YES); }
+- (void)fetchAudioForAssetID:(NSString *)assetID completion:(void (^)(NSURL *, BOOL))completion { [self.audioFetches addObject:assetID]; [self.audioCompletions addObject:[completion copy]]; }
+- (void)cancelAssetID:(NSString *)assetID { [self.cancelledAssets addObject:assetID]; }
+@end
+
+@interface FakeTranscriber : NSObject <ApolloCaptionTranscribing>
+@property (nonatomic) ApolloCaptionModelState reportedState;
+@property (nonatomic) NSMutableArray<NSString *> *jobIDs, *cancelledJobs;
+@property (nonatomic) NSMutableArray *wordsBlocks, *completionBlocks;
+@property (nonatomic) NSInteger installCalls;
+@property (nonatomic) void (^installCompletion)(BOOL);
+@end
+@implementation FakeTranscriber
+- (instancetype)init { if ((self = [super init])) { _reportedState = ApolloCaptionModelStateNotInstalled; _jobIDs = [NSMutableArray array]; _cancelledJobs = [NSMutableArray array]; _wordsBlocks = [NSMutableArray array]; _completionBlocks = [NSMutableArray array]; } return self; }
+- (void)checkSupport:(void (^)(BOOL))completion { completion(YES); }
+- (void)modelState:(void (^)(ApolloCaptionModelState))completion { completion(self.reportedState); }
+- (void)installModel:(void (^)(BOOL))completion { self.installCalls++; self.installCompletion = [completion copy]; }
+- (void)transcribeFileAtURL:(NSURL *)fileURL jobID:(NSString *)jobID words:(void (^)(NSArray<NSString *> *, NSArray<NSNumber *> *, NSArray<NSNumber *> *))words completion:(void (^)(BOOL))completion {
+    [self.jobIDs addObject:jobID]; [self.wordsBlocks addObject:[words copy]]; [self.completionBlocks addObject:[completion copy]];
+}
+- (void)cancelJobID:(NSString *)jobID { [self.cancelledJobs addObject:jobID]; }
+@end
+
+static NSURL *FakeAudioURL(void) { return [NSURL fileURLWithPath:@"/tmp/fake-audio.mp4"]; }
+static void FireAudio(FakeFetcher *f, NSUInteger index, NSURL *url, BOOL hasAudio) { void (^b)(NSURL *, BOOL) = f.audioCompletions[index]; b(url, hasAudio); }
+static void FireWords(FakeTranscriber *t, NSUInteger index, NSArray *words, NSArray *starts, NSArray *ends) { void (^b)(NSArray *, NSArray *, NSArray *) = t.wordsBlocks[index]; b(words, starts, ends); }
+static void FireDone(FakeTranscriber *t, NSUInteger index, BOOL ok) { void (^b)(BOOL) = t.completionBlocks[index]; b(ok); }
+static ApolloAutoCaptionsService *MakeService(FakeFetcher *f, FakeTranscriber *t, NSUInteger limit) {
+    return [[ApolloAutoCaptionsService alloc] initWithFetcher:f transcriber:t cacheLimit:limit];
+}
+static void FinishAsset(ApolloAutoCaptionsService *s, FakeFetcher *f, FakeTranscriber *t, NSString *assetID) {
+    [s acquireTrackForAssetID:assetID];
+    FireAudio(f, f.audioCompletions.count - 1, FakeAudioURL(), YES);
+    FireWords(t, t.wordsBlocks.count - 1, @[@"Hi."], @[@1.0], @[@1.5]);
+    FireDone(t, t.completionBlocks.count - 1, YES);
+    [s releaseTrackForAssetID:assetID];
+}
+
+static void TestServiceReusesTrack(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    ApolloCaptionTrack *a = [s acquireTrackForAssetID:@"a"];
+    ApolloCaptionTrack *b = [s acquireTrackForAssetID:@"a"];
+    CHECK(a == b, @"same track");
+    CHECK(f.audioFetches.count == 1, @"one fetch, got %lu", (unsigned long)f.audioFetches.count);
+    CHECK(a.state == ApolloCaptionTrackStatePending, @"pending");
+    [s releaseTrackForAssetID:@"a"];
+    CHECK(f.cancelledAssets.count == 0, @"still one user, not cancelled");
+    [s releaseTrackForAssetID:@"a"];
+    CHECK([f.cancelledAssets containsObject:@"a"], @"cancelled at zero");
+}
+static void TestServiceStreamsBeforeCompletion(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    __block int posts = 0;
+    id obs = [[NSNotificationCenter defaultCenter] addObserverForName:ApolloCaptionTrackDidChangeNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; posts++; }];
+    ApolloCaptionTrack *track = [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 0, FakeAudioURL(), YES);
+    CHECK(track.state == ApolloCaptionTrackStateTranscribing, @"transcribing once audio arrives");
+    CHECK(t.jobIDs.count == 1, @"one transcribe call");
+    FireWords(t, 0, @[@"Hello", @"world."], @[@1.0, @1.5], @[@1.4, @2.0]);
+    CHECK(track.cues.count == 1, @"cue before completion, got %lu", (unsigned long)track.cues.count);
+    CHECK(track.state == ApolloCaptionTrackStateTranscribing, @"still transcribing");
+    FireDone(t, 0, YES);
+    CHECK(track.state == ApolloCaptionTrackStateFinished, @"finished");
+    CHECK(posts >= 2, @"notifications posted, got %d", posts);
+    [[NSNotificationCenter defaultCenter] removeObserver:obs];
+}
+static void TestServiceNoAudio(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    ApolloCaptionTrack *track = [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 0, nil, NO);
+    CHECK(track.state == ApolloCaptionTrackStateNoAudio, @"no audio");
+    CHECK(t.jobIDs.count == 0, @"no transcribe call");
+    [s releaseTrackForAssetID:@"a"];
+    [s acquireTrackForAssetID:@"a"];
+    CHECK(f.audioFetches.count == 1, @"NoAudio is cached");
+}
+static void TestServiceFetchFailureNotCached(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    ApolloCaptionTrack *track = [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 0, nil, YES);
+    CHECK(track.state == ApolloCaptionTrackStateFailed, @"failed");
+    [s releaseTrackForAssetID:@"a"];
+    ApolloCaptionTrack *again = [s acquireTrackForAssetID:@"a"];
+    CHECK(f.audioFetches.count == 2, @"second fetch, got %lu", (unsigned long)f.audioFetches.count);
+    CHECK(again != track && again.state == ApolloCaptionTrackStatePending, @"fresh track");
+}
+static void TestServiceTranscriptionFailureNotCached(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    ApolloCaptionTrack *track = [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 0, FakeAudioURL(), YES);
+    FireDone(t, 0, NO);
+    CHECK(track.state == ApolloCaptionTrackStateFailed, @"failed");
+    [s releaseTrackForAssetID:@"a"];
+    [s acquireTrackForAssetID:@"a"];
+    CHECK(f.audioFetches.count == 2, @"failed transcription is not cached");
+}
+static void TestServiceReleaseCancels(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 0, FakeAudioURL(), YES);
+    NSString *firstJob = t.jobIDs[0];
+    [s releaseTrackForAssetID:@"a"];
+    CHECK([t.cancelledJobs containsObject:firstJob], @"job cancelled");
+    CHECK([f.cancelledAssets containsObject:@"a"], @"asset cancelled");
+    [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 1, FakeAudioURL(), YES);
+    CHECK(t.jobIDs.count == 2 && ![t.jobIDs[1] isEqualToString:firstJob], @"new job id");
+}
+static void TestServiceIgnoresLateCallbacks(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 0, FakeAudioURL(), YES);
+    [s releaseTrackForAssetID:@"a"];
+    ApolloCaptionTrack *second = [s acquireTrackForAssetID:@"a"];
+    FireAudio(f, 1, FakeAudioURL(), YES);
+    FireWords(t, 0, @[@"Stale."], @[@1.0], @[@1.5]);
+    FireDone(t, 0, YES);
+    CHECK(second.cues.count == 0, @"no cues from the old job");
+    CHECK(second.state == ApolloCaptionTrackStateTranscribing, @"not finished by the old job");
+    // A late fetch completion of a cancelled first job must not move the new track either.
+    FakeFetcher *f2 = [FakeFetcher new]; FakeTranscriber *t2 = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s2 = MakeService(f2, t2, 10);
+    [s2 acquireTrackForAssetID:@"b"];
+    [s2 releaseTrackForAssetID:@"b"];
+    ApolloCaptionTrack *b2 = [s2 acquireTrackForAssetID:@"b"];
+    FireAudio(f2, 0, FakeAudioURL(), YES);
+    CHECK(b2.state == ApolloCaptionTrackStatePending && t2.jobIDs.count == 0, @"stale fetch ignored");
+}
+static void TestServiceLRU(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 2);
+    FinishAsset(s, f, t, @"a"); FinishAsset(s, f, t, @"b"); FinishAsset(s, f, t, @"c");
+    CHECK(f.audioFetches.count == 3, @"three fetches");
+    [s acquireTrackForAssetID:@"a"];
+    CHECK(f.audioFetches.count == 4, @"a was evicted, got %lu", (unsigned long)f.audioFetches.count);
+    ApolloCaptionTrack *c = [s acquireTrackForAssetID:@"c"];
+    CHECK(f.audioFetches.count == 4 && c.state == ApolloCaptionTrackStateFinished, @"c still cached");
+}
+static void TestServiceModelInstall(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    CHECK(!s.supported && s.modelState == ApolloCaptionModelStateUnknown, @"initial");
+    __block int stateNotes = 0;
+    id obs = [[NSNotificationCenter defaultCenter] addObserverForName:ApolloAutoCaptionsServiceStateDidChangeNotification object:s queue:nil usingBlock:^(NSNotification *n) { (void)n; stateNotes++; }];
+    [s refreshSupport];
+    CHECK(s.supported && s.modelState == ApolloCaptionModelStateNotInstalled, @"refreshed");
+    int before = stateNotes;
+    [s installModelIfNeeded];
+    CHECK(s.modelState == ApolloCaptionModelStateDownloading, @"downloading");
+    CHECK(stateNotes > before, @"state notification posted");
+    [s installModelIfNeeded];
+    CHECK(t.installCalls == 1, @"no second install, got %ld", (long)t.installCalls);
+    t.installCompletion(YES);
+    CHECK(s.modelState == ApolloCaptionModelStateReady, @"ready");
+    [s installModelIfNeeded];
+    CHECK(t.installCalls == 1, @"ready needs no install");
+    [[NSNotificationCenter defaultCenter] removeObserver:obs];
+}
+static void TestServiceHasAudio(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new];
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    __block BOOL known = NO, has = NO;
+    [s hasAudioForAssetID:@"a" completion:^(BOOL k, BOOL h) { known = k; has = h; }];
+    CHECK(known && has, @"manifest answer forwarded");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *fixtures = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"tests/fixtures/auto_captions";
@@ -121,6 +303,7 @@ int main(int argc, const char *argv[]) {
         TestManifestFirstBaseURL();
         TestManifestCDATA();
         TestTrackCueAtTime(); TestTrackHoldStopsAtNextCue(); TestTrackSeekBackwards(); TestTrackSplitsLongPhrase(); TestTrackRejectsBadInput(); TestTrackPunctuation(); TestBreakLines(); TestPolicy();
+        TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceHasAudio();
     }
     if (sFailures > 0) {
         fprintf(stderr, "%d failure(s)\n", sFailures);
