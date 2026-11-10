@@ -348,6 +348,12 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
         [strongSelf->_transcriber modelState:^(ApolloCaptionModelState state) {
             ApolloAutoCaptionsService *inner = weakSelf;
             if (!inner) return;
+            // While the service's own install is in flight its completion owns _modelState; an older
+            // modelState: answer (requested before the install started) must not overwrite Downloading.
+            if (inner->_modelState == ApolloCaptionModelStateDownloading) {
+                CaptionLog(@"model state %ld ignored while installing", (long)state);
+                return;
+            }
             inner->_modelState = state;
             CaptionLog(@"model state %ld", (long)state);
             [inner postStateChange];

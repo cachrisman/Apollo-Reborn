@@ -161,16 +161,17 @@ static void TestPolicy(void) {
 @property (nonatomic) ApolloCaptionModelState reportedState;
 @property (nonatomic) BOOL deferModelState;
 @property (nonatomic) void (^modelStateCompletion)(ApolloCaptionModelState);
+@property (nonatomic) NSMutableArray *modelStateCompletions;
 @property (nonatomic) NSMutableArray<NSString *> *jobIDs, *cancelledJobs;
 @property (nonatomic) NSMutableArray *wordsBlocks, *completionBlocks;
 @property (nonatomic) NSInteger installCalls;
 @property (nonatomic) void (^installCompletion)(BOOL);
 @end
 @implementation FakeTranscriber
-- (instancetype)init { if ((self = [super init])) { _reportedState = ApolloCaptionModelStateNotInstalled; _jobIDs = [NSMutableArray array]; _cancelledJobs = [NSMutableArray array]; _wordsBlocks = [NSMutableArray array]; _completionBlocks = [NSMutableArray array]; } return self; }
+- (instancetype)init { if ((self = [super init])) { _reportedState = ApolloCaptionModelStateNotInstalled; _jobIDs = [NSMutableArray array]; _cancelledJobs = [NSMutableArray array]; _wordsBlocks = [NSMutableArray array]; _completionBlocks = [NSMutableArray array]; _modelStateCompletions = [NSMutableArray array]; } return self; }
 - (void)checkSupport:(void (^)(BOOL))completion { completion(YES); }
 - (void)modelState:(void (^)(ApolloCaptionModelState))completion {
-    if (self.deferModelState) { self.modelStateCompletion = [completion copy]; return; }
+    if (self.deferModelState) { self.modelStateCompletion = [completion copy]; [self.modelStateCompletions addObject:[completion copy]]; return; }
     completion(self.reportedState);
 }
 - (void)installModel:(void (^)(BOOL))completion { self.installCalls++; self.installCompletion = [completion copy]; }
@@ -350,6 +351,25 @@ static void TestServiceInstallBeforeStateKnown(void) {
     CHECK(s2.modelState == ApolloCaptionModelStateReady, @"ready");
 }
 
+static void TestServiceStaleModelStateDuringInstall(void) {
+    FakeFetcher *f = [FakeFetcher new]; FakeTranscriber *t = [FakeTranscriber new]; t.deferModelState = YES;
+    ApolloAutoCaptionsService *s = MakeService(f, t, 10);
+    [s refreshSupport];
+    [s refreshSupport];
+    CHECK(t.modelStateCompletions.count == 2, @"two overlapping requests, got %lu", (unsigned long)t.modelStateCompletions.count);
+    void (^first)(ApolloCaptionModelState) = t.modelStateCompletions[0];
+    void (^second)(ApolloCaptionModelState) = t.modelStateCompletions[1];
+    first(ApolloCaptionModelStateNotInstalled);
+    [s installModelIfNeeded];
+    CHECK(s.modelState == ApolloCaptionModelStateDownloading && t.installCalls == 1, @"installing");
+    second(ApolloCaptionModelStateNotInstalled);
+    CHECK(s.modelState == ApolloCaptionModelStateDownloading, @"stale answer ignored");
+    [s installModelIfNeeded];
+    CHECK(t.installCalls == 1, @"no second install, got %ld", (long)t.installCalls);
+    t.installCompletion(YES);
+    CHECK(s.modelState == ApolloCaptionModelStateReady, @"ready");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *fixtures = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"tests/fixtures/auto_captions";
@@ -360,7 +380,7 @@ int main(int argc, const char *argv[]) {
         TestManifestCDATA();
         TestManifestClassification(fixtures); TestDownloadFileURL(); TestFetcherRejectsUnsafeAssetID();
         TestTrackCueAtTime(); TestTrackHoldStopsAtNextCue(); TestTrackSeekBackwards(); TestTrackSplitsLongPhrase(); TestTrackRejectsBadInput(); TestTrackPunctuation(); TestBreakLines(); TestPolicy();
-        TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceInstallBeforeStateKnown(); TestServiceHasAudio();
+        TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceInstallBeforeStateKnown(); TestServiceStaleModelStateDuringInstall(); TestServiceHasAudio();
     }
     if (sFailures > 0) {
         fprintf(stderr, "%d failure(s)\n", sFailures);
