@@ -115,6 +115,25 @@ static void TestTrackSplitsLongPhrase(void) {
     }
     CHECK(t.cues.firstObject.start == 0.0 && fabs(t.cues.lastObject.end - 8.0) < 1e-9, @"span");
 }
+static void TestTrackSplitsLongDuration(void) {
+    // Ten short words, 1 s apart: far below the 84-char limit, so only the 7 s duration rule can split.
+    NSMutableArray *w = [NSMutableArray array], *s = [NSMutableArray array], *e = [NSMutableArray array];
+    for (int k = 1; k <= 10; k++) { [w addObject:[NSString stringWithFormat:@"w%d", k]]; [s addObject:@((k - 1) * 1.0)]; [e addObject:@((k - 1) * 1.0 + 0.5)]; }
+    ApolloCaptionTrack *t = [[ApolloCaptionTrack alloc] initWithAssetID:@"a"];
+    BOOL ok = [t appendWords:w starts:s ends:e];
+    CHECK(ok, @"append returns YES");
+    CHECK(t.cues.count == 2, @"two cues, got %lu", (unsigned long)t.cues.count);
+    for (ApolloCaptionCue *c in t.cues) {
+        CHECK(c.end - c.start <= kApolloCaptionMaxCueDuration, @"cue within max duration: %@ (%.2f)", c.text, c.end - c.start);
+    }
+    if (t.cues.count == 2) {
+        ApolloCaptionCue *c1 = t.cues[0], *c2 = t.cues[1];
+        CHECK([c1.text isEqualToString:@"w1 w2 w3 w4 w5 w6 w7"], @"cue 1 text: %@", c1.text);
+        CHECK([c2.text isEqualToString:@"w8 w9 w10"], @"cue 2 text: %@", c2.text);
+        CHECK(fabs(c1.end - 6.5) < 1e-9, @"cue 1 end 6.5, got %f", c1.end);
+        CHECK(fabs(c2.start - 7.0) < 1e-9, @"cue 2 start 7.0, got %f", c2.start);
+    }
+}
 static void TestTrackRejectsBadInput(void) {
     ApolloCaptionTrack *t = [[ApolloCaptionTrack alloc] initWithAssetID:@"a"];
     CHECK((![t appendWords:@[@"a", @"b"] starts:@[@0] ends:@[@1, @2]]), @"mismatch -> NO");
@@ -379,7 +398,7 @@ int main(int argc, const char *argv[]) {
         TestManifestFirstBaseURL();
         TestManifestCDATA();
         TestManifestClassification(fixtures); TestDownloadFileURL(); TestFetcherRejectsUnsafeAssetID();
-        TestTrackCueAtTime(); TestTrackHoldStopsAtNextCue(); TestTrackSeekBackwards(); TestTrackSplitsLongPhrase(); TestTrackRejectsBadInput(); TestTrackPunctuation(); TestBreakLines(); TestPolicy();
+        TestTrackCueAtTime(); TestTrackHoldStopsAtNextCue(); TestTrackSeekBackwards(); TestTrackSplitsLongPhrase(); TestTrackSplitsLongDuration(); TestTrackRejectsBadInput(); TestTrackPunctuation(); TestBreakLines(); TestPolicy();
         TestServiceReusesTrack(); TestServiceStreamsBeforeCompletion(); TestServiceNoAudio(); TestServiceFetchFailureNotCached(); TestServiceTranscriptionFailureNotCached(); TestServiceReleaseCancels(); TestServiceIgnoresLateCallbacks(); TestServiceLRU(); TestServiceModelInstall(); TestServiceInstallBeforeStateKnown(); TestServiceStaleModelStateDuringInstall(); TestServiceHasAudio();
     }
     if (sFailures > 0) {
