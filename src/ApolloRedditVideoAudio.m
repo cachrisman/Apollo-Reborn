@@ -33,6 +33,7 @@ static NSString *ARVLocalName(NSString *name) {
     BOOL _inBaseURL;
     NSInteger _repBandwidth;
     NSMutableString *_baseText;
+    NSString *_repBase;
     NSInteger _bestBandwidth;
 }
 
@@ -53,9 +54,11 @@ static NSString *ARVLocalName(NSString *name) {
         _repIsAudio = _setIsAudio || [attributeDict[@"mimeType"] hasPrefix:@"audio/"];
         NSString *bw = attributeDict[@"bandwidth"];
         _repBandwidth = bw.length ? bw.integerValue : NSIntegerMax;
-        _baseText = [NSMutableString string];
+        _repBase = nil;
     } else if ([name isEqualToString:@"BaseURL"] && _inRepresentation) {
+        // Multiple BaseURLs are alternatives; only the first non-empty one is used.
         _inBaseURL = YES;
+        _baseText = [NSMutableString string];
     }
 }
 
@@ -63,19 +66,28 @@ static NSString *ARVLocalName(NSString *name) {
     if (_inBaseURL) [_baseText appendString:string];
 }
 
+- (void)parser:(NSXMLParser *)parser foundCDATA:(NSData *)CDATABlock {
+    if (!_inBaseURL) return;
+    NSString *text = [[NSString alloc] initWithData:CDATABlock encoding:NSUTF8StringEncoding];
+    if (text) [_baseText appendString:text];
+}
+
 - (void)parser:(NSXMLParser *)parser didEndElement:(NSString *)elementName namespaceURI:(NSString *)namespaceURI qualifiedName:(NSString *)qName {
     NSString *name = ARVLocalName(elementName);
     if ([name isEqualToString:@"BaseURL"]) {
         _inBaseURL = NO;
+        NSString *trimmed = [_baseText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!_repBase && trimmed.length) _repBase = trimmed;
+        _baseText = nil;
     } else if ([name isEqualToString:@"Representation"]) {
-        NSString *base = [_baseText stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *base = _repBase;
         if (_repIsAudio && base.length && (!_bestBase || _repBandwidth < _bestBandwidth)) {
             _bestBase = base;
             _bestBandwidth = _repBandwidth;
         }
         _inRepresentation = NO;
         _repIsAudio = NO;
-        _baseText = nil;
+        _repBase = nil;
     } else if ([name isEqualToString:@"AdaptationSet"]) {
         _setIsAudio = NO;
     }

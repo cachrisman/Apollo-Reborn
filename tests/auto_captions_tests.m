@@ -33,12 +33,25 @@ static void TestManifestVideoOnly(NSString *fixtures) {
     CHECK(ApolloRedditVideoLowestAudioURL(offHost, m) == nil, @"absolute off-host BaseURL rejected");
 }
 
+static void TestManifestFirstBaseURL(void) {
+    NSURL *m = [NSURL URLWithString:@"https://v.redd.it/abc123/DASHPlaylist.mpd"];
+    NSData *two = [@"<MPD><Period><AdaptationSet contentType=\"audio\"><Representation bandwidth=\"1\"><BaseURL>a.mp4</BaseURL><BaseURL>b.mp4</BaseURL></Representation></AdaptationSet></Period></MPD>" dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK([ApolloRedditVideoLowestAudioURL(two, m).absoluteString isEqualToString:@"https://v.redd.it/abc123/a.mp4"], @"first BaseURL alternative wins");
+}
+static void TestManifestCDATA(void) {
+    NSURL *m = [NSURL URLWithString:@"https://v.redd.it/abc123/DASHPlaylist.mpd"];
+    NSData *cdata = [@"<MPD><Period><AdaptationSet contentType=\"audio\"><Representation bandwidth=\"1\"><BaseURL><![CDATA[audio.mp4]]></BaseURL></Representation></AdaptationSet></Period></MPD>" dataUsingEncoding:NSUTF8StringEncoding];
+    CHECK([ApolloRedditVideoLowestAudioURL(cdata, m).absoluteString isEqualToString:@"https://v.redd.it/abc123/audio.mp4"], @"CDATA BaseURL");
+}
+
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSString *fixtures = argc > 1 ? [NSString stringWithUTF8String:argv[1]] : @"tests/fixtures/auto_captions";
         TestAssetID();
         TestManifestLowestAudio(fixtures);
         TestManifestVideoOnly(fixtures);
+        TestManifestFirstBaseURL();
+        TestManifestCDATA();
     }
     if (sFailures > 0) {
         fprintf(stderr, "%d failure(s)\n", sFailures);
