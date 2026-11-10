@@ -94,6 +94,8 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloEmptyFeedNextPage.xm \
     $(SRC_DIR)/ApolloWebTextDecoding.m \
     $(SRC_DIR)/ApolloRedditVideoAudio.m \
+    $(SRC_DIR)/ApolloCaptionTrack.m \
+    $(SRC_DIR)/ApolloAutoCaptionsPolicy.m \
     $(SRC_DIR)/ApolloNitterInstances.m \
     $(SRC_DIR)/ApolloMemoryDiagnostics.m \
     $(SRC_DIR)/settings/ApolloSettingsTableViewController.m \

@@ -4,7 +4,7 @@ set -eu
 
 # Build the Foundation-only auto-captions sources as a macOS executable and run it.
 # SOURCES: space-separated file names relative to src/ (later tasks append to it).
-SOURCES="ApolloRedditVideoAudio.m"
+SOURCES="ApolloRedditVideoAudio.m ApolloCaptionTrack.m ApolloAutoCaptionsPolicy.m"
 
 test_repo_root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 test_build_dir=$(mktemp -d "${TMPDIR:-/tmp}/apollo-auto-captions-tests.XXXXXX")
