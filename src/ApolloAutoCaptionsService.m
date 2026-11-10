@@ -186,6 +186,9 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
             }
             job.done = YES;
             [job.tasks removeAllObjects];
+            // No file produced (NoAudio / failure): nothing for cancelAssetID: to clean up, so drop the job now
+            // (identity check above passed), before completion so a synchronous re-fetch isn't clobbered.
+            if (!file) [strongSelf->_jobs removeObjectForKey:assetID];
             completion(file, hasAudio);
         });
     };
