@@ -27,6 +27,7 @@
 #import "ApolloLiquidGlassIconSelectionState.h"
 #import "ApolloState.h"
 #import "ApolloPiPPolicy.h"
+#import "ApolloAutoCaptionsPolicy.h"
 #import "ApolloDuoRail.h"
 #import "ApolloDuoCompatibility.h"
 #import "ApolloTranslation.h"
@@ -3698,6 +3699,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
                                     UDKeyFeedVideoScrollSmoothing: @YES,
                                     UDKeyVideoHoldSpeedEnabled: @YES,
                                     UDKeyVideoHoldSpeed: @2.0,
+                                    UDKeyAutoCaptionsEnabled: @NO,
+                                    UDKeyAutoCaptionsFullscreen: @YES,
+                                    UDKeyAutoCaptionsSoundMode: @0,
                                     UDKeyProxyImgurDDG: @NO,
                                     UDKeyImageChestAPIToken: @"",
                                     UDKeyGiphyAPIKey: @"",
@@ -3870,6 +3874,9 @@ static void ApolloShowRedditRateLimitToast(NSTimeInterval seconds) {
     sFeedVideoScrollSmoothing = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyFeedVideoScrollSmoothing];
     sVideoHoldSpeedEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyVideoHoldSpeedEnabled];
     sVideoHoldSpeed = ApolloSanitizedHoldSpeed([[NSUserDefaults standardUserDefaults] floatForKey:UDKeyVideoHoldSpeed]);
+    sAutoCaptionsEnabled = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAutoCaptionsEnabled];
+    sAutoCaptionsFullscreen = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAutoCaptionsFullscreen];
+    sAutoCaptionsSoundMode = ApolloAutoCaptionsSanitizedSoundMode([[NSUserDefaults standardUserDefaults] integerForKey:UDKeyAutoCaptionsSoundMode]);
     sProxyImgurDDG = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyProxyImgurDDG];
     sImgurAlbumFallbackProxies = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyImgurAlbumFallbackProxies];
     sEnableInlineImages = [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyEnableInlineImages];
