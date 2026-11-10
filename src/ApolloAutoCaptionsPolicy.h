@@ -19,3 +19,7 @@ typedef NS_ENUM(NSInteger, ApolloAutoCaptionsOverride) {
 // Out-of-range stored values fall back to WhenMuted.
 FOUNDATION_EXPORT ApolloAutoCaptionsSoundMode ApolloAutoCaptionsSanitizedSoundMode(NSInteger raw);
 FOUNDATION_EXPORT BOOL ApolloAutoCaptionsWanted(BOOL featureOn, BOOL surfaceOn, ApolloAutoCaptionsSoundMode mode, BOOL muted, ApolloAutoCaptionsOverride override);
+
+// Posted (object nil, main thread) after any Auto Captions setting changes: the main switch, a
+// surface switch, or the sound mode. Open viewers re-evaluate immediately.
+FOUNDATION_EXPORT NSNotificationName const ApolloAutoCaptionsSettingsDidChangeNotification;

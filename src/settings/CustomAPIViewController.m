@@ -5170,6 +5170,7 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
     BOOL wasOn = sAutoCaptionsEnabled;
     sAutoCaptionsEnabled = sender.isOn;
     [[NSUserDefaults standardUserDefaults] setBool:sAutoCaptionsEnabled forKey:UDKeyAutoCaptionsEnabled];
+    [[NSNotificationCenter defaultCenter] postNotificationName:ApolloAutoCaptionsSettingsDidChangeNotification object:nil];
     if (sAutoCaptionsEnabled == wasOn) return;
     ApolloLog(@"AutoCaptions: main switch %@", sAutoCaptionsEnabled ? @"on" : @"off");
     if (sAutoCaptionsEnabled) [ApolloAutoCaptionsService.shared installModelIfNeeded];
@@ -5181,6 +5182,7 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 - (void)autoCaptionsFullscreenSwitchToggled:(UISwitch *)sender {
     sAutoCaptionsFullscreen = sender.isOn;
     [[NSUserDefaults standardUserDefaults] setBool:sAutoCaptionsFullscreen forKey:UDKeyAutoCaptionsFullscreen];
+    [[NSNotificationCenter defaultCenter] postNotificationName:ApolloAutoCaptionsSettingsDidChangeNotification object:nil];
 }
 
 - (NSString *)autoCaptionsSoundModeText {
@@ -5200,6 +5202,7 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
                                 ^(NSInteger pickedIndex) {
         sAutoCaptionsSoundMode = ApolloAutoCaptionsSanitizedSoundMode(pickedIndex);
         [[NSUserDefaults standardUserDefaults] setInteger:sAutoCaptionsSoundMode forKey:UDKeyAutoCaptionsSoundMode];
+        [[NSNotificationCenter defaultCenter] postNotificationName:ApolloAutoCaptionsSettingsDidChangeNotification object:nil];
         [weakSelf reloadRowWithID:@"media.autoCaptionsSound"];
     });
 }

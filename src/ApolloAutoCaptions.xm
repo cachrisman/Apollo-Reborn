@@ -3,10 +3,12 @@
 // Auto captions in Apollo's fullscreen video viewer (`MediaViewerController`).
 //
 // The viewer gets a CC button and a caption overlay over the video. The button sits next to the
-// mute button inside the controls bar when that slot is free (portrait), otherwise just above the
-// bar's trailing end (landscape's single-row layout); no native control is moved. Both are owned by one
+// mute button when that slot is free; else next to the AirPlay button; else, as a last resort, just
+// above the bar's trailing end. No native control is ever moved. Both are owned by one
 // `ApolloAutoCaptionsPageController` per MediaViewerController page, stored as an associated
-// object, so every page keeps its own CC override (the user's tap on the CC button).
+// object, so every page keeps its own CC override (the user's tap on the CC button). A player or
+// item swap tears the page down and re-runs the install gate; settings changes arrive through
+// `ApolloAutoCaptionsSettingsDidChangeNotification`.
 //
 // Captions follow the player's time through a periodic time observer. The mute state is observed
 // with KVO only: this module never calls `setMuted:` and never touches AVAudioSession.
@@ -32,6 +34,14 @@
 
 static void *kMutedContext = &kMutedContext;
 static void *kControlsContext = &kControlsContext;
+static void *kItemContext = &kItemContext;
+
+typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
+    ApolloCCPlacementNone = 0,
+    ApolloCCPlacementBesideMute,
+    ApolloCCPlacementBesideAirPlay,
+    ApolloCCPlacementAboveBar,
+};
 
 @interface ApolloAutoCaptionsPageController : NSObject
 @property (nonatomic, weak) UIViewController *mediaViewer;
@@ -48,6 +58,9 @@ static void *kControlsContext = &kControlsContext;
     NSString *_assetID, *_declinedAssetID;
     BOOL _loggedMissingAssetID, _loggedControlsNotReady;
     AVPlayer *_player;                        // strong: observers must come off the exact player they were added to
+    AVPlayerItem *_playerItem;                // identity only: detects an item swap
+    BOOL _observingItem;
+    BOOL _swapCheckPending;
     id _timeObserver;
     BOOL _observingMuted;
     UIView *_controlsView;                    // strong, same reason (cf. ApolloPiPFullscreenButtonMirror)
@@ -58,8 +71,7 @@ static void *kControlsContext = &kControlsContext;
     ApolloCaptionOverlayView *_overlay;
     ApolloCaptionButton *_button;
     BOOL _modelInstallRequested;
-    BOOL _buttonAboveBar;
-    BOOL _hasPlacement;
+    ApolloCCPlacement _placement;
     NSArray<NSLayoutConstraint *> *_buttonConstraints;
 }
 
@@ -127,8 +139,9 @@ static void *kControlsContext = &kControlsContext;
         return;   // not declined; a later layout pass retries
     }
 
-    // CC button: next to the mute button when that slot is free, otherwise just above the bar's
-    // trailing end, aligned with the mute button. No native control is moved or modified.
+    // CC button: next to the mute button when that slot is free; else next to the AirPlay button;
+    // else, as a last resort, just above the bar's trailing end, aligned with the mute button.
+    // No native control is moved or modified.
     ApolloCaptionButton *button = [[ApolloCaptionButton alloc] initWithFrame:CGRectZero];
     button.translatesAutoresizingMaskIntoConstraints = NO;
     [button addTarget:self action:@selector(captionButtonTapped:) forControlEvents:UIControlEventTouchUpInside];
@@ -148,9 +161,12 @@ static void *kControlsContext = &kControlsContext;
 
     _player = player;
     _assetID = assetID;
+    _playerItem = player.currentItem;
 
     [player addObserver:self forKeyPath:@"muted" options:0 context:kMutedContext];
     _observingMuted = YES;
+    [player addObserver:self forKeyPath:@"currentItem" options:0 context:kItemContext];
+    _observingItem = YES;
     [controls addObserver:self forKeyPath:@"alpha" options:0 context:kControlsContext];
     [controls addObserver:self forKeyPath:@"hidden" options:0 context:kControlsContext];
     _observingControls = YES;
@@ -165,6 +181,8 @@ static void *kControlsContext = &kControlsContext;
 
     [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(serviceStateChanged:)
                                                  name:ApolloAutoCaptionsServiceStateDidChangeNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(settingsChanged:)
+                                                 name:ApolloAutoCaptionsSettingsDidChangeNotification object:nil];
 
     _installed = YES;
     ApolloLog(@"AutoCaptions: installed CC button for %@", assetID);
@@ -203,6 +221,47 @@ static void *kControlsContext = &kControlsContext;
     [self tick];
 }
 
+// Settings changes while paused: the time observer doesn't fire, so re-evaluate right away.
+- (void)settingsChanged:(NSNotification *)note {
+    [self tick];
+}
+
+#pragma mark - Player / item swaps
+
+// Cheap identity check: the viewer's player is still the one our observers sit on, and its item is
+// still the one installed. A nil viewer player (transient, e.g. during dismissal) is not a swap.
+- (BOOL)playerSwapped {
+    UIViewController *viewer = self.mediaViewer;
+    AVPlayer *current = viewer ? ApolloMediaViewerPlayer(viewer) : nil;
+    if (current && current != _player) return YES;
+    return _player.currentItem != _playerItem;
+}
+
+// The swap is never handled inside a KVO callback or the time-observer block; removing those
+// observers from inside their own callbacks is avoided. Main queue only.
+- (void)scheduleSwapCheck {
+    if (_swapCheckPending) return;
+    _swapCheckPending = YES;
+    NSUInteger gen = _generation;
+    __weak __typeof__(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        __strong __typeof__(self) strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf->_swapCheckPending = NO;
+        if (strongSelf->_generation != gen || !strongSelf->_installed || ![strongSelf playerSwapped]) return;
+        [strongSelf handlePlayerSwap];
+    });
+}
+
+- (void)handlePlayerSwap {
+    ApolloLog(@"AutoCaptions: player or item changed for %@; re-gating", _assetID);
+    [self teardown];
+    _override = ApolloAutoCaptionsOverrideNone;   // the new item is a new video and gets its own gate
+    _loggedMissingAssetID = NO;
+    _loggedControlsNotReady = NO;
+    if (self.appeared) [self attemptInstall];     // viewDidLayoutSubviews also keeps retrying
+}
+
 #pragma mark - Per-tick state
 
 - (BOOL)captionsWanted {
@@ -214,6 +273,7 @@ static void *kControlsContext = &kControlsContext;
 // Driven by the time observer, KVO on `muted`, track/service notifications and the CC tap.
 - (void)tick {
     if (!_installed || _inTick) return;
+    if ([self playerSwapped]) { [self scheduleSwapCheck]; return; }
     _inTick = YES;
     [self runTick];
     _inTick = NO;
@@ -295,19 +355,20 @@ static void *kControlsContext = &kControlsContext;
 
 #pragma mark - Button placement
 
-// Pure read of native frames: is the 44x44 slot left of the mute button free of every visible
-// native control? Never reads the CC button's own frame, so the decision cannot oscillate.
-- (BOOL)inBarSlotIsFree {
+// Pure read of native frames: is the 44x44 slot left of `anchor` free of every visible native
+// control? Never reads the CC button's own frame, so the decision cannot oscillate.
+- (BOOL)slotLeftOfAnchorIsFree:(UIView *)anchor {
     UIView *controls = _controlsView;
-    UIView *mute = ApolloObjectIvar(controls, "muteUnmuteButton");
-    UIView *row = mute.superview;
-    if (!controls || !mute || !row || CGRectIsEmpty(mute.bounds)) return NO;
-    CGRect slot = CGRectMake(CGRectGetMinX(mute.frame) - 4 - 44, CGRectGetMidY(mute.frame) - 22, 44, 44);
+    UIView *row = anchor.superview;
+    if (!controls || !anchor || !row || CGRectIsEmpty(anchor.bounds)) return NO;
+    CGRect slot = CGRectMake(CGRectGetMinX(anchor.frame) - 4 - 44, CGRectGetMidY(anchor.frame) - 22, 44, 44);
     if (CGRectGetMinX(slot) < 0) return NO;
     static const char *kNames[] = {"timeRemainingLabel", "currentTimeLabel", "timeSlider", "playPauseButton",
-                                   "back15Button", "forward15Button", "liveBroadcastLabel", "airPlayButton"};
+                                   "back15Button", "forward15Button", "liveBroadcastLabel", "airPlayButton",
+                                   "muteUnmuteButton"};
     for (size_t i = 0; i < sizeof(kNames) / sizeof(kNames[0]); i++) {
         UIView *v = ApolloObjectIvar(controls, kNames[i]);   // airPlayButton is optional (often nil)
+        if (v == anchor) continue;
         if (![v isKindOfClass:[UIView class]] || !v.window || v.hidden || v.alpha < 0.01 || CGRectIsEmpty(v.bounds)) continue;
         CGRect r = CGRectInset([v convertRect:v.bounds toView:row], 1, 1);
         if (CGRectIntersectsRect(r, slot)) return NO;
@@ -315,17 +376,28 @@ static void *kControlsContext = &kControlsContext;
     return YES;
 }
 
+- (ApolloCCPlacement)desiredPlacement {
+    UIView *mute = ApolloObjectIvar(_controlsView, "muteUnmuteButton");
+    if ([mute isKindOfClass:[UIView class]] && [self slotLeftOfAnchorIsFree:mute]) return ApolloCCPlacementBesideMute;
+    UIView *airPlay = ApolloObjectIvar(_controlsView, "airPlayButton");
+    if ([airPlay isKindOfClass:[UIView class]] && airPlay.window && !airPlay.hidden && airPlay.alpha >= 0.01 &&
+        !CGRectIsEmpty(airPlay.bounds) && airPlay.superview && [self slotLeftOfAnchorIsFree:airPlay]) {
+        return ApolloCCPlacementBesideAirPlay;
+    }
+    return ApolloCCPlacementAboveBar;
+}
+
 // One-shot: runs from install, runTick and the rotation completion, never from a layout pass.
 - (void)applyPlacement {
-    BOOL aboveBar = ![self inBarSlotIsFree];
-    if (_hasPlacement && aboveBar == _buttonAboveBar) return;
+    ApolloCCPlacement placement = [self desiredPlacement];
+    if (placement == _placement) return;
     UIView *controls = _controlsView;
     UIView *mute = ApolloObjectIvar(controls, "muteUnmuteButton");
     ApolloCaptionButton *button = _button;
     if (!button || !mute) return;
 
     NSArray<NSLayoutConstraint *> *constraints;
-    if (aboveBar) {
+    if (placement == ApolloCCPlacementAboveBar) {
         UIView *outer = controls.superview;
         if (!outer) return;
         [NSLayoutConstraint deactivateConstraints:_buttonConstraints];
@@ -338,7 +410,8 @@ static void *kControlsContext = &kControlsContext;
             [button.bottomAnchor constraintEqualToAnchor:controls.topAnchor constant:-8],
         ];
     } else {
-        UIView *row = mute.superview;
+        UIView *anchor = placement == ApolloCCPlacementBesideMute ? mute : ApolloObjectIvar(controls, "airPlayButton");
+        UIView *row = anchor.superview;   // the controls' content view, so the button stays inside the bar
         if (!row) return;
         [NSLayoutConstraint deactivateConstraints:_buttonConstraints];
         [button removeFromSuperview];
@@ -346,15 +419,18 @@ static void *kControlsContext = &kControlsContext;
         constraints = @[
             [button.widthAnchor constraintEqualToConstant:44],
             [button.heightAnchor constraintEqualToConstant:44],
-            [button.centerYAnchor constraintEqualToAnchor:mute.centerYAnchor],
-            [button.trailingAnchor constraintEqualToAnchor:mute.leadingAnchor constant:-4],
+            [button.centerYAnchor constraintEqualToAnchor:anchor.centerYAnchor],
+            [button.trailingAnchor constraintEqualToAnchor:anchor.leadingAnchor constant:-4],
         ];
     }
     _buttonConstraints = constraints;
     [NSLayoutConstraint activateConstraints:constraints];
-    _buttonAboveBar = aboveBar;
-    _hasPlacement = YES;
-    ApolloLog(@"AutoCaptions: CC placement %@", aboveBar ? @"above-bar" : @"in-bar");
+    _placement = placement;
+    if (placement == ApolloCCPlacementAboveBar) {
+        ApolloLog(@"AutoCaptions: CC placed above bar (no slot)");
+    } else {
+        ApolloLog(@"AutoCaptions: CC placement %@", placement == ApolloCCPlacementBesideMute ? @"beside-mute" : @"beside-airplay");
+    }
     [self applyButtonVisibility];
     [self updateBottomInsetAnimated:NO];
 }
@@ -363,7 +439,7 @@ static void *kControlsContext = &kControlsContext;
 - (void)applyButtonVisibility {
     BOOL surfaceOn = sAutoCaptionsEnabled && sAutoCaptionsFullscreen;
     UIView *controls = _controlsView;
-    if (_buttonAboveBar) {
+    if (_placement == ApolloCCPlacementAboveBar) {
         _button.hidden = !surfaceOn || controls.hidden;
         _button.alpha = controls.alpha;          // mirrors the controls' fade (KVO fires inside their animation block)
     } else {
@@ -393,7 +469,7 @@ static void *kControlsContext = &kControlsContext;
     if (visible) {
         CGRect r = [controls convertRect:controls.bounds toView:overlay];
         inset = MAX(0, CGRectGetMaxY(overlay.bounds) - CGRectGetMinY(r));
-        if (_buttonAboveBar && _button && !_button.hidden) inset += 52;   // 44 + 8: clear the floating CC button too
+        if (_placement == ApolloCCPlacementAboveBar && _button && !_button.hidden) inset += 52;   // 44 + 8: clear the floating CC button too
     }
     if (fabs(inset - overlay.bottomInset) < 0.5) return;
     overlay.bottomInset = inset;
@@ -409,6 +485,16 @@ static void *kControlsContext = &kControlsContext;
 - (void)observeValueForKeyPath:(NSString *)keyPath ofObject:(id)object change:(NSDictionary *)change context:(void *)context {
     if (context == kMutedContext) {
         [self tick];
+    } else if (context == kItemContext) {
+        if ([NSThread isMainThread]) {
+            [self scheduleSwapCheck];
+        } else {
+            __weak __typeof__(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong __typeof__(self) strongSelf = weakSelf;
+                [strongSelf scheduleSwapCheck];
+            });
+        }
     } else if (context == kControlsContext) {
         [self applyButtonVisibility];
         [self updateBottomInsetAnimated:YES];
@@ -432,19 +518,24 @@ static void *kControlsContext = &kControlsContext;
         [_player removeObserver:self forKeyPath:@"muted" context:kMutedContext];
         _observingMuted = NO;
     }
+    if (_observingItem) {
+        [_player removeObserver:self forKeyPath:@"currentItem" context:kItemContext];
+        _observingItem = NO;
+    }
     _player = nil;
+    _playerItem = nil;
     if (_observingControls) {
         [_controlsView removeObserver:self forKeyPath:@"alpha" context:kControlsContext];
         [_controlsView removeObserver:self forKeyPath:@"hidden" context:kControlsContext];
         _observingControls = NO;
     }
     _controlsView = nil;
+    [[NSNotificationCenter defaultCenter] removeObserver:self name:ApolloAutoCaptionsSettingsDidChangeNotification object:nil];
     [[NSNotificationCenter defaultCenter] removeObserver:self];
     [self releaseTrack];
     [_button removeFromSuperview];
     _buttonConstraints = nil;
-    _hasPlacement = NO;
-    _buttonAboveBar = NO;
+    _placement = ApolloCCPlacementNone;
     _button = nil;
     [_overlay removeFromSuperview];
     _overlay = nil;

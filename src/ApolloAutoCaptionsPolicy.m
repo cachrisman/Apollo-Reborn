@@ -1,5 +1,7 @@
 #import "ApolloAutoCaptionsPolicy.h"
 
+NSNotificationName const ApolloAutoCaptionsSettingsDidChangeNotification = @"ApolloAutoCaptionsSettingsDidChangeNotification";
+
 ApolloAutoCaptionsSoundMode ApolloAutoCaptionsSanitizedSoundMode(NSInteger raw) {
     switch (raw) {
         case ApolloAutoCaptionsSoundModeWhenMuted:
