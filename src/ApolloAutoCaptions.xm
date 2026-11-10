@@ -160,7 +160,21 @@ typedef NS_ENUM(NSInteger, ApolloCCPlacement) {
         AVPlayer *current = ApolloMediaViewerPlayer(viewer);
         AVAsset *currentAsset = current.currentItem.asset;
         NSURL *currentURL = [currentAsset isKindOfClass:[AVURLAsset class]] ? ((AVURLAsset *)currentAsset).URL : nil;
-        if (!current || ![ApolloRedditVideoAssetID(currentURL) isEqualToString:assetID]) return;   // a later pass retries
+        if (!current.currentItem) return;   // no item yet; the layout pass covers it
+        if (![ApolloRedditVideoAssetID(currentURL) isEqualToString:assetID]) {
+            // The item was replaced while the manifest request was in flight and nothing observes
+            // item changes before install, so recheck once for the new asset. This only fires when
+            // the current asset differs from the one just checked, so it cannot loop on one video.
+            ApolloLog(@"AutoCaptions: asset changed during audio check; rechecking");
+            NSUInteger retryGen = strongSelf->_generation;
+            __weak __typeof__(self) retryWeak = strongSelf;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong __typeof__(self) retrySelf = retryWeak;
+                if (!retrySelf || retrySelf->_generation != retryGen || !retrySelf.appeared) return;
+                [retrySelf attemptInstall];
+            });
+            return;
+        }
         [strongSelf installWithMediaViewer:viewer player:current assetID:assetID];
     }];
 }
