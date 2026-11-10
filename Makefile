@@ -98,6 +98,8 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloCaptionTrack.m \
     $(SRC_DIR)/ApolloAutoCaptionsPolicy.m \
     $(SRC_DIR)/ApolloAutoCaptionsService.m \
+    $(SRC_DIR)/ApolloMediaViewerPlayer.m \
+    $(SRC_DIR)/ApolloAutoCaptionsViews.m \
     $(SRC_DIR)/ApolloNitterInstances.m \
     $(SRC_DIR)/ApolloMemoryDiagnostics.m \
     $(SRC_DIR)/settings/ApolloSettingsTableViewController.m \
@@ -309,6 +311,7 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloVideoSwipeFix.xm \
     $(SRC_DIR)/ApolloVideoPlaybackSpeed.xm \
     $(SRC_DIR)/ApolloVideoHoldSpeed.xm \
+    $(SRC_DIR)/ApolloAutoCaptions.xm \
     $(SRC_DIR)/ApolloYouTubeCaptions.xm \
     $(SRC_DIR)/ApolloPictureInPicture.xm \
     $(SRC_DIR)/ApolloScrollToTop.xm \

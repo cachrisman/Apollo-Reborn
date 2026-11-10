@@ -1,4 +1,6 @@
 #import "ApolloAutoCaptionsService.h"
+#include <stdlib.h>
+#include <string.h>
 #import "ApolloRedditVideoAudio.h"
 
 #ifdef APOLLO_AUTOCAPTIONS_HOST_TESTS
@@ -333,6 +335,18 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
 }
 
 - (void)refreshSupport {
+#if APOLLO_SIM_BUILD
+    // The simulator has no SpeechAnalyzer model; let tests force the supported/ready path.
+    const char *forceSupported = getenv("APOLLO_AUTOCAPTIONS_FORCE_SUPPORTED");
+    if (forceSupported && strcmp(forceSupported, "1") == 0) {
+        _supported = YES;
+        _modelState = ApolloCaptionModelStateReady;
+        _installWhenStateKnown = NO;
+        CaptionLog(@"support forced by sim env");
+        [self postStateChange];
+        return;
+    }
+#endif
     __weak __typeof__(self) weakSelf = self;
     [_transcriber checkSupport:^(BOOL supported) {
         ApolloAutoCaptionsService *strongSelf = weakSelf;
@@ -442,6 +456,7 @@ NSURL *ApolloCaptionDownloadFileURL(NSURL *directory, NSString *assetID, NSStrin
 }
 
 - (void)startJobForEntry:(ApolloCaptionEntry *)entry assetID:(NSString *)assetID {
+    CaptionLog(@"fetchAudio start for %@", assetID);
     NSString *jobID = [NSUUID UUID].UUIDString;
     entry.jobID = jobID;
     __weak __typeof__(self) weakSelf = self;
