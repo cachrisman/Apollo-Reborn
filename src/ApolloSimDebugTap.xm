@@ -16,14 +16,20 @@
 #if APOLLO_SIM_BUILD
 
 #import "ApolloAccountCredentials.h"
+#import "ApolloAccountSuspension.h"
 #import "ApolloAutoHideTabBar.h"
 #import "ApolloAsyncDisplayGuard.h"
 #import "ApolloTiledText.h"
 #import "ApolloChatRoomDirectory.h"
+#import "ApolloDirectChatWeb.h"
+#import "ApolloWebSessionStore.h"
+#import "ApolloUnreadBadges.h"
 #import "ApolloCommentVoteInsights.h"
 #import <AVFoundation/AVFoundation.h>
 #import <objc/runtime.h>
 #import "ApolloCommon.h"
+#import "ApolloDuoRail.h"
+#import "ApolloDuoSplitView.h"
 #import "ApolloImageUploadHost.h"
 #import "ApolloSwiftRuntime.h"
 #import "ApolloFloatingTabs.h"
@@ -31,6 +37,7 @@
 #import "ApolloGoogleSearch.h"
 #import "ApolloKagiSearch.h"
 #import "ApolloGoogleSearchTab.h"
+#import "ApolloHouston.h"
 #import "ApolloLinkPreviewFetcher.h"
 #import "ApolloProfileEditorWebViewController.h"
 #import "ApolloTranslation.h"
@@ -52,6 +59,7 @@
 #import <mach-o/dyld.h>
 
 void ApolloSubredditIndexDebugDescribeTables(void); // ApolloSubredditIndexPolish.xm (sim-only)
+extern "C" void ApolloGatedSubredditSimSetNoSession(BOOL noSession); // ApolloListEmptyState.xm (sim-only)
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <mach/mach.h>
@@ -620,6 +628,122 @@ static id ApolloSimDebugProbeObject(id object, const char *selectorName) {
     SEL selector = sel_registerName(selectorName);
     if (![object respondsToSelector:selector]) return nil;
     return ((id (*)(id, SEL))objc_msgSend)(object, selector);
+}
+
+// "titleprobe": every visible navigation-bar title control, its labels and the
+// horizontal constraints sizing it, for diagnosing squeezed titles.
+static void ApolloSimDebugCollectTitleControls(UIView *view, NSMutableArray<UIView *> *out) {
+    if ([NSStringFromClass(view.class) isEqualToString:@"_UINavigationBarTitleControl"]) [out addObject:view];
+    for (UIView *subview in view.subviews) ApolloSimDebugCollectTitleControls(subview, out);
+}
+
+static void ApolloSimDebugTitleProbe(void) {
+    NSMutableArray<UIView *> *controls = [NSMutableArray array];
+    for (UIWindow *window in ApolloAllWindows()) ApolloSimDebugCollectTitleControls(window, controls);
+    for (UIView *control in controls) {
+        ApolloLog(@"[TitleProbe] %p frame=%@ alpha=%.2f hidden=%d intrinsic=%@ super=%@ transform=%@",
+                  control, NSStringFromCGRect(control.frame), control.alpha, control.hidden,
+                  NSStringFromCGSize(control.intrinsicContentSize), NSStringFromClass(control.superview.class),
+                  NSStringFromCGAffineTransform(control.transform));
+        NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:control];
+        for (NSUInteger i = 0; i < queue.count; i++) {
+            UIView *view = queue[i];
+            if ([view isKindOfClass:UILabel.class]) {
+                UILabel *label = (UILabel *)view;
+                ApolloLog(@"[TitleProbe]   label '%@' frame=%@ intrinsic=%@", label.text,
+                          NSStringFromCGRect(label.frame), NSStringFromCGSize(label.intrinsicContentSize));
+            } else if (view != control) {
+                ApolloLog(@"[TitleProbe]   %@ frame=%@", NSStringFromClass(view.class), NSStringFromCGRect(view.frame));
+            }
+            [queue addObjectsFromArray:view.subviews];
+        }
+        for (NSLayoutConstraint *constraint in [control constraintsAffectingLayoutForAxis:UILayoutConstraintAxisHorizontal]) {
+            ApolloLog(@"[TitleProbe]   constraint %@", constraint);
+        }
+    }
+}
+
+// "constraintprobe <Class>": the constraints owned by the first visible view of
+// that class and by each of its direct subviews.
+static UIView *ApolloSimDebugFindViewOfClass(UIView *view, Class cls) {
+    if ([view isKindOfClass:cls] && !view.hidden && view.window) return view;
+    for (UIView *subview in view.subviews) {
+        UIView *found = ApolloSimDebugFindViewOfClass(subview, cls);
+        if (found) return found;
+    }
+    return nil;
+}
+
+static void ApolloSimDebugConstraintProbe(NSString *className) {
+    Class cls = objc_getClass(className.UTF8String);
+    UIView *view = nil;
+    for (UIWindow *window in ApolloAllWindows()) {
+        view = cls ? ApolloSimDebugFindViewOfClass(window, cls) : nil;
+        if (view) break;
+    }
+    if (!view) { ApolloLog(@"[ConstraintProbe] no visible %@", className); return; }
+    ApolloLog(@"[ConstraintProbe] %@ %p frame=%@ safe=%@", className, view, NSStringFromCGRect(view.frame),
+              NSStringFromUIEdgeInsets(view.safeAreaInsets));
+    NSMutableArray<UIView *> *owners = [NSMutableArray arrayWithObject:view];
+    [owners addObjectsFromArray:view.subviews];
+    for (UIView *owner in owners) {
+        for (NSLayoutConstraint *constraint in owner.constraints) {
+            ApolloLog(@"[ConstraintProbe]   %@ owns %@", NSStringFromClass(owner.class), constraint);
+        }
+    }
+}
+
+// "focusprobe": the item UIKit's focus system currently has focused in each
+// window, with its frame and ancestry.
+static void ApolloSimDebugFocusProbe(void) {
+    for (UIWindow *window in ApolloAllWindows()) {
+        UIFocusSystem *system = [UIFocusSystem focusSystemForEnvironment:window];
+        id<UIFocusItem> item = system.focusedItem;
+        if (!item) { ApolloLog(@"[FocusProbe] %@: nothing focused", NSStringFromClass(window.class)); continue; }
+        NSMutableString *chain = [NSMutableString string];
+        if ([(id)item isKindOfClass:UIView.class]) {
+            for (UIView *view = (UIView *)item; view && view != window; view = view.superview) {
+                [chain appendFormat:@" < %@", NSStringFromClass(view.class)];
+                if (chain.length > 300) break;
+            }
+        }
+        CGRect frame = [item.focusItemContainer.coordinateSpace convertRect:item.frame toCoordinateSpace:window];
+        ApolloLog(@"[FocusProbe] %@ focused=%@ frame=%@ effect=%@%@", NSStringFromClass(window.class),
+                  NSStringFromClass([(id)item class]), NSStringFromCGRect(frame),
+                  [(id)item respondsToSelector:@selector(focusEffect)] ? item.focusEffect : nil, chain);
+    }
+}
+
+// "responderprobe": each window's first responder (found through UIKit's
+// private -firstResponder, which also reports view controllers) and, for a
+// message thread on screen, whether its reply bar is in a window.
+static void ApolloSimDebugResponderProbe(void) {
+    SEL firstResponder = NSSelectorFromString(@"firstResponder");
+    for (UIWindow *window in ApolloAllWindows()) {
+        id responder = [window respondsToSelector:firstResponder]
+            ? ((id (*)(id, SEL))objc_msgSend)(window, firstResponder) : nil;
+        ApolloLog(@"[ResponderProbe] %@ key=%d firstResponder=%@ %p", NSStringFromClass(window.class),
+                  window.isKeyWindow, NSStringFromClass([responder class]), responder);
+    }
+    Class threadClass = objc_getClass("_TtC6Apollo22MessagesViewController");
+    for (UIWindow *window in ApolloAllWindows()) {
+        NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window];
+        for (NSUInteger i = 0; i < queue.count; i++) {
+            UIResponder *next = queue[i].nextResponder;
+            if (threadClass && [next isKindOfClass:threadClass]) {
+                UIViewController *thread = (UIViewController *)next;
+                UIView *bar = thread.inputAccessoryView;
+                UIScrollView *list = ApolloObjectIvar(thread, "messagesCollectionView");
+                ApolloLog(@"[ResponderProbe] thread %@ %p isFirst=%d canBecome=%d bar.window=%@ bar.frame=%@ list.inset=%@ list.frame=%@",
+                          NSStringFromClass(thread.class), thread, thread.isFirstResponder,
+                          thread.canBecomeFirstResponder, NSStringFromClass(bar.window.class),
+                          NSStringFromCGRect([bar convertRect:bar.bounds toView:nil]),
+                          [list isKindOfClass:UIScrollView.class] ? [NSString stringWithFormat:@"%@ content=%@ safe=%@", NSStringFromUIEdgeInsets(list.adjustedContentInset), NSStringFromUIEdgeInsets(list.contentInset), NSStringFromUIEdgeInsets(list.safeAreaInsets)] : @"-",
+                          [list isKindOfClass:UIScrollView.class] ? NSStringFromCGRect([list convertRect:list.bounds toView:nil]) : @"-");
+            }
+            [queue addObjectsFromArray:queue[i].subviews];
+        }
+    }
 }
 
 static void ApolloSimDebugFieldProbe(NSString *tag) {
@@ -1795,6 +1919,55 @@ static void ApolloSimDebugMutateNavigationItem(NSString *columnName) {
               ApolloSimDebugNavigationItemSummary(top.navigationItem));
 }
 
+// "railpad <n>" pads the top controller's trailing items with n dummy icons
+// (0 removes them), so a Duo rail can be pushed into UIKit's overflow without
+// a Live Activity, which the simulator can't show for another app.
+// The rail shows the trailing items of the visible page, which can sit inside
+// a container (the Duo split host): take the first controller that has some.
+static UIViewController *ApolloSimDebugTrailingItemsOwner(UIViewController *controller) {
+    if (!controller.isViewLoaded || !controller.view.window) return nil;
+    for (UIViewController *child in controller.childViewControllers) {
+        UIViewController *owner = ApolloSimDebugTrailingItemsOwner(child);
+        if (owner) return owner;
+    }
+    return controller.navigationItem.rightBarButtonItems.count ? controller : nil;
+}
+
+// "railprobe" logs every bar button view in the window (frame, labels and
+// identifier) and the rail page's trailing items.
+static void ApolloSimDebugProbeRailView(UIView *view) {
+    if ([NSStringFromClass(view.class) isEqualToString:@"_UIButtonBarButton"]) {
+        CGRect frame = [view convertRect:view.bounds toView:nil];
+        ApolloLog(@"[SimDebugTap] railprobe %@ label=%@ id=%@ hidden=%d alpha=%.2f",
+                  NSStringFromCGRect(frame), view.accessibilityLabel, view.accessibilityIdentifier,
+                  view.hidden, view.alpha);
+    }
+    for (UIView *subview in view.subviews) ApolloSimDebugProbeRailView(subview);
+}
+
+static void ApolloSimDebugPadRail(NSInteger count) {
+    UIViewController *top = ApolloSimDebugSelectedNavigationController(@"primary").topViewController;
+    top = ApolloSimDebugTrailingItemsOwner(top) ?: top;
+    UINavigationItem *item = top.navigationItem;
+    NSMutableArray<UIBarButtonItem *> *items = [NSMutableArray array];
+    for (UIBarButtonItem *candidate in item.rightBarButtonItems ?: @[]) {
+        if (![candidate.accessibilityIdentifier isEqualToString:@"ApolloSimRailPad"]) [items addObject:candidate];
+    }
+    for (NSInteger index = 0; index < count; index++) {
+        UIBarButtonItem *pad = [[UIBarButtonItem alloc] initWithImage:[UIImage systemImageNamed:@"circle"]
+                                                                style:UIBarButtonItemStylePlain target:nil action:nil];
+        pad.accessibilityIdentifier = @"ApolloSimRailPad";
+        pad.title = [NSString stringWithFormat:@"Test space %ld", (long)index + 1];
+#if __IPHONE_OS_VERSION_MAX_ALLOWED >= 270000
+        if (@available(iOS 27.0, *)) pad.visibilityPriority = UIBarButtonItemVisibilityPriorityHigh + 1;
+#endif
+        [items insertObject:pad atIndex:0];
+    }
+    [item setRightBarButtonItems:items animated:NO];
+    ApolloLog(@"[SimDebugTap] railpad %ld on %@ (%lu trailing items)", (long)count,
+              NSStringFromClass(top.class), (unsigned long)items.count);
+}
+
 // "navback [primary|detail]" command: perform the navigation-controller pop that UIKit's Back
 // button would request. Xcode 27 currently drops idb HID events, so this keeps
 // compact ownership tests deterministic while still exercising the real stack
@@ -2152,6 +2325,51 @@ static void ApolloSimDebugNavChurn(NSString *mode) {
 %end
 %end
 
+// "shortpane" state: while set, Apollo's normal-level windows keep the
+// simulated bottom-pane frame. Apollo's canvas fit (ApolloDeviceDisplay) and
+// UIKit's scene layout otherwise snap them back to the full scene.
+static CGFloat sApolloSimShortPaneHeight;
+
+static BOOL ApolloSimShortPaneFrame(UIWindow *window, CGRect *frame) {
+    if (sApolloSimShortPaneHeight <= 0.0 || window.windowLevel != UIWindowLevelNormal
+        || !window.windowScene) return NO;
+    CGRect full = window.windowScene.coordinateSpace.bounds;
+    CGFloat height = MIN(sApolloSimShortPaneHeight, CGRectGetHeight(full));
+    *frame = CGRectMake(0.0, CGRectGetHeight(full) - height, CGRectGetWidth(full), height);
+    return YES;
+}
+
+%group ApolloSimShortPane
+%hook UIWindow
+- (void)setFrame:(CGRect)frame {
+    ApolloSimShortPaneFrame(self, &frame);
+    %orig(frame);
+}
+%end
+// UIKit derives the root controller's overlay insets as if its window began
+// at the scene origin, so the full display's 82pt status inset survives on a
+// window moved to the bottom pane. The window's own safe area is right; a
+// real pane (its own scene) gives the root controller exactly that.
+%hook UIViewController
+- (void)_setContentOverlayInsets:(UIEdgeInsets)insets {
+    UIWindow *window = self.viewIfLoaded.window;
+    CGRect pane;
+    if (window && window.rootViewController == self && ApolloSimShortPaneFrame(window, &pane)) {
+        insets = window.safeAreaInsets;
+    }
+    %orig(insets);
+}
+- (void)_setContentOverlayInsets:(UIEdgeInsets)insets andLeftMargin:(CGFloat)left rightMargin:(CGFloat)right {
+    UIWindow *window = self.viewIfLoaded.window;
+    CGRect pane;
+    if (window && window.rootViewController == self && ApolloSimShortPaneFrame(window, &pane)) {
+        insets = window.safeAreaInsets;
+    }
+    %orig(insets, left, right);
+}
+%end
+%end
+
 // "scrollto Y" command support: pin the tallest on-screen scroll view (the
 // comments table on a thread) to a content offset, so a test can land on the
 // same comments every run — a synthesized flick's inertia varies run to run.
@@ -2215,7 +2433,192 @@ static void ApolloSimInstallLowPowerModeOverride(void) {
     ApolloLog(@"[SimDebugTap] lpm override installed on %@", NSStringFromClass(cls));
 }
 
+// "duogeom": log the Duo pose numbers the short-pane feed layout depends on:
+// window/screen geometry, safe area, mode, tab bar placement, and each
+// visible feed table's measured width against its visible cells.
+static void ApolloSimDebugCollectFeedTables(UIView *view, NSMutableArray<UITableView *> *out, NSUInteger depth) {
+    if (!view || depth > 30) return;
+    if (ApolloClassASTableView && [view isKindOfClass:ApolloClassASTableView]) [out addObject:(UITableView *)view];
+    for (UIView *subview in view.subviews) ApolloSimDebugCollectFeedTables(subview, out, depth + 1);
+}
+
+static void ApolloSimDebugLogDuoGeometry(void) {
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    UIWindow *window = tabs.isViewLoaded ? tabs.view.window : nil;
+    UIWindowScene *scene = window.windowScene;
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"mode=%d unfolded=%d unfoldedPortrait=%d shortPane=%d sideBar=%d coverInsets=%d\n",
+        ApolloDuoCurrentMode(), ApolloDuoSplitIsUnfolded(), ApolloDuoSplitIsUnfoldedPortrait(),
+        ApolloDuoSplitIsShortPane(), ApolloDuoRailHasVisibleSideBar(), ApolloDuoUsesCoverContentInsets()];
+    [out appendFormat:@"window frame=%@ bounds=%@ safe=%@\n", NSStringFromCGRect(window.frame),
+        NSStringFromCGRect(window.bounds), NSStringFromUIEdgeInsets(window.safeAreaInsets)];
+    [out appendFormat:@"screen bounds=%@ scene=%@ screens=%lu hsc=%ld vsc=%ld\n",
+        NSStringFromCGRect(scene.screen.bounds), NSStringFromCGRect(scene.coordinateSpace.bounds),
+        (unsigned long)UIScreen.screens.count, (long)window.traitCollection.horizontalSizeClass,
+        (long)window.traitCollection.verticalSizeClass];
+    UITabBar *bar = tabs.tabBar;
+    UIViewController *root = window.rootViewController;
+    [out appendFormat:@"root %@ view=%@ safe=%@ additional=%@ tabsAdditional=%@\n", NSStringFromClass(root.class),
+        NSStringFromCGRect(root.view.frame), NSStringFromUIEdgeInsets(root.view.safeAreaInsets),
+        NSStringFromUIEdgeInsets(root.additionalSafeAreaInsets),
+        NSStringFromUIEdgeInsets(tabs.additionalSafeAreaInsets)];
+    [out appendFormat:@"tabs view=%@ safe=%@ bar=%@ hidden=%d\n", NSStringFromCGRect(tabs.view.bounds),
+        NSStringFromUIEdgeInsets(tabs.view.safeAreaInsets),
+        NSStringFromCGRect([bar convertRect:bar.bounds toView:tabs.view]), bar.hidden];
+    NSMutableArray<UITableView *> *tables = [NSMutableArray array];
+    ApolloSimDebugCollectFeedTables(tabs.selectedViewController.viewIfLoaded, tables, 0);
+    for (UITableView *table in tables) {
+        if (!table.window) continue;
+        [out appendFormat:@"table %p bounds=%@ safe=%@ inset=%@ feedWidth=%.1f\n", table,
+            NSStringFromCGRect(table.bounds), NSStringFromUIEdgeInsets(table.safeAreaInsets),
+            NSStringFromUIEdgeInsets(table.contentInset), ApolloDuoRailFeedContentWidth(table)];
+        NSUInteger count = 0;
+        for (UITableViewCell *cell in table.visibleCells) {
+            if (count++ >= 3) break;
+            UIView *nodeView = cell.contentView.subviews.firstObject;
+            [out appendFormat:@"  cell width=%.1f content=%.1f node=%@\n", CGRectGetWidth(cell.bounds),
+                CGRectGetWidth(cell.contentView.bounds), NSStringFromCGRect(nodeView.frame)];
+        }
+    }
+    ApolloLog(@"[SimDebugTap] duogeom\n%@", out);
+}
+
+// "shortpane <height>|off": sim-only stand-in for the inner display's bottom
+// split pane (the simulator cannot tile a second app or PiP above Apollo).
+// Pins Apollo's windows on this scene to the full display width x <height>
+// (default 440), at the bottom edge; "off" restores the scene frame.
+// A real pane resize reaches the root controller as viewWillTransitionToSize:
+// with an animating coordinator; a bare window.frame write skips that, so the
+// command drives the same sequence through this minimal coordinator.
+@interface ApolloSimResizeCoordinator : NSObject <UIViewControllerTransitionCoordinator>
+@property (nonatomic, strong) NSMutableArray *alongside;
+@property (nonatomic, strong) NSMutableArray *completions;
+@property (nonatomic, weak) UIView *container;
+@end
+
+@implementation ApolloSimResizeCoordinator
+- (instancetype)init {
+    if ((self = [super init])) {
+        _alongside = [NSMutableArray array];
+        _completions = [NSMutableArray array];
+    }
+    return self;
+}
+- (BOOL)animateAlongsideTransition:(void (^)(id<UIViewControllerTransitionCoordinatorContext>))animation
+                        completion:(void (^)(id<UIViewControllerTransitionCoordinatorContext>))completion {
+    if (animation) [self.alongside addObject:[animation copy]];
+    if (completion) [self.completions addObject:[completion copy]];
+    return YES;
+}
+- (BOOL)animateAlongsideTransitionInView:(UIView *)view
+                               animation:(void (^)(id<UIViewControllerTransitionCoordinatorContext>))animation
+                              completion:(void (^)(id<UIViewControllerTransitionCoordinatorContext>))completion {
+    return [self animateAlongsideTransition:animation completion:completion];
+}
+- (void)notifyWhenInteractionEndsUsingBlock:(void (^)(id<UIViewControllerTransitionCoordinatorContext>))handler {}
+- (void)notifyWhenInteractionChangesUsingBlock:(void (^)(id<UIViewControllerTransitionCoordinatorContext>))handler {}
+- (BOOL)isAnimated { return YES; }
+- (UIModalPresentationStyle)presentationStyle { return UIModalPresentationNone; }
+- (BOOL)initiallyInteractive { return NO; }
+- (BOOL)isInterruptible { return NO; }
+- (BOOL)isInteractive { return NO; }
+- (BOOL)isCancelled { return NO; }
+- (NSTimeInterval)transitionDuration { return 0.3; }
+- (CGFloat)percentComplete { return 0.0; }
+- (CGFloat)completionVelocity { return 1.0; }
+- (UIViewAnimationCurve)completionCurve { return UIViewAnimationCurveEaseInOut; }
+- (UIViewController *)viewControllerForKey:(UITransitionContextViewControllerKey)key { return nil; }
+- (UIView *)viewForKey:(UITransitionContextViewKey)key { return nil; }
+- (UIView *)containerView { return self.container; }
+- (CGAffineTransform)targetTransform { return CGAffineTransformIdentity; }
+@end
+
+static void ApolloSimDebugSetShortPane(NSString *arg) {
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    UIWindowScene *scene = tabs.view.window.windowScene;
+    if (!scene) { ApolloLog(@"[SimDebugTap] shortpane: no window scene"); return; }
+    sApolloSimShortPaneHeight = [arg isEqualToString:@"off"] ? 0.0 : (arg.doubleValue > 0.0 ? arg.doubleValue : 440.0);
+    CGRect frame = scene.coordinateSpace.bounds;
+    UIWindow *main = tabs.view.window;
+    ApolloSimShortPaneFrame(main, &frame);
+    ApolloSimResizeCoordinator *coordinator = [ApolloSimResizeCoordinator new];
+    coordinator.container = main;
+    UIViewController *root = main.rootViewController;
+    [root viewWillTransitionToSize:frame.size withTransitionCoordinator:coordinator];
+    [UIView animateWithDuration:coordinator.transitionDuration animations:^{
+        for (UIWindow *window in scene.windows) {
+            // Only the app's own full-scene windows; leave keyboards and overlays.
+            if (window.windowLevel != UIWindowLevelNormal) continue;
+            window.frame = frame;
+            [window layoutIfNeeded];
+        }
+        for (void (^block)(id) in coordinator.alongside) block(coordinator);
+    } completion:^(BOOL finished) {
+        // Re-derive the root's overlay insets (see the _setContentOverlayInsets:
+        // hook) now that the window has its pane frame.
+        SEL refresh = NSSelectorFromString(@"_updateContentOverlayInsetsForSelfAndChildren");
+        if ([root respondsToSelector:refresh]) {
+            ((void (*)(id, SEL))objc_msgSend)(root, refresh);
+            [root.view setNeedsLayout];
+            [root.view layoutIfNeeded];
+        }
+        for (void (^block)(id) in coordinator.completions) block(coordinator);
+        ApolloLog(@"[SimDebugTap] shortpane settled %@ (shortPane=%d)", NSStringFromCGRect(main.frame),
+                  ApolloDuoSplitIsShortPane());
+    }];
+    ApolloLog(@"[SimDebugTap] shortpane -> %@", NSStringFromCGRect(frame));
+}
+
 static BOOL ApolloSimDebugHandleIntegratedMainCommand(NSString *contents) {
+    if ([contents hasPrefix:@"duogeom"]) {
+        ApolloSimDebugLogDuoGeometry();
+        return YES;
+    }
+    if ([contents hasPrefix:@"safemethods"]) {
+        UIWindow *window = ((UIViewController *)ApolloMainTabBarController()).view.window;
+        NSMutableString *out = [NSMutableString string];
+        for (id target in @[window, window.rootViewController, window.rootViewController.view]) {
+            for (Class cls = [target class]; cls && cls != NSObject.class; cls = class_getSuperclass(cls)) {
+                unsigned count = 0;
+                Method *methods = class_copyMethodList(cls, &count);
+                for (unsigned i = 0; i < count; i++) {
+                    SEL sel = method_getName(methods[i]);
+                    NSString *name = NSStringFromSelector(sel);
+                    if (![name.lowercaseString containsString:@"safearea"] && ![name containsString:@"OverlayInset"]) continue;
+                    const char *type = method_getTypeEncoding(methods[i]);
+                    NSString *value = @"";
+                    // Read-only no-argument UIEdgeInsets getters only.
+                    if (type && strncmp(type, "{UIEdgeInsets=dddd}16@0:8", 25) == 0) {
+                        UIEdgeInsets insets = ((UIEdgeInsets (*)(id, SEL))objc_msgSend)(target, sel);
+                        value = NSStringFromUIEdgeInsets(insets);
+                    }
+                    [out appendFormat:@"%@ %@ %@\n", NSStringFromClass(cls), name, value];
+                }
+                free(methods);
+            }
+        }
+        [out writeToFile:@"/tmp/apollofix-safemethods.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        ApolloLog(@"[SimDebugTap] safemethods written");
+        return YES;
+    }
+    if ([contents hasPrefix:@"saferefresh"]) {
+        UIViewController *root = ((UIViewController *)ApolloMainTabBarController()).view.window.rootViewController;
+        for (NSString *name in @[@"_updateContentOverlayInsetsFromParentIfNecessary",
+                                 @"_updateContentOverlayInsetsForSelfAndChildren", @"_updateSafeAreaInsets"]) {
+            SEL sel = NSSelectorFromString(name);
+            id target = [name isEqualToString:@"_updateSafeAreaInsets"] ? root.view : root;
+            BOOL responds = [target respondsToSelector:sel];
+            if (responds) ((void (*)(id, SEL))objc_msgSend)(target, sel);
+            ApolloLog(@"[SimDebugTap] saferefresh %@ responds=%d -> safe=%@", name, responds,
+                      NSStringFromUIEdgeInsets(root.view.safeAreaInsets));
+        }
+        return YES;
+    }
+    if ([contents hasPrefix:@"shortpane"]) {
+        ApolloSimDebugSetShortPane([[contents substringFromIndex:9]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+        return YES;
+    }
     if ([contents hasPrefix:@"listdiag"]) {
         ApolloSubredditListDiagRearm();
         return YES;
@@ -2231,7 +2634,7 @@ static BOOL ApolloSimDebugHandleIntegratedMainCommand(NSString *contents) {
         return YES;
     }
     // "routeblock <route>[,<route>…]" or "routeblock off": make API-Key-Free
-    // routes (www-dotjson, old, api) get Reddit's real block page, to exercise
+    // routes (www-dotjson, old, api, oauth) get Reddit's real block page, to exercise
     // the fallback (ApolloWebJSONRoutes.m).
     if ([contents hasPrefix:@"routeblock "]) {
         NSString *list = [[contents substringFromIndex:11]
@@ -2245,10 +2648,110 @@ static BOOL ApolloSimDebugHandleIntegratedMainCommand(NSString *contents) {
         ApolloWebJSONSimSetBlockedRoutes(mask);
         return YES;
     }
+    // "routegate <route>[,<route>…]" or "routegate off": send those routes
+    // with a cookie Reddit doesn't know, so old.reddit.com answers with its
+    // sign-in gate, as it does an account it won't serve.
+    if ([contents hasPrefix:@"routegate "]) {
+        NSString *list = [[contents substringFromIndex:10]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSUInteger mask = 0;
+        for (NSString *name in [list componentsSeparatedByString:@","]) {
+            for (NSInteger r = ApolloWebJSONRouteWww; r <= ApolloWebJSONRouteLast; r++) {
+                if ([ApolloWebJSONRouteName((ApolloWebJSONRoute)r) isEqualToString:name]) mask |= (1u << r);
+            }
+        }
+        ApolloWebJSONSimSetGatedRoutes(mask);
+        return YES;
+    }
+    // "oauthblock on|off": an API-key account's /api/info and /api/morechildren
+    // get oauth.reddit.com's real block page at their usual path, to exercise
+    // the /.json retry (ApolloOAuthReadPathAfterResponse).
+    if ([contents hasPrefix:@"oauthblock "]) {
+        BOOL on = [[contents substringFromIndex:11] hasPrefix:@"on"];
+        if (!on) ApolloOAuthReadReset();
+        ApolloWebJSONSimSetOAuthBlockedReads(on);
+        return YES;
+    }
+    // "gatedsession off|on": a gated subreddit's warning as an account with
+    // no web session stored gets it ("Open Reddit" in place of "Continue").
+    if ([contents hasPrefix:@"gatedsession "]) {
+        ApolloGatedSubredditSimSetNoSession([[contents substringFromIndex:13] hasPrefix:@"off"]);
+        return YES;
+    }
+    // "houston on|off" flips Use GraphQL without a trip through Settings (a
+    // thread loaded with it off has Reddit's own "load more" stubs, which
+    // Houston must leave alone once it's back on). "houston clear" empties
+    // Houston's store for the active account, as an app relaunch does: the
+    // "load more" keys of a thread on screen are gone, so its next "load
+    // more" is declined and has to take the usual route with its form intact.
+    // "houston decline <n>" has Houston decline the next n requests it takes
+    // (default 1), as when the GraphQL API can't answer them.
+    if ([contents hasPrefix:@"houston "]) {
+        NSString *payload = [[contents substringFromIndex:8]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        if ([payload isEqualToString:@"clear"]) {
+            Class houston = objc_getClass("Houston");
+            NSString *account = [ApolloActiveWebSessionUsername() lowercaseString];
+            SEL clear = NSSelectorFromString(@"clearStoreForAccount:");
+            BOOL cleared = account.length && [houston respondsToSelector:clear];
+            if (cleared) ((void (*)(id, SEL, NSString *))objc_msgSend)(houston, clear, account);
+            ApolloLog(@"[SimDebugTap] houston clear -> %@", cleared ? @"store emptied for the active account" : @"nothing to clear");
+        } else if ([payload hasPrefix:@"decline"]) {
+            NSString *argument = [[payload substringFromIndex:7]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            NSInteger count = argument.length > 0 ? argument.integerValue : 1;
+            ApolloHoustonSimDeclineNext(count);
+            ApolloLog(@"[SimDebugTap] houston decline -> the next %ld request(s) Houston takes", (long)MAX(0, count));
+        } else {
+            ApolloHoustonSetEnabled([payload isEqualToString:@"on"]);
+            ApolloLog(@"[SimDebugTap] houston -> %@", ApolloHoustonStatusHeadline());
+        }
+        return YES;
+    }
     // "routehealth" logs the API-Key-Free route health; "routehealth reset" clears it.
     if ([contents hasPrefix:@"routehealth"]) {
         if ([contents containsString:@"reset"]) ApolloWebJSONRouteHealthReset();
         ApolloLog(@"[SimDebugTap] route health:\n%@", ApolloWebJSONRouteHealthDescription([NSDate timeIntervalSinceReferenceDate]));
+        return YES;
+    }
+    // "suspension <days>|noend|off": Reddit's answer about the ACTIVE account,
+    // for testing without a suspended one: suspended with that long left
+    // (fractions work: 0.2 is under five hours), suspended with no end date, or
+    // not suspended. It goes through the call Reddit's own answers do
+    // (ApolloAccountSuspensionNoteUserData), so the red banner follows. The
+    // account's next real answer from Reddit replaces it.
+    if ([contents hasPrefix:@"suspension "]) {
+        NSString *argument = [[contents substringFromIndex:11]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *username = ApolloActiveAccountUsername();
+        if (username.length == 0) {
+            ApolloLog(@"[SimDebugTap] suspension: no active account");
+            return YES;
+        }
+        NSMutableDictionary *user = [@{ @"name": username } mutableCopy];
+        if ([argument isEqualToString:@"off"]) {
+            user[@"is_suspended"] = @NO;
+        } else {
+            user[@"is_suspended"] = @YES;
+            if (argument.doubleValue > 0) {
+                user[@"suspension_expiration_utc"] = @(floor([[NSDate date] timeIntervalSince1970] + argument.doubleValue * 86400.0));
+            }
+        }
+        BOOL changed = ApolloAccountSuspensionNoteUserData(username, user);
+        ApolloLog(@"[SimDebugTap] suspension %@ for u/%@ -> %@", argument, username, changed ? @"changed" : @"no change");
+        return YES;
+    }
+    // "ratelimit <seconds>" holds the active account as a refused request does
+    // (default 300 s) and "ratelimit off" ends the hold: the notice, the held
+    // lookups and the lists waiting for the reset, with nothing really refused.
+    if ([contents hasPrefix:@"ratelimit"]) {
+        NSString *argument = [[contents substringFromIndex:9]
+            stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+        NSString *username = ApolloActiveWebSessionUsername();
+        NSTimeInterval seconds = [argument isEqualToString:@"off"] ? 0 : (argument.length > 0 ? argument.doubleValue : 300);
+        ApolloWebJSONSimSetRateLimit(username, seconds);
+        ApolloLog(@"[SimDebugTap] rate limit on u/%@: %@", username,
+                  seconds > 0 ? [NSString stringWithFormat:@"held for %.0fs", seconds] : @"lifted");
         return YES;
     }
     if ([contents hasPrefix:@"lpm "]) {
@@ -2506,6 +3009,23 @@ static void ApolloSimDebugTapNotification(CFNotificationCenterRef center, void *
             }
             return;
         }
+        if ([contents hasPrefix:@"constraintprobe "]) {
+            ApolloSimDebugConstraintProbe([[contents substringFromIndex:16]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]);
+            return;
+        }
+        if ([contents hasPrefix:@"responderprobe"]) {
+            ApolloSimDebugResponderProbe();
+            return;
+        }
+        if ([contents hasPrefix:@"focusprobe"]) {
+            ApolloSimDebugFocusProbe();
+            return;
+        }
+        if ([contents hasPrefix:@"titleprobe"]) {
+            ApolloSimDebugTitleProbe();
+            return;
+        }
         if ([contents hasPrefix:@"fieldprobe"]) {
             NSString *tag = [[contents substringFromIndex:10] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
             ApolloSimDebugFieldProbe(tag.length ? tag : @"probe");
@@ -2689,6 +3209,49 @@ static void ApolloSimDebugTapNotification(CFNotificationCenterRef center, void *
             ApolloSimDebugRunInteractiveTransitionRace([outcome isEqualToString:@"commit"]);
             return;
         }
+        if ([contents hasPrefix:@"railprobe"]) {
+            for (UIWindow *window in ApolloAllWindows()) ApolloSimDebugProbeRailView(window);
+            UIViewController *top = ApolloSimDebugSelectedNavigationController(@"primary").topViewController;
+            top = ApolloSimDebugTrailingItemsOwner(top) ?: top;
+            ApolloLog(@"[SimDebugTap] railprobe owner %@ nav=%@ depth=%lu hidesBack=%d leftItems=%lu backItem=%@ stack=%@",
+                      NSStringFromClass(top.class), NSStringFromClass(top.navigationController.class),
+                      (unsigned long)top.navigationController.viewControllers.count, top.navigationItem.hidesBackButton,
+                      (unsigned long)top.navigationItem.leftBarButtonItems.count, top.navigationItem.backBarButtonItem,
+                      [top.navigationController.viewControllers valueForKey:@"class"]);
+            for (UIBarButtonItem *item in top.navigationItem.rightBarButtonItems) {
+                ApolloLog(@"[SimDebugTap] railprobe item on %@: label=%@ id=%@ custom=%@ image=%d",
+                          NSStringFromClass(top.class), item.accessibilityLabel, item.accessibilityIdentifier,
+                          item.customView ? NSStringFromClass(item.customView.class) : @"-", item.image != nil);
+            }
+            return;
+        }
+        if ([contents hasPrefix:@"railmethods"]) {
+            // Every method/ivar on the rail button classes whose name mentions an item.
+            NSMutableString *out = [NSMutableString string];
+            for (NSString *name in @[ @"_UIButtonBarButton", @"_UIModernBarButton" ]) {
+                for (Class cls = objc_getClass(name.UTF8String); cls && cls != UIView.class; cls = class_getSuperclass(cls)) {
+                    unsigned int count = 0;
+                    Method *methods = class_copyMethodList(cls, &count);
+                    for (unsigned int index = 0; index < count; index++) {
+                        NSString *selector = NSStringFromSelector(method_getName(methods[index]));
+                        if ([selector.lowercaseString containsString:@"item"] || [selector.lowercaseString containsString:@"overflow"])
+                            [out appendFormat:@"%s -%@\n", class_getName(cls), selector];
+                    }
+                    free(methods);
+                    Ivar *ivars = class_copyIvarList(cls, &count);
+                    for (unsigned int index = 0; index < count; index++) {
+                        [out appendFormat:@"%s ivar %s %s\n", class_getName(cls), ivar_getName(ivars[index]), ivar_getTypeEncoding(ivars[index]) ?: ""];
+                    }
+                    free(ivars);
+                }
+            }
+            [out writeToFile:@"/tmp/apollofix-railmethods.txt" atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            return;
+        }
+        if ([contents hasPrefix:@"railpad"]) {
+            ApolloSimDebugPadRail([[contents substringFromIndex:@"railpad".length] integerValue]);
+            return;
+        }
         if ([contents hasPrefix:@"navitemdump"]) {
             NSString *columnName = [[contents substringFromIndex:@"navitemdump".length]
                 stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -2838,6 +3401,64 @@ static void ApolloSimDebugTapNotification(CFNotificationCenterRef center, void *
                 }
                 ApolloLog(@"[PaneMenuTest] %@ allowed=%d", name, allowed);
             }
+            return;
+        }
+        // Unread Badges QA without creating messages or touching the account:
+        // "inboxbadge <value|none>" sends the value through the Inbox tab item's
+        // real -setBadgeValue: (so the ChatsFilter hook treats it as Apollo's
+        // own count), "chatbadge <unread> [requests]" publishes a poll-shaped
+        // Chat status for the active account. Apollo's next inbox refresh and
+        // the Chat poller's next poll put the real values back.
+        if ([contents hasPrefix:@"inboxbadge "]) {
+            NSString *value = [[contents substringFromIndex:11]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            UITabBarController *tabs = (id)ApolloMainTabBarController();
+            UITabBarItem *inboxItem = nil;
+            if ([tabs isKindOfClass:UITabBarController.class]) {
+                // By the tab's root controller (Apollo's Inbox tab roots at its
+                // mailbox list, an Inbox* class): Icon-Only Tab Bar clears titles.
+                for (UIViewController *child in tabs.viewControllers) {
+                    UIViewController *root = [child isKindOfClass:UINavigationController.class]
+                        ? ((UINavigationController *)child).viewControllers.firstObject : child;
+                    if (!inboxItem && [NSStringFromClass(root.class) containsString:@"Inbox"]) {
+                        inboxItem = child.tabBarItem;
+                    }
+                }
+            }
+            inboxItem.badgeValue = [value isEqualToString:@"none"] ? nil : value;
+            ApolloLog(@"[SimDebugTap] inboxbadge %@ -> item=%@ shown=%@ spoken=%@", value,
+                      inboxItem ? @"found" : @"MISSING", inboxItem.badgeValue ?: @"(nil)",
+                      inboxItem.accessibilityValue ?: @"(nil)");
+            return;
+        }
+        // "unreadbadges <tab|inbox|theme|icononly> <on|off>": the Interface >
+        // Unread Badges setters the switches call, so a style change can be
+        // made while the Inbox is on screen. "icononly" flips Icon-Only Tab Bar
+        // the way its switch does, to watch the dot follow the icon.
+        if ([contents hasPrefix:@"unreadbadges "]) {
+            NSArray<NSString *> *parts = [[[contents substringFromIndex:13]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                componentsSeparatedByString:@" "];
+            NSString *which = parts.firstObject ?: @"";
+            BOOL on = parts.count > 1 && [parts[1] isEqualToString:@"on"];
+            if ([which isEqualToString:@"tab"]) ApolloUnreadBadgesSetCompactTabBar(on);
+            else if ([which isEqualToString:@"inbox"]) ApolloUnreadBadgesSetCompactInbox(on);
+            else if ([which isEqualToString:@"theme"]) ApolloUnreadBadgesSetThemeColor(on);
+            else if ([which isEqualToString:@"icononly"]) ApolloSetHideTabBarTitlesEnabled(on);
+            return;
+        }
+        if ([contents hasPrefix:@"chatbadge "]) {
+            NSArray<NSString *> *parts = [[[contents substringFromIndex:10]
+                stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+                componentsSeparatedByString:@" "];
+            NSInteger unread = MAX(0, parts.firstObject.integerValue);
+            NSInteger requests = parts.count > 1 ? MAX(0, parts[1].integerValue) : 0;
+            NSString *username = ApolloActiveWebSessionUsername().lowercaseString ?: @"";
+            ApolloModernChatPublishPolledStatus(@{ @"username": username,
+                                                   @"unreadCount": @(unread),
+                                                   @"requestsCount": @(requests) });
+            ApolloLog(@"[SimDebugTap] chatbadge unread=%ld requests=%ld for u/%@",
+                      (long)unread, (long)requests, username);
             return;
         }
         // Exercise the real native badge setter without creating messages or
@@ -3222,6 +3843,7 @@ static void ApolloSimDebugTapNotification(CFNotificationCenterRef center, void *
 
 %ctor {
     %init(ApolloSimNavChurn);
+    %init(ApolloSimShortPane);
     ApolloSimInstallLowPowerModeOverride();
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), NULL,
         ApolloSimDebugTapNotification, (__bridge CFStringRef)ApolloSimTapNotify(), NULL,

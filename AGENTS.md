@@ -4,6 +4,21 @@
 
 Apollo-Reborn is an iOS tweak for the Apollo for Reddit app that adds in-app configurable API keys and several bug fixes/improvements. Built using the Theos framework, it hooks into Apollo's runtime to provide custom API credential management, sideload fixes, and media handling improvements.
 
+## Opening Pull Requests
+
+Only relevant when you're asked to draft or open a PR; nothing here applies while coding.
+
+First, check whether the person you're working for maintains this repo:
+`gh api repos/Apollo-Reborn/Apollo-Reborn --jq .permissions.push` (`true` = maintainer). If `gh` isn't signed in, ask them.
+
+**Maintainers:** write the PR as usual; the rules bot skips them.
+
+**Everyone else:** a bot checks the PR against [CONTRIBUTING.md#pull-request-rules](CONTRIBUTING.md#pull-request-rules) and closes it if anything is missing. Fill in `.github/pull_request_template.md` and:
+- Tick a checklist box only if it's true. Don't tick "a person tried it" or "ran it in the app" for the person. If they can't try it on the device it affects, tick "Needs a device tester" and write `N/A: <why>` under Before and After.
+- Before writing a bug fix, reproduce the bug on current `main`. If you can't, say so and stop; don't open a PR built on a guess.
+- Over 500 changed lines (not counting `tests/` and docs) needs a maintainer's agreement; the PR stays open with `needs-size-ok` until then. If the change is heading that way, tell the person before building more, and suggest splitting it or opening it early as a draft that says why it needs to be this size.
+- At most 3 open PRs per person, drafts included. Check with `gh pr list -R Apollo-Reborn/Apollo-Reborn --author @me` before opening another.
+
 ## Build & Development Commands
 
 ```bash
@@ -126,7 +141,7 @@ screens. See `docs/settings-form-refactor-plan.md`.
 | `src/settings/CustomAPIViewController.{h,m}` | Root "Apollo Reborn" settings screen (API keys, General, Media, Subreddits, About, ...) — a form subclass |
 | `src/settings/ApolloBackupRestore.{h,m}` | Backup/restore engine (zip build, plist replay, Valet keychain capture/replay); the VC keeps only the UI |
 | `src/settings/ApolloContributors.{h,m}` + `ApolloThanksTo`/`ApolloBuyUsACoffee` VCs | contributors.json fetch/parse + the two About screens (dynamic lists, hand-rolled) |
-| `src/settings/ApolloSettingsGeneralTable.{h,xm}` | Single owner of Apollo's NATIVE Settings > General table geometry (row hide/inject registry + NSProxy remapper) — for the table we don't own |
+| `src/settings/ApolloSettingsGeneralTable.{h,xm}` | Single owner of Apollo's NATIVE Settings > General table geometry, and of its Mark Read / Hiding Posts sub-screen (row hide/inject registry + NSProxy remapper) — for the tables we don't own |
 | `src/settings/SavedCategoriesViewController.{h,m}` | Saved post categories CRUD (add/rename/delete, stored in group NSUserDefaults; not a form — dynamic list) |
 | `src/settings/ApolloActionMenuSettingsViewController.{h,m}` + `src/ApolloActionMenuLayout.{h,m}` | Interface → Action Menus: per-menu (feed / post / post-in-comments / comment) ••• item order + hidden set, with a pinned live mock of the menu. The model (contexts, item catalogue keyed by Apollo's Action kinds, saved layouts) uses Foundation and UIKit; `ApolloActionMenu.xm` applies it by permuting the sheet's Swift `actions` buffer in place and filtering/ranking the registered specs |
 
@@ -168,6 +183,7 @@ Testing: with FLEX debugging enabled, Settings → Privacy → Crash Reports gai
 | `modules/ZipArchive/` | SSZipArchive for settings backup/restore zip export |
 | `modules/KSCrash/` | KSCrash 2.5.1 (git submodule, pinned) — recording modules only; see Crash Reporting section |
 | `modules/FLEXing/` | FLEX debugging tools (git submodule) |
+| `modules/Houston/` | Houston: legacy Reddit API → GraphQL translation library used by `src/ApolloHouston.xm` (git submodule; Swift sources compile into the tweak, `HOUSTON_DIR` overrides the checkout) |
 
 ### Reference & Build
 
@@ -186,6 +202,7 @@ Testing: with FLEX debugging enabled, Settings → Privacy → Crash Reports gai
 - Keep related hooks grouped together
 - **`%orig` passes original arguments**: `%orig;` always calls the original method with the original captured arguments, even if you've reassigned the local parameter variables. To pass modified values, use explicit arguments: `%orig(arg1, modifiedArg2, arg3)`. This matters when normalizing URLs in blocks/callbacks — the ignoreHandler must use `%orig(textNode, attr, val, point, range)` not bare `%orig;` if `val` was modified.
 - **`MSHookIvar` is an inline C++ template, not a Logos directive**: it works anywhere in an `.xm` file (Logos output is Objective-C++), including static helpers — but not in plain `.m` files (no templates in Objective-C). It returns a typed lvalue reference into the ivar slot and dereferences NULL (crashes) if the ivar is missing. For by-name reads that must tolerate a renamed/missing ivar, or that live in `.m` files, use the `src/ApolloSwiftRuntime.h` helpers instead: `ApolloObjectIvar` (ObjC object ivars via `object_getIvar`, honors `__weak`), `ApolloReadObjectIvar` (raw pointer load), `ApolloReadBoolIvar` / `ApolloReadSwiftStringIvar` / `ApolloReadSwiftWeakObjectIvar` (Swift value and weak storage), and `ApolloIvarOffset` for anything else. Ivar names must be non-NULL C strings (enforced with `nonnull`). Swift stored properties carry an EMPTY ObjC type encoding, so don't gate Swift ivar reads on `ivar_getTypeEncoding`.
+- **In sim builds, a subclass hook freezes an inherited method**: Logos' internal generator adds a hook for a method the class only inherits to the subclass, with the superclass's implementation as it stood then, so superclass hooks installed later (Makefile order) never run for that subclass. `ApolloDuoRail.xm` hooks `ApolloTabBarController`'s `viewDidLayoutSubviews` and `viewWillTransitionToSize:withTransitionCoordinator:`; put shared work for those in that subclass hook.
 - **Avoid layout-driving writes inside `layoutSubviews` hooks**: Writing `frame`, `bounds`, `layoutMargins`, `separatorInset`, stack spacing, or other Auto Layout inputs from `layoutSubviews` can loop during rotation. Do one-shot row/cell prep from non-layout entry points such as `tableView:willDisplayCell:forRowAtIndexPath:` and clear flags in `prepareForReuse`.
 - **Hooked `self` is `__unsafe_unretained`**: under ARC, Logos declares a `%hook` method's `self` as `T *const __unsafe_unretained`, so a block queued from a hook (`dispatch_async`/`dispatch_after`, completion handlers) must capture a strong local or a `__weak` ref, never bare `self`. `__typeof__(self)` carries the same qualifier, so the strong half of a weak/strong pair needs an explicit `__strong` (`__strong __typeof__(self) strongSelf = weakSelf;`) or a concrete type (`UIViewController *strongSelf = weakSelf;`); without it the local is a nil check that owns nothing. Tweak-owned `@implementation` methods are unaffected (their `self` is strong).
 

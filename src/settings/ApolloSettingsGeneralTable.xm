@@ -51,13 +51,36 @@
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#include <string.h>
 
 #import "ApolloCommon.h"
 #import "ApolloSettingsGeneralTable.h"
+#import "ApolloSpelling.h"
 #import "ApolloSettingsTableViewController.h"
 
 @interface SettingsGeneralViewController : UIViewController
 @end
+
+// General > Mark Read / Hiding Posts (a direct Eureka FormViewController
+// subclass; viewDidLoad = FUN_100178a60 in Ghidra). Its hidden conditions make
+// the form dynamic, so it only gets an APPENDED row or section — see the header.
+@interface SettingsMarkReadHidingPostsViewController : UIViewController
+@end
+
+static Class ApolloGTMarkReadScreenClass(void) {
+    static Class cls;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cls = objc_getClass("_TtC6Apollo41SettingsMarkReadHidingPostsViewController");
+    });
+    return cls;
+}
+
+static ApolloNativeSettingsScreen ApolloGTScreenForVC(UIViewController *vc) {
+    Class markRead = ApolloGTMarkReadScreenClass();
+    return (markRead && [vc isKindOfClass:markRead]) ? ApolloNativeSettingsScreenMarkReadHidingPosts
+                                                     : ApolloNativeSettingsScreenGeneral;
+}
 
 // MARK: - registry (filled from feature %ctors, read at screen load)
 
@@ -76,6 +99,7 @@ static NSMutableArray<BOOL (^)(UITableViewCell *)> *sGTHideMatchers;
 static NSMutableArray<ApolloGTInjection *> *sGTInjections;
 
 @interface ApolloGTNativeRowConfiguration : NSObject
+@property (nonatomic) ApolloNativeSettingsScreen screen;
 @property (nonatomic, copy) NSString *title;
 @property (nonatomic, copy) void (^configure)(UIViewController *vc, UITableViewCell *cell);
 @end
@@ -83,6 +107,43 @@ static NSMutableArray<ApolloGTInjection *> *sGTInjections;
 @end
 
 static NSMutableArray<ApolloGTNativeRowConfiguration *> *sGTNativeRowConfigurations;
+
+// A row appended after the last native row of a section (dynamic screens only).
+@interface ApolloGTAppendedRow : NSObject
+@property (nonatomic) ApolloNativeSettingsScreen screen;
+@property (nonatomic, copy) NSString *sectionTitle;
+@property (nonatomic, copy) BOOL (^visible)(void);
+@property (nonatomic, copy) ApolloGTRowFactory factory;
+@end
+@implementation ApolloGTAppendedRow
+@end
+
+static NSMutableArray<ApolloGTAppendedRow *> *sGTAppendedRows;
+
+// A section appended after the last native section (dynamic screens only).
+@interface ApolloGTAppendedSection : NSObject
+@property (nonatomic) ApolloNativeSettingsScreen screen;
+@property (nonatomic, copy) NSString *header;
+@property (nonatomic, copy) NSString *footer;
+@property (nonatomic, copy) BOOL (^visible)(void);
+@property (nonatomic, copy) NSInteger (^rowCount)(void);
+@property (nonatomic, copy) UITableViewCell *(^factory)(UIViewController *vc, NSInteger row, UITableViewCell *donor);
+@property (nonatomic, copy) void (^onSelect)(UIViewController *vc, NSInteger row);
+@end
+@implementation ApolloGTAppendedSection
+@end
+
+static NSMutableArray<ApolloGTAppendedSection *> *sGTAppendedSections;
+
+// The row count the table should show now: 0 while hidden.
+static NSInteger ApolloGTAppendedSectionWantedRows(ApolloGTAppendedSection *section) {
+    if (section.visible && !section.visible()) return 0;
+    return MAX((NSInteger)0, section.rowCount());
+}
+
+static BOOL ApolloGTAppendedRowWantsVisible(ApolloGTAppendedRow *row) {
+    return row.visible ? row.visible() : YES;
+}
 
 void ApolloGeneralTableHideRows(BOOL (^cellMatcher)(UITableViewCell *cell)) {
     if (!cellMatcher) return;
@@ -113,8 +174,52 @@ void ApolloGeneralTableInjectSelectableRow(NSString *anchorTitle,
 void ApolloGeneralTableConfigureNativeRow(NSString *title,
                                           void (^configure)(UIViewController *vc,
                                                             UITableViewCell *cell)) {
+    ApolloNativeSettingsConfigureNativeRow(ApolloNativeSettingsScreenGeneral, title, configure);
+}
+
+void ApolloNativeSettingsAppendRow(ApolloNativeSettingsScreen screen,
+                                   NSString *sectionTitle,
+                                   BOOL (^visible)(void),
+                                   ApolloGTRowFactory factory) {
+    // General keeps its static splice map; appending is for the dynamic screens.
+    if (screen == ApolloNativeSettingsScreenGeneral || !sectionTitle || !factory) return;
+    ApolloGTAppendedRow *row = [ApolloGTAppendedRow new];
+    row.screen = screen;
+    row.sectionTitle = sectionTitle;
+    row.visible = visible;
+    row.factory = factory;
+    if (!sGTAppendedRows) sGTAppendedRows = [NSMutableArray array];
+    [sGTAppendedRows addObject:row];
+}
+
+void ApolloNativeSettingsAppendSection(ApolloNativeSettingsScreen screen,
+                                       NSString *header,
+                                       NSString *footer,
+                                       BOOL (^visible)(void),
+                                       NSInteger (^rowCount)(void),
+                                       UITableViewCell *(^factory)(UIViewController *vc, NSInteger row,
+                                                                   UITableViewCell *donor),
+                                       void (^onSelect)(UIViewController *vc, NSInteger row)) {
+    if (screen == ApolloNativeSettingsScreenGeneral || !rowCount || !factory) return;
+    ApolloGTAppendedSection *section = [ApolloGTAppendedSection new];
+    section.screen = screen;
+    section.header = header;
+    section.footer = footer;
+    section.visible = visible;
+    section.rowCount = rowCount;
+    section.factory = factory;
+    section.onSelect = onSelect;
+    if (!sGTAppendedSections) sGTAppendedSections = [NSMutableArray array];
+    [sGTAppendedSections addObject:section];
+}
+
+void ApolloNativeSettingsConfigureNativeRow(ApolloNativeSettingsScreen screen,
+                                            NSString *title,
+                                            void (^configure)(UIViewController *vc,
+                                                              UITableViewCell *cell)) {
     if (!title || !configure) return;
     ApolloGTNativeRowConfiguration *configuration = [ApolloGTNativeRowConfiguration new];
+    configuration.screen = screen;
     configuration.title = title;
     configuration.configure = configure;
     if (!sGTNativeRowConfigurations) sGTNativeRowConfigurations = [NSMutableArray array];
@@ -126,7 +231,9 @@ void ApolloGeneralTableConfigureNativeRow(NSString *title,
 static BOOL ApolloGTStringMatchesTitle(NSString *text, NSString *title) {
     if (![text isKindOfClass:[NSString class]]) return NO;
     NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
-    return [trimmed isEqualToString:title];
+    return [trimmed isEqualToString:title] ||
+        // Labels show British spelling when that style is picked; titles are written American.
+        [trimmed isEqualToString:ApolloSpellingApply(title)];
 }
 
 static BOOL ApolloGTLabelTreeHasTitle(UIView *view, NSString *title, int depth) {
@@ -148,8 +255,10 @@ BOOL ApolloGeneralTableCellHasTitle(UITableViewCell *cell, NSString *title) {
 }
 
 static void ApolloGTApplyNativeRowConfigurations(UIViewController *vc, UITableViewCell *cell) {
-    if (!vc || !cell) return;
+    if (!vc || !cell || sGTNativeRowConfigurations.count == 0) return;
+    ApolloNativeSettingsScreen screen = ApolloGTScreenForVC(vc);
     for (ApolloGTNativeRowConfiguration *configuration in sGTNativeRowConfigurations) {
+        if (configuration.screen != screen) continue;
         if (ApolloGeneralTableCellHasTitle(cell, configuration.title)) {
             configuration.configure(vc, cell);
         }
@@ -162,6 +271,19 @@ static void ApolloGTApplyNativeRowConfigurations(UIViewController *vc, UITableVi
 @interface ApolloGTMapState : NSObject
 @property (nonatomic, strong) NSDictionary<NSNumber *, NSArray<NSNumber *> *> *displayRowsBySection;
 @property (nonatomic, strong) NSDictionary<NSNumber *, NSIndexPath *> *anchorsByInjection;
+// Append mode (dynamic screens): no display map at all; native index paths pass
+// through unchanged and the one extra slot is row == the section's CURRENT native
+// row count, asked from the VC at call time, so Eureka's own hides/shows never
+// leave it stale. appendedVisible only changes inside our own table update.
+@property (nonatomic, strong) ApolloGTAppendedRow *appended;
+@property (nonatomic) NSInteger appendedSection;
+@property (nonatomic) BOOL appendedVisible;
+// The appended section always sits after the CURRENT native section count, so
+// Eureka's own section hides/shows never shift it into native space.
+// appendedSectionRows (0 = section not shown) only changes inside our own table
+// update, so UIKit's cached count never disagrees with it.
+@property (nonatomic, strong) ApolloGTAppendedSection *appendedSectionSpec;
+@property (nonatomic) NSInteger appendedSectionRows;
 @end
 @implementation ApolloGTMapState
 @end
@@ -202,6 +324,18 @@ static NSIndexPath *ApolloGTNativeToDisplay(ApolloGTMapState *map, NSIndexPath *
 
 // MARK: - the delegate/dataSource proxy
 
+// Delegate/dataSource selectors whose last argument is a section index.
+static BOOL ApolloGTSelectorTakesSection(SEL sel) {
+    const char *name = sel_getName(sel);
+    size_t len = strlen(name);
+    static const char *const suffixes[] = { "InSection:", "forSection:" };
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); i++) {
+        size_t n = strlen(suffixes[i]);
+        if (len >= n && strcmp(name + len - n, suffixes[i]) == 0) return YES;
+    }
+    return NO;
+}
+
 static void ApolloGTZeroReturn(NSInvocation *inv) {
     NSUInteger len = inv.methodSignature.methodReturnLength;
     if (len == 0) return;
@@ -217,6 +351,9 @@ static void ApolloGTZeroReturn(NSInvocation *inv) {
 + (instancetype)proxyForVC:(UIViewController *)vc tableView:(UITableView *)tv map:(ApolloGTMapState *)map;
 - (void)reassertOnTable;
 - (ApolloGTMapState *)gtMap;
+- (UITableView *)gtTableView;
+- (NSInteger)nativeRowCountInSection:(NSInteger)section vc:(UIViewController *)vc;
+- (NSInteger)nativeSectionCountForVC:(UIViewController *)vc;
 @end
 
 @implementation ApolloGTProxy
@@ -231,6 +368,223 @@ static void ApolloGTZeroReturn(NSInvocation *inv) {
 
 - (ApolloGTMapState *)gtMap {
     return _map;
+}
+
+- (UITableView *)gtTableView {
+    return _tableView;
+}
+
+// MARK: append mode
+
+- (NSInteger)nativeRowCountInSection:(NSInteger)section vc:(UIViewController *)vc {
+    UITableView *tv = _tableView;
+    if (!tv) return 0;
+    return ((NSInteger (*)(id, SEL, UITableView *, NSInteger))objc_msgSend)(
+        vc, @selector(tableView:numberOfRowsInSection:), tv, section);
+}
+
+// The appended slot never reaches Eureka (same policy as handleInjectedSlot:):
+// the factory builds the cell with the section's first native cell as donor,
+// height borrows that row's answer, selection is swallowed, anything else is a
+// zeroed return. A path at or past the native count is only ever ours — UIKit
+// can still name a just-deleted row's old path mid-update, and Eureka indexes
+// with no bounds guard, so such a path must not be forwarded either.
+- (void)handleAppendedSlot:(NSInvocation *)inv vc:(UIViewController *)vc displayPath:(NSIndexPath *)displayPath {
+    SEL sel = inv.selector;
+    NSInteger section = _map.appendedSection;
+    BOOL hasDonor = [self nativeRowCountInSection:section vc:vc] > 0;
+    NSIndexPath *donorPath = [NSIndexPath indexPathForRow:0 inSection:section];
+
+    if (sel == @selector(tableView:cellForRowAtIndexPath:)) {
+        UITableView *tv = _tableView;
+        UITableViewCell *donor = nil;
+        if (hasDonor && tv) {
+            donor = ((UITableViewCell *(*)(id, SEL, UITableView *, NSIndexPath *))objc_msgSend)(
+                vc, @selector(tableView:cellForRowAtIndexPath:), tv, donorPath);
+        }
+        UITableViewCell *cell = _map.appended.factory ? _map.appended.factory(vc, donor) : nil;
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        CFAutorelease(CFBridgingRetain(cell));   // setReturnValue: does not retain
+        [inv setReturnValue:&cell];
+        return;
+    }
+    if (hasDonor && (sel == @selector(tableView:heightForRowAtIndexPath:) ||
+                     sel == @selector(tableView:estimatedHeightForRowAtIndexPath:))) {
+        [inv setArgument:&donorPath atIndex:3];
+        [inv invokeWithTarget:vc];
+        return;
+    }
+    if (sel == @selector(tableView:didSelectRowAtIndexPath:)) {
+        [_tableView deselectRowAtIndexPath:displayPath animated:YES];
+        return;
+    }
+    ApolloGTZeroReturn(inv);   // willSelect -> nil (the switch is the control), etc.
+}
+
+- (NSInteger)nativeSectionCountForVC:(UIViewController *)vc {
+    UITableView *tv = _tableView;
+    if (!tv) return 0;
+    return ((NSInteger (*)(id, SEL, UITableView *))objc_msgSend)(vc, @selector(numberOfSectionsInTableView:), tv);
+}
+
+- (BOOL)appendedSectionRowIsTappable:(NSIndexPath *)path {
+    return _map.appendedSectionSpec.onSelect &&
+        [_tableView cellForRowAtIndexPath:path].selectionStyle != UITableViewCellSelectionStyleNone;
+}
+
+// A row of the appended section: built by its factory with the screen's first
+// native cell as donor, never forwarded to Eureka (it has no such section).
+- (void)handleAppendedSectionRow:(NSInteger)row invocation:(NSInvocation *)inv vc:(UIViewController *)vc
+                            path:(NSIndexPath *)path {
+    SEL sel = inv.selector;
+    ApolloGTAppendedSection *spec = _map.appendedSectionSpec;
+    BOOL hasDonor = [self nativeSectionCountForVC:vc] > 0 && [self nativeRowCountInSection:0 vc:vc] > 0;
+    NSIndexPath *donorPath = [NSIndexPath indexPathForRow:0 inSection:0];
+
+    if (sel == @selector(tableView:cellForRowAtIndexPath:)) {
+        UITableView *tv = _tableView;
+        UITableViewCell *donor = nil;
+        if (hasDonor && tv) {
+            donor = ((UITableViewCell *(*)(id, SEL, UITableView *, NSIndexPath *))objc_msgSend)(
+                vc, @selector(tableView:cellForRowAtIndexPath:), tv, donorPath);
+        }
+        UITableViewCell *cell = spec.factory(vc, row, donor);
+        if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        CFAutorelease(CFBridgingRetain(cell));   // setReturnValue: does not retain
+        [inv setReturnValue:&cell];
+        return;
+    }
+    if (hasDonor && (sel == @selector(tableView:heightForRowAtIndexPath:) ||
+                     sel == @selector(tableView:estimatedHeightForRowAtIndexPath:))) {
+        [inv setArgument:&donorPath atIndex:3];
+        [inv invokeWithTarget:vc];
+        return;
+    }
+    // Tappable = the factory's cell keeps a selection style (the Reset row);
+    // switch rows set None and stay inert. Asked only on a touch: UIKit faults a
+    // cell lookup made while it updates its visible cells.
+    if (sel == @selector(tableView:shouldHighlightRowAtIndexPath:)) {
+        BOOL tappable = [self appendedSectionRowIsTappable:path];
+        [inv setReturnValue:&tappable];
+        return;
+    }
+    if (sel == @selector(tableView:willSelectRowAtIndexPath:)) {
+        id ret = [self appendedSectionRowIsTappable:path] ? path : nil;
+        if (ret) CFAutorelease(CFBridgingRetain(ret));
+        [inv setReturnValue:&ret];
+        return;
+    }
+    if (sel == @selector(tableView:didSelectRowAtIndexPath:)) {
+        [_tableView deselectRowAtIndexPath:path animated:YES];
+        if (spec.onSelect) spec.onSelect(vc, row);
+        return;
+    }
+    ApolloGTZeroReturn(inv);
+}
+
+// Handles every call that names the appended section (section index at or past
+// the native count, also right after a delete, when UIKit can still name it).
+// Returns NO for native calls.
+- (BOOL)forwardAppendedSection:(NSInvocation *)inv vc:(UIViewController *)vc {
+    SEL sel = inv.selector;
+    NSInteger native = [self nativeSectionCountForVC:vc];
+
+    if (sel == @selector(numberOfSectionsInTableView:)) {
+        NSInteger n = native + (_map.appendedSectionRows > 0 ? 1 : 0);
+        [inv setReturnValue:&n];
+        return YES;
+    }
+
+    NSMethodSignature *sig = inv.methodSignature;
+    NSUInteger nargs = sig.numberOfArguments;
+    if (ApolloGTSelectorTakesSection(sel) && nargs > 2 &&
+        strcmp([sig getArgumentTypeAtIndex:nargs - 1], @encode(NSInteger)) == 0) {
+        NSInteger section = 0;
+        [inv getArgument:&section atIndex:nargs - 1];
+        if (section < native) return NO;
+        ApolloGTAppendedSection *spec = _map.appendedSectionSpec;
+        if (sel == @selector(tableView:numberOfRowsInSection:)) {
+            NSInteger n = _map.appendedSectionRows;
+            [inv setReturnValue:&n];
+        } else if (sel == @selector(tableView:titleForHeaderInSection:) ||
+                   sel == @selector(tableView:titleForFooterInSection:)) {
+            NSString *title = (sel == @selector(tableView:titleForHeaderInSection:)) ? spec.header : spec.footer;
+            [inv setReturnValue:&title];   // owned by the registered spec
+        } else if (sel == @selector(tableView:heightForHeaderInSection:) ||
+                   sel == @selector(tableView:heightForFooterInSection:) ||
+                   sel == @selector(tableView:estimatedHeightForHeaderInSection:) ||
+                   sel == @selector(tableView:estimatedHeightForFooterInSection:)) {
+            CGFloat height = UITableViewAutomaticDimension;
+            [inv setReturnValue:&height];
+        } else if ((sel == @selector(tableView:willDisplayHeaderView:forSection:) ||
+                    sel == @selector(tableView:willDisplayFooterView:forSection:)) && native > 0) {
+            // Style it like the last native section.
+            NSInteger last = native - 1;
+            [inv setArgument:&last atIndex:nargs - 1];
+            [inv invokeWithTarget:vc];
+            if (sel == @selector(tableView:willDisplayHeaderView:forSection:)) {
+                __unsafe_unretained UIView *header = nil;
+                [inv getArgument:&header atIndex:3];
+                ApolloSettingsApplySectionHeaderTypography(header);
+            }
+        } else {
+            ApolloGTZeroReturn(inv);   // viewForHeader/Footer: nil, so UIKit uses the titles
+        }
+        return YES;
+    }
+
+    for (NSUInteger i = 2; i < nargs; i++) {
+        if ([sig getArgumentTypeAtIndex:i][0] != '@') continue;
+        __unsafe_unretained id arg = nil;
+        [inv getArgument:&arg atIndex:i];
+        if ([arg isKindOfClass:[NSIndexPath class]] && ((NSIndexPath *)arg).section >= native) {
+            [self handleAppendedSectionRow:((NSIndexPath *)arg).row invocation:inv vc:vc path:(NSIndexPath *)arg];
+            return YES;
+        }
+    }
+    return NO;
+}
+
+- (void)forwardAppendMode:(NSInvocation *)inv vc:(UIViewController *)vc {
+    SEL sel = inv.selector;
+    NSInteger section = _map.appendedSection;
+
+    if (sel == @selector(tableView:numberOfRowsInSection:)) {
+        [inv invokeWithTarget:vc];
+        NSInteger asked = 0;
+        [inv getArgument:&asked atIndex:3];
+        if (_map.appendedVisible && asked == section) {
+            NSInteger n = 0;
+            [inv getReturnValue:&n];
+            n += 1;
+            [inv setReturnValue:&n];
+        }
+        return;
+    }
+
+    // Visibility only decides the row COUNT above. Paths at or past the native
+    // count are intercepted whether the row is shown or not: deleting the row
+    // flips appendedVisible to NO inside the update, and UIKit can still name the
+    // outgoing path (row == native count) afterwards, which Eureka has no row for.
+    NSMethodSignature *sig = inv.methodSignature;
+    for (NSUInteger i = 2; i < sig.numberOfArguments; i++) {
+        if ([sig getArgumentTypeAtIndex:i][0] != '@') continue;
+        __unsafe_unretained id arg = nil;
+        [inv getArgument:&arg atIndex:i];
+        if (![arg isKindOfClass:[NSIndexPath class]]) continue;
+        NSIndexPath *path = (NSIndexPath *)arg;
+        if (path.section == section && path.row >= [self nativeRowCountInSection:section vc:vc]) {
+            [self handleAppendedSlot:inv vc:vc displayPath:path];
+            return;
+        }
+    }
+
+    [inv invokeWithTarget:vc];
+    if (sel == @selector(tableView:cellForRowAtIndexPath:)) {
+        __unsafe_unretained UITableViewCell *cell = nil;
+        [inv getReturnValue:&cell];
+        ApolloGTApplyNativeRowConfigurations(vc, cell);
+    }
 }
 
 - (void)reassertOnTable {
@@ -330,11 +684,18 @@ static void ApolloGTZeroReturn(NSInvocation *inv) {
     }
     SEL sel = inv.selector;
 
+    if (_map.appendedSectionSpec && [self forwardAppendedSection:inv vc:vc]) return;
+
     if (sel == @selector(tableView:willDisplayHeaderView:forSection:)) {
         [inv invokeWithTarget:vc];
         __unsafe_unretained UIView *header = nil;
         [inv getArgument:&header atIndex:3];
         ApolloSettingsApplySectionHeaderTypography(header);
+        return;
+    }
+
+    if (_map.appended || _map.appendedSectionSpec) {   // dynamic screen: identity paths + appended slots
+        [self forwardAppendMode:inv vc:vc];
         return;
     }
 
@@ -590,6 +951,139 @@ static void ApolloGTScanAndInstall(UIViewController *vc) {
     [tv reloadData];
 }
 
+// MARK: - append mode: scan + install, refresh
+
+// Builds every native cell once (Eureka caches them per row anyway) to run the
+// screen's configurators and find the section holding the appended row's
+// section title, then installs the proxy in append mode. Rows Eureka has hidden
+// at load (e.g. Disable Marking Posts Read on) aren't in the table, so the title
+// should be one that is never hidden.
+static void ApolloGTScanAndInstallAppended(UIViewController *vc, ApolloNativeSettingsScreen screen,
+                                           const char *screenTag) {
+    if (objc_getAssociatedObject(vc, kApolloGTProxyKey)) return;
+    ApolloGTAppendedRow *appended = nil;
+    for (ApolloGTAppendedRow *row in sGTAppendedRows) {
+        if (row.screen == screen) { appended = row; break; }
+    }
+    ApolloGTAppendedSection *appendedSectionSpec = nil;
+    for (ApolloGTAppendedSection *section in sGTAppendedSections) {
+        if (section.screen == screen) { appendedSectionSpec = section; break; }
+    }
+    BOOL hasConfigurations = NO;
+    for (ApolloGTNativeRowConfiguration *configuration in sGTNativeRowConfigurations) {
+        if (configuration.screen == screen) { hasConfigurations = YES; break; }
+    }
+    if (!appended && !appendedSectionSpec && !hasConfigurations) return;
+    UITableView *tv = ApolloGTFindTable(vc);
+    if (!tv) {
+        ApolloLog(@"[GeneralTable] %s: no table view found; leaving the screen native", screenTag);
+        return;
+    }
+
+    NSInteger appendedSection = -1;
+    id<UITableViewDataSource> ds = (id<UITableViewDataSource>)vc;
+    @try {
+        @autoreleasepool {
+            NSInteger sections = [ds numberOfSectionsInTableView:tv];
+            for (NSInteger s = 0; s < sections; s++) {
+                NSInteger rowCount = [ds tableView:tv numberOfRowsInSection:s];
+                for (NSInteger r = 0; r < rowCount; r++) {
+                    UITableViewCell *cell = [ds tableView:tv
+                                    cellForRowAtIndexPath:[NSIndexPath indexPathForRow:r inSection:s]];
+                    ApolloGTApplyNativeRowConfigurations(vc, cell);
+                    if (appendedSection < 0 && appended &&
+                        ApolloGeneralTableCellHasTitle(cell, appended.sectionTitle)) {
+                        appendedSection = s;
+                    }
+                }
+            }
+        }
+    } @catch (NSException *e) {
+        ApolloLog(@"[GeneralTable] %s: scan threw (%@); leaving the screen native", screenTag, e);
+        return;
+    }
+
+    if (appended && appendedSection < 0) {
+        ApolloLog(@"[GeneralTable] %s: no row titled '%@'; nothing appended", screenTag, appended.sectionTitle);
+        appended = nil;
+        if (!appendedSectionSpec && !hasConfigurations) return;
+    }
+
+    ApolloGTMapState *map = [ApolloGTMapState new];
+    map.displayRowsBySection = @{};
+    map.anchorsByInjection = @{};
+    map.appended = appended;
+    map.appendedSection = appendedSection;
+    map.appendedVisible = appended ? ApolloGTAppendedRowWantsVisible(appended) : NO;
+    map.appendedSectionSpec = appendedSectionSpec;
+    map.appendedSectionRows = appendedSectionSpec ? ApolloGTAppendedSectionWantedRows(appendedSectionSpec) : 0;
+    ApolloGTProxy *proxy = [ApolloGTProxy proxyForVC:vc tableView:tv map:map];
+    objc_setAssociatedObject(vc, kApolloGTProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    tv.delegate = (id<UITableViewDelegate>)proxy;
+    tv.dataSource = (id<UITableViewDataSource>)proxy;
+    [tv reloadData];
+    ApolloLog(@"[GeneralTable] %s: proxy installed (appended row %@ in section %ld, appended section %@ with %ld rows)",
+              screenTag, appended ? (map.appendedVisible ? @"shown" : @"hidden") : @"none", (long)appendedSection,
+              appendedSectionSpec ? @"registered" : @"none", (long)map.appendedSectionRows);
+}
+
+void ApolloNativeSettingsRefreshAppendedRow(UIViewController *vc) {
+    if (!vc) return;
+    ApolloGTProxy *proxy = objc_getAssociatedObject(vc, kApolloGTProxyKey);
+    ApolloGTMapState *map = [proxy gtMap];
+    if (!map.appended) return;
+    BOOL want = ApolloGTAppendedRowWantsVisible(map.appended);
+    if (want == map.appendedVisible) return;
+    UITableView *tv = [proxy gtTableView];
+    if (!tv || tv.dataSource != (id)proxy) {
+        map.appendedVisible = want;   // no live table to animate; the next load reads it
+        return;
+    }
+    // Our own update, after the native one has finished: the slot sits at the
+    // section's current native count either way.
+    NSIndexPath *slot = [NSIndexPath indexPathForRow:[proxy nativeRowCountInSection:map.appendedSection vc:vc]
+                                           inSection:map.appendedSection];
+    [tv beginUpdates];
+    map.appendedVisible = want;
+    if (want) [tv insertRowsAtIndexPaths:@[ slot ] withRowAnimation:UITableViewRowAnimationFade];
+    else [tv deleteRowsAtIndexPaths:@[ slot ] withRowAnimation:UITableViewRowAnimationFade];
+    [tv endUpdates];
+    ApolloLog(@"[GeneralTable] appended row %@ at row %ld", want ? @"inserted" : @"deleted", (long)slot.row);
+}
+
+void ApolloNativeSettingsRefreshAppendedSection(UIViewController *vc) {
+    if (!vc) return;
+    ApolloGTProxy *proxy = objc_getAssociatedObject(vc, kApolloGTProxyKey);
+    ApolloGTMapState *map = [proxy gtMap];
+    if (!map.appendedSectionSpec) return;
+    NSInteger want = ApolloGTAppendedSectionWantedRows(map.appendedSectionSpec);
+    NSInteger shown = map.appendedSectionRows;
+    if (want == shown) return;
+    UITableView *tv = [proxy gtTableView];
+    if (!tv || tv.dataSource != (id)proxy) {
+        map.appendedSectionRows = want;   // no live table to animate; the next load reads it
+        return;
+    }
+    NSInteger section = [proxy nativeSectionCountForVC:vc];
+    [tv beginUpdates];
+    map.appendedSectionRows = want;
+    if (shown == 0) {
+        [tv insertSections:[NSIndexSet indexSetWithIndex:section] withRowAnimation:UITableViewRowAnimationFade];
+    } else if (want == 0) {
+        [tv deleteSections:[NSIndexSet indexSetWithIndex:section] withRowAnimation:UITableViewRowAnimationFade];
+    } else {
+        // Only trailing rows come and go (e.g. a Reset row).
+        NSMutableArray<NSIndexPath *> *paths = [NSMutableArray array];
+        for (NSInteger r = MIN(shown, want); r < MAX(shown, want); r++) {
+            [paths addObject:[NSIndexPath indexPathForRow:r inSection:section]];
+        }
+        if (want > shown) [tv insertRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationFade];
+        else [tv deleteRowsAtIndexPaths:paths withRowAnimation:UITableViewRowAnimationFade];
+    }
+    [tv endUpdates];
+    ApolloLog(@"[GeneralTable] appended section rows %ld -> %ld", (long)shown, (long)want);
+}
+
 // MARK: - hooks
 
 %hook SettingsGeneralViewController
@@ -612,6 +1106,40 @@ static void ApolloGTScanAndInstall(UIViewController *vc) {
 
 %end
 
+%group ApolloGTMarkReadScreen
+%hook SettingsMarkReadHidingPostsViewController
+
+- (void)viewDidLoad {
+    %orig;   // Eureka builds the form (hidden conditions applied) and claims the table here
+    ApolloGTScanAndInstallAppended(self, ApolloNativeSettingsScreenMarkReadHidingPosts, "MarkReadHidingPosts");
+}
+
+// Choices or the account can change while the screen is covered (another tab).
+// After the transition, not in viewWillAppear: (src/settings/README.md: an
+// update there can move the list through UIKit's scroll restore).
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    ApolloNativeSettingsRefreshAppendedSection(self);
+}
+
+// Not implemented by this subclass, so this is added as an override whose %orig
+// is the inherited implementation. Same defensive re-assert as General's.
+- (void)viewDidLayoutSubviews {
+    %orig;
+    ApolloGTProxy *proxy = objc_getAssociatedObject(self, kApolloGTProxyKey);
+    [proxy reassertOnTable];
+}
+
+%end
+%end
+
 %ctor {
     %init(SettingsGeneralViewController = objc_getClass("_TtC6Apollo29SettingsGeneralViewController"));
+    Class markRead = ApolloGTMarkReadScreenClass();
+    if (markRead) {
+        %init(ApolloGTMarkReadScreen, SettingsMarkReadHidingPostsViewController = markRead);
+    } else {
+        // Tripwire: a renamed class leaves Mark Read / Hiding Posts native (fail-soft).
+        ApolloLog(@"[GeneralTable] Mark Read / Hiding Posts hooks NOT installed (class missing)");
+    }
 }

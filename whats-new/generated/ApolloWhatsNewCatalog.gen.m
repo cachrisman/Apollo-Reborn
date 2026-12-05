@@ -23,6 +23,9 @@ static const ApolloWhatsNewReleaseEntry kWhatsNewReleases[] = {
     { "3.8.5", "What's New in Apollo Reborn" },
     { "3.9.0", "What's New in Apollo Reborn" },
     { "4.0.0", "What's New in Apollo Reborn" },
+    { "4.0.1", "What's New in Apollo Reborn" },
+    { "4.1.0", "What's New in Apollo Reborn" },
+    { "4.2.0", "What's New in Apollo Reborn" },
 };
 
 static const ApolloWhatsNewItemEntry kWhatsNewItems[] = {
@@ -91,6 +94,27 @@ static const ApolloWhatsNewItemEntry kWhatsNewItems[] = {
     { "4.0.0", "magnifyingglass.circle.fill", "Make Search Yours", "Find recently visited subreddits and choose the order and limits of Search's sections." },
     { "4.0.0", "slider.horizontal.3", "Setup Assistant", "Connect or restore an account, choose a starting layout, and review your preferences before applying them." },
     { "4.0.0", "arrow.down.circle.fill", "Downvote by Tapping", "Tap a post or comment score to cycle through upvote, downvote and no vote." },
+    { "4.0.1", "photo.on.rectangle.angled", "Multi-Photo Posts Are Back", "Posts with several photos show their gallery again instead of a reddit.com link with 0 photos." },
+    { "4.0.1", "magnifyingglass.circle.fill", "Search Without an API Key", "API-Key-Free post and subreddit search work again, and All Posts (r/all) loads." },
+    { "4.0.1", "speedometer", "Fewer Rate Limits", "API-Key-Free accounts send fewer Reddit requests from link previews and the Inbox." },
+    { "4.0.1", "house.fill", "Your Start Page Again", "Apollo opens your chosen feed at launch again; Restore Reading Session is now opt-in under Posts & Feeds." },
+    { "4.0.1", "envelope.open.fill", "Straight to the Reply", "Tapping an Inbox reply opens right on the comment, without the jump and glide." },
+    { "4.0.1", "wrench.and.screwdriver.fill", "Fixes Across the App", "A crash on rate-limited posts, grid icons after updates, interactive posts, Duo galleries and iPad Layout." },
+    { "4.1.0", "star.circle.fill", "Pick Your Switcher", "Apollo's classic Favorites popup is back, or choose the Modern search sheet under Display & Navigation." },
+    { "4.1.0", "arrow.down.to.line", "Jump to New Comments", "Set the jump button to step through comments posted since your last visit." },
+    { "4.1.0", "paintbrush.fill", "Tint Your Tab Bar", "Give tab icons, Liquid Glass buttons and unread badges your theme's accent, or shrink badges to a dot." },
+    { "4.1.0", "eye.slash.fill", "Hidden & Deleted, Native", "Hidden and deleted posts and comments now use Apollo's own lists, layouts and menus." },
+    { "4.1.0", "rectangle.split.2x1", "iPhone Duo, Smoother", "Swipes follow your finger, the split's divider drags, and half-folded videos get tabletop controls." },
+    { "4.1.0", "textformat.abc", "American or British Spelling", "Reborn's screens now default to American spelling, with a setting to switch the whole app to British." },
+    { "4.1.0", "wrench.and.screwdriver.fill", "Fixes Across the App", "API-Key-Free feeds and More Replies load again, camera-roll GIFs post animated, and crashes are fixed." },
+    { "4.2.0", "sparkles", "For You on Home", "Pick For You in Home's sort menu to see the posts Reddit picks for you, in Apollo's own cards." },
+    { "4.2.0", "square.and.pencil", "A New Composer", "On Liquid Glass, every formatting option sits in one glass strip, and replies get a cleaner rounded layout." },
+    { "4.2.0", "photo.on.rectangle.angled", "GIF Galleries in the Feed", "Galleries with GIFs swipe and play right in the feed, and tall photos and videos now fill the screen." },
+    { "4.2.0", "network", "API-Key-Free, Steadier", "Try GraphQL (Beta) for subreddits and threads; posts get past captchas, and flair and friends work again." },
+    { "4.2.0", "sidebar.left", "iPhone Duo Feed Sidebar", "Keep your feeds and favorites beside Posts in landscape. Turn it on in Apollo Reborn \342\206\222 iPhone Duo." },
+    { "4.2.0", "hand.raised.fill", "More Private by Default", "Apollo no longer ties your accounts together with a device ID or Reddit's visitor cookies." },
+    { "4.2.0", "list.bullet.indent", "Menus That Nest", "On Liquid Glass, follow-up choices like Top's time ranges open in place instead of a new menu." },
+    { "4.2.0", "wrench.and.screwdriver.fill", "Fixes Across the App", "Reddit videos play again, the iPhone Duo got over a dozen fixes, and launch and image crashes are gone." },
 };
 
 static NSString *S(const char *value) { return [NSString stringWithUTF8String:value]; }

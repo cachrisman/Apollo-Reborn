@@ -18,7 +18,55 @@
 // Set once a rejected-sign-in alert has been shown, so Reddit's own 400
 // authorize page (Old Reddit's names the bad field) doesn't stack a second one.
 @property (nonatomic) BOOL explainedRejectedSignIn;
+// Old Reddit turned this sign-in away (see _noteOldRedditUnavailable:): Reddit
+// limits it to accounts with recent Old Reddit use and is expected to retire
+// it. The iOS < 16 rewrite stops and the flow carries on at www.reddit.com.
+@property (nonatomic) BOOL oldRedditUnavailable;
+// The user chose "Switch to New Reddit" from the options menu.
+@property (nonatomic) BOOL prefersNewReddit;
+// A main-frame load of an old.reddit.com page that hasn't committed yet. A
+// www navigation meanwhile is Old Reddit redirecting there, which another
+// rewrite would only repeat.
+@property (nonatomic) BOOL oldRedditLoadPending;
+// Rewrites the iOS < 16 path made this sign-in.
+@property (nonatomic) NSUInteger oldRedditRewriteCount;
+// HTTP status of the last main-frame response, for the Old Reddit page check.
+@property (nonatomic) NSInteger lastMainFrameStatus;
+// The in-app consent prompt (iOS < 16) was offered, and whether Apollo has
+// already sent an answer with it.
+@property (nonatomic) BOOL offeredInAppConsent;
+@property (nonatomic) BOOL sentInAppConsent;
 @end
+
+// Old Reddit's host, the one place it's named. A method (below) reads it so
+// the simulator probes can point the rewrite at a host that redirects to www.
+static NSString *const kApolloWebAuthOldRedditHost = @"old.reddit.com";
+
+// Most rewrites a sign-in may make before giving up on Old Reddit, in case it
+// keeps redirecting to new URLs rather than the same one.
+static const NSUInteger kApolloWebAuthMaxOldRedditRewrites = 8;
+
+// YES when Reddit's new consent form is on the page.
+static NSString *const kApolloWebAuthHasConsentFormJS =
+    @"!!document.querySelector('form[action*=\"oauth-grant\"]')";
+
+// Answers the consent form the way its Accept / Decline buttons do, without
+// the page's own scripts. Those add the csrf_token field the grant endpoint
+// requires: it has to match the csrf_token cookie, and a submit without it gets
+// HTTP 400 (checked against reddit.com 2026-10-27). Plain ES5 for iOS 14/15
+// WebKit. Returns "submitted", "no-form" or "no-csrf".
+static NSString *ApolloWebAuthConsentSubmitJS(BOOL accept) {
+    return [NSString stringWithFormat:
+        @"(function(){"
+        @"var f=document.querySelector('form[action*=\"oauth-grant\"]');"
+        @"if(!f)return 'no-form';"
+        @"var m=document.cookie.match(/(?:^|;\\s*)csrf_token=([^;]*)/);"
+        @"if(!m)return 'no-csrf';"
+        @"function put(n,v){var i=f.querySelector('input[name=\"'+n+'\"]');"
+        @"if(!i){i=document.createElement('input');i.type='hidden';i.name=n;f.appendChild(i);}i.value=v;}"
+        @"put('csrf_token',decodeURIComponent(m[1]));put('authorize','%@');"
+        @"f.submit();return 'submitted';})()", accept ? @"ALLOW" : @"DENY"];
+}
 
 @implementation ApolloWebAuthViewController
 
@@ -45,18 +93,21 @@
                              target:self
                              action:@selector(_cancelTapped)];
 
-    // Options menu — "Switch to Old Reddit" (rewrite mid-flow to old.reddit.com,
-    // useful on any iOS) and "Manual Sign-In (Reynard)" (external-browser fallback
-    // for devices where neither the modern nor old login page renders, e.g. iOS
-    // 15.3.1). On iOS 15 and earlier we also auto-rewrite to old.reddit below.
+    // Options menu — "Switch to Old Reddit" / "Switch to New Reddit" (rewrite
+    // mid-flow to or from old.reddit.com, useful on any iOS) and "Manual Sign-In
+    // (Reynard)" (external-browser fallback for devices where neither the modern
+    // nor old login page renders, e.g. iOS 15.3.1). On iOS 15 and earlier we
+    // also auto-rewrite to old.reddit below, while Old Reddit still serves it.
     self.navigationItem.rightBarButtonItem = [[UIBarButtonItem alloc]
         initWithImage:[UIImage systemImageNamed:@"ellipsis.circle"]
                  menu:nil];
     [self _rebuildOptionsMenu];
 
-    // iOS 15 and earlier can't render the modern Reddit login page.
-    // Rewrite www.reddit.com → old.reddit.com before the first load.
-    if (![self _isModernRedditSupported]) {
+    // iOS 15 and earlier can't use Reddit's new consent page, so the consent
+    // step goes to Old Reddit's. Rewrite www.reddit.com → old.reddit.com before
+    // the first load (Apollo's authorize URL is on ssl.reddit.com, which
+    // redirects to www, so in practice the mid-flow rewrite below does it).
+    if ([self _usesOldRedditAutomatically]) {
         ApolloLog(@"[WebAuth] iOS < 16 detected — auto-switching to old.reddit.com");
         self.authURL = [self _rewriteToOldReddit:self.authURL];
     }
@@ -91,20 +142,124 @@
     }
 }
 
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (!self.offersSignInAlternatives) return;
+    // Once per sheet: a pushed Manual Sign-In or a popup coming back must not
+    // bring it up again.
+    self.offersSignInAlternatives = NO;
+    // iOS <= 15.3.1 already went straight to Manual Sign-In in viewDidLoad.
+    if (@available(iOS 15.4, *)) {
+        [self _offerSignInAlternatives];
+    }
+}
+
+#pragma mark - Sign-in alternatives
+
+// Shown when the sheet opens from Apollo's "Issue Signing In" button after the
+// person already closed this same sheet (see the SFSafariViewController hook
+// in Tweak.xm), so reopening it silently would look like the button did
+// nothing. Offers Manual Sign-In (otherwise tucked in the ••• menu) next to a
+// plain retry (a fresh page, as the web view's data store starts empty).
+// Manual Sign-In needs the Reynard browser and a userscript, so it's named
+// that way rather than offered as an easy way out. Old Reddit isn't offered:
+// its sign-in step is Reddit's same login page (old.reddit.com/login sends
+// signed-out visitors there), and it only differs at the consent page, where
+// the ••• menu still has it.
+- (void)_offerSignInAlternatives {
+    if (self.finished || self.presentedViewController) return;
+    ApolloLog(@"[WebAuth] Offering sign-in alternatives after \"Issue Signing In\"");
+
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Having Trouble Signing In?"
+                                                                   message:@"Try the Reddit page again. Manual Sign-In uses the Reynard browser and a userscript to get the code."
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *retry = [UIAlertAction actionWithTitle:@"Try Again" style:UIAlertActionStyleDefault
+                                                  handler:^(__unused UIAlertAction *action) {
+        ApolloLog(@"[WebAuth] Sign-in alternatives: trying the Reddit page again");
+    }];
+    [alert addAction:retry];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Manual Sign-In (Reynard)" style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *action) {
+        ApolloLog(@"[WebAuth] Sign-in alternatives: opening Manual Sign-In");
+        [weakSelf _showManualSignIn];
+    }]];
+    alert.preferredAction = retry;
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
 - (BOOL)_isModernRedditSupported {
     if (@available(iOS 16, *)) return YES;
     return NO;
 }
 
+// The iOS < 16 path: every www.reddit.com page goes to Old Reddit's version,
+// until Old Reddit turns the sign-in away or the user picks New Reddit.
+- (BOOL)_usesOldRedditAutomatically {
+    return ![self _isModernRedditSupported] && !self.oldRedditUnavailable && !self.prefersNewReddit;
+}
+
+- (NSString *)_oldRedditHost {
+    return kApolloWebAuthOldRedditHost;
+}
+
+- (BOOL)_isOldRedditURL:(NSURL *)url {
+    return [url.host.lowercaseString isEqualToString:[self _oldRedditHost]];
+}
+
 - (NSURL *)_rewriteToOldReddit:(NSURL *)url {
     NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
     if ([c.host isEqualToString:@"www.reddit.com"] || [c.host isEqualToString:@"reddit.com"]) {
-        c.host = @"old.reddit.com";
+        c.host = [self _oldRedditHost];
     }
     return c.URL ?: url;
 }
 
+- (NSURL *)_rewriteToNewReddit:(NSURL *)url {
+    if (![self _isOldRedditURL:url]) return url;
+    NSURLComponents *c = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
+    c.host = @"www.reddit.com";
+    return c.URL ?: url;
+}
+
+// Old Reddit's sign-in gate, where Reddit sends visitors it won't show Old
+// Reddit to: old.reddit.com/login/?reason=lor2&dest=<the page> (seen
+// 2026-10-27). A signed-out visitor gets it for every old.reddit.com page.
+- (BOOL)_isOldRedditGateURL:(NSURL *)url {
+    return [self _isOldRedditURL:url] && [url.path.lowercaseString hasPrefix:@"/login"];
+}
+
+// The gate's dest, when it's a Reddit page.
+- (NSURL *)_gateDestinationOfURL:(NSURL *)url {
+    for (NSURLQueryItem *item in [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO].queryItems) {
+        if (![item.name isEqualToString:@"dest"] || item.value.length == 0) continue;
+        NSURL *dest = [NSURL URLWithString:item.value];
+        return [dest.scheme.lowercaseString isEqualToString:@"https"] && [self _isRedditHost:dest.host] ? dest : nil;
+    }
+    return nil;
+}
+
+// Records that Old Reddit turned this sign-in away, once: the iOS < 16 rewrite
+// stops, "Switch to Old Reddit" is disabled and alerts stop suggesting it.
+// The caller decides where the web view goes next.
+- (void)_noteOldRedditUnavailable:(NSString *)reason {
+    if (self.oldRedditUnavailable) return;
+    self.oldRedditUnavailable = YES;
+    ApolloLog(@"[WebAuth] Old Reddit %@; continuing this sign-in on www.reddit.com", reason);
+    [self _rebuildOptionsMenu];
+}
+
+// Loads `url` on www.reddit.com. The grant endpoint can't be loaded on its
+// own, so restart from the authorize request if that's where the view is.
+- (void)_loadOnNewReddit:(NSURL *)url {
+    NSURL *base = (url && ![self _isGrantEndpointURL:url]) ? url : self.authURL;
+    NSURL *rewritten = [self _rewriteToNewReddit:base];
+    ApolloLog(@"[WebAuth] Loading on new Reddit: %@", ApolloLogURL(rewritten));
+    [self.webView loadRequest:[NSURLRequest requestWithURL:rewritten]];
+}
+
 - (void)_switchToOldReddit {
+    self.prefersNewReddit = NO;
     // The grant endpoint has no Old Reddit equivalent, so restart from the
     // authorize request if the web view ever ends up sitting on it.
     NSURL *current = self.webView.URL;
@@ -112,23 +267,32 @@
     NSURL *rewritten = [self _rewriteToOldReddit:base];
     ApolloLog(@"[WebAuth] Switching to old Reddit: %@", ApolloLogURL(rewritten));
     [self.webView loadRequest:[NSURLRequest requestWithURL:rewritten]];
-    // didFinishNavigation rebuilds the menu, disabling this action once loaded.
+    // didFinishNavigation rebuilds the menu, offering New Reddit once loaded.
 }
 
-// Rebuilds the right-bar options menu, disabling "Switch to Old Reddit" when the
-// web view is already on old.reddit.com. Keeping it a menu (rather than toggling
-// the bar button's enabled state) means the manual fallback stays reachable.
+- (void)_switchToNewReddit {
+    self.prefersNewReddit = YES;
+    ApolloLog(@"[WebAuth] Switching to new Reddit");
+    [self _loadOnNewReddit:self.webView.URL];
+}
+
+// Rebuilds the right-bar options menu: "Switch to New Reddit" while the web
+// view is on old.reddit.com, otherwise "Switch to Old Reddit" (disabled once
+// Old Reddit turned this sign-in away). Keeping it a menu (rather than
+// toggling the bar button's enabled state) means the manual fallback stays
+// reachable.
 - (void)_rebuildOptionsMenu {
-    BOOL onOldReddit = [self.webView.URL.host isEqualToString:@"old.reddit.com"];
+    BOOL onOldReddit = [self _isOldRedditURL:self.webView.URL];
     __weak typeof(self) weakSelf = self;
 
-    UIAction *oldReddit = [UIAction actionWithTitle:@"Switch to Old Reddit"
-                                              image:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"]
-                                         identifier:nil
-                                            handler:^(__kindof UIAction *action) {
-        [weakSelf _switchToOldReddit];
+    UIAction *switchHost = [UIAction actionWithTitle:(onOldReddit ? @"Switch to New Reddit" : @"Switch to Old Reddit")
+                                               image:[UIImage systemImageNamed:@"arrow.triangle.2.circlepath"]
+                                          identifier:nil
+                                             handler:^(__kindof UIAction *action) {
+        if (onOldReddit) [weakSelf _switchToNewReddit];
+        else [weakSelf _switchToOldReddit];
     }];
-    if (onOldReddit) oldReddit.attributes = UIMenuElementAttributesDisabled;
+    if (!onOldReddit && self.oldRedditUnavailable) switchHost.attributes = UIMenuElementAttributesDisabled;
 
     UIAction *manual = [UIAction actionWithTitle:@"Manual Sign-In (Reynard)"
                                            image:[UIImage systemImageNamed:@"doc.on.clipboard"]
@@ -137,7 +301,7 @@
         [weakSelf _showManualSignIn];
     }];
 
-    UIMenu *menu = [UIMenu menuWithTitle:@"Sign-In Options" children:@[oldReddit, manual]];
+    UIMenu *menu = [UIMenu menuWithTitle:@"Sign-In Options" children:@[switchHost, manual]];
     self.navigationItem.rightBarButtonItem.menu = menu;
 }
 
@@ -264,6 +428,72 @@
     [self presentViewController:alert animated:YES completion:nil];
 }
 
+#pragma mark - In-app consent (iOS < 16)
+
+// Without Old Reddit, iOS 14/15 get Reddit's new consent page, which they
+// can't use (#377). Its form is plain server-rendered HTML, so Apollo can ask
+// natively and send the answer itself (ApolloWebAuthConsentSubmitJS); Reddit
+// then redirects to the callback like a tap on the page would.
+// `afterRejection`: the page's own answer just came back HTTP 400, as it does
+// when the page's scripts didn't add the csrf field.
+- (void)_offerInAppConsentAfterRejection:(BOOL)afterRejection {
+    if (self.finished || self.presentedViewController) return;
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:kApolloWebAuthHasConsentFormJS completionHandler:^(id hasForm, NSError *error) {
+        typeof(self) s = weakSelf;
+        if (!s || s.finished || s.presentedViewController) return;
+        // Signed out, www's authorize page has no form and sends the visitor
+        // on to /login itself; the offer waits for the page that has one.
+        if (error || ![hasForm respondsToSelector:@selector(boolValue)] || ![hasForm boolValue]) {
+            ApolloLog(@"[WebAuth] No consent form on the page, not offering an in-app answer (%@)",
+                      error ? error.localizedDescription : @"not found");
+            // After a 400 the explanation still has to show.
+            if (afterRejection) [s _explainRejectedSignInWithStatus:400 offerOldReddit:!s.oldRedditUnavailable];
+            return;
+        }
+        s.offeredInAppConsent = YES;
+        ApolloLog(@"[WebAuth] Offering an in-app answer to Reddit's consent page%@", afterRejection ? @" after HTTP 400" : @"");
+        NSString *message = afterRejection
+            ? @"Reddit's page couldn't send your answer on this version of iOS. Apollo can send it instead."
+            : @"Reddit's permission page may not work on this version of iOS. Answer here to connect your account.";
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Allow Access to Your Account?"
+                                                                       message:message
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        UIAlertAction *accept = [UIAlertAction actionWithTitle:@"Accept" style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *action) {
+            [weakSelf _sendInAppConsent:YES];
+        }];
+        [alert addAction:accept];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Decline" style:UIAlertActionStyleDefault
+                                                handler:^(__unused UIAlertAction *action) {
+            [weakSelf _sendInAppConsent:NO];
+        }]];
+        [alert addAction:[UIAlertAction actionWithTitle:@"Show Reddit's Page" style:UIAlertActionStyleCancel handler:nil]];
+        alert.preferredAction = accept;
+        [s presentViewController:alert animated:YES completion:nil];
+    }];
+}
+
+- (void)_sendInAppConsent:(BOOL)accept {
+    if (self.finished) return;
+    ApolloLog(@"[WebAuth] Sending %@ to Reddit's consent form from Apollo", accept ? @"Accept" : @"Decline");
+    __weak typeof(self) weakSelf = self;
+    [self.webView evaluateJavaScript:ApolloWebAuthConsentSubmitJS(accept) completionHandler:^(id result, NSError *error) {
+        typeof(self) s = weakSelf;
+        NSString *outcome = [result isKindOfClass:[NSString class]] ? result : nil;
+        // Only an answer that went out counts: a later 400 then means the key.
+        if ([outcome isEqualToString:@"submitted"]) s.sentInAppConsent = YES;
+        if (!s || [outcome isEqualToString:@"submitted"]) return;
+        ApolloLog(@"[WebAuth] In-app consent answer not sent: %@", outcome ?: error.localizedDescription ?: @"no result");
+        if (s.finished || s.presentedViewController) return;
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Couldn't Send Your Answer"
+                                                                       message:@"Use Reddit's page, or Manual Sign-In in the ••• menu."
+                                                                preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+        [s presentViewController:alert animated:YES completion:nil];
+    }];
+}
+
 - (void)_finishWithURL:(NSURL *)url error:(NSError *)error {
     if (self.finished) return;
     self.finished = YES;
@@ -340,9 +570,22 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     // consent page) via the `dest` query param — which is also the modern app and also
     // fails. Intercept any mid-flow navigation to www.reddit.com and rewrite to
     // old.reddit.com so the entire OAuth flow stays on old Reddit.
-    if (![self _isModernRedditSupported]) {
+    BOOL mainFrame = navigationAction.targetFrame.isMainFrame;
+    if ([self _usesOldRedditAutomatically]) {
         NSURL *rewritten = [self _rewriteToOldReddit:url];
         if (![rewritten isEqual:url]) {
+            // A host Reddit retires redirects to the same page on www (new., np.
+            // and i.reddit.com all 301 there today, path kept; checked
+            // 2026-10-27). Rewriting that again would bounce between the two
+            // hosts forever, so a redirect off Old Reddit ends its part.
+            if (mainFrame && (self.oldRedditLoadPending ||
+                              self.oldRedditRewriteCount >= kApolloWebAuthMaxOldRedditRewrites)) {
+                self.oldRedditLoadPending = NO;
+                [self _noteOldRedditUnavailable:@"sent the sign-in back to www.reddit.com"];
+                decisionHandler(WKNavigationActionPolicyAllow);
+                return;
+            }
+            self.oldRedditRewriteCount += 1;
             decisionHandler(WKNavigationActionPolicyCancel);
             ApolloLog(@"[WebAuth] Rewriting mid-flow www.reddit.com → old.reddit.com: %@", ApolloLogURL(rewritten));
             [self.webView loadRequest:[NSURLRequest requestWithURL:rewritten]];
@@ -350,6 +593,7 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
         }
     }
 
+    if (mainFrame) self.oldRedditLoadPending = [self _isOldRedditURL:url];
     decisionHandler(WKNavigationActionPolicyAllow);
 }
 
@@ -363,6 +607,7 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     NSHTTPURLResponse *http = [navigationResponse.response isKindOfClass:[NSHTTPURLResponse class]]
         ? (NSHTTPURLResponse *)navigationResponse.response : nil;
     NSInteger status = http.statusCode;
+    if (navigationResponse.isForMainFrame) self.lastMainFrameStatus = status;
     if (!navigationResponse.isForMainFrame || status < 400) {
         decisionHandler(WKNavigationResponsePolicyAllow);
         return;
@@ -374,7 +619,14 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
         // didFailProvisionalNavigation, which already ignores it.
         ApolloLog(@"[WebAuth] Reddit rejected the consent grant (HTTP %ld)", (long)status);
         decisionHandler(WKNavigationResponsePolicyCancel);
-        [self _explainRejectedSignInWithStatus:status offerOldReddit:YES];
+        // On iOS < 16 the page's own answer can go out without the csrf field
+        // its scripts add, which gets this same 400. Let Apollo send it once
+        // before blaming the API key; a second 400 then does mean the key.
+        if (status == 400 && ![self _isModernRedditSupported] && !self.sentInAppConsent) {
+            [self _offerInAppConsentAfterRejection:YES];
+            return;
+        }
+        [self _explainRejectedSignInWithStatus:status offerOldReddit:!self.oldRedditUnavailable];
         return;
     }
 
@@ -396,13 +648,69 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     [self.spinner startAnimating];
 }
 
+- (void)webView:(WKWebView *)webView didCommitNavigation:(WKNavigation *)navigation {
+    self.oldRedditLoadPending = NO;
+    NSURL *url = webView.URL;
+    if (self.oldRedditUnavailable || ![self _isOldRedditGateURL:url]) return;
+    // Signed out, the gate is just the sign-in step (it shows Reddit's new
+    // sign-in page). Signed in, it means Old Reddit won't serve this account,
+    // so go on to the same page on www. This web view's store is fresh for
+    // the sign-in and only has a reddit_session cookie once the user has
+    // signed in (anonymous visitors get token_v2 but no reddit_session;
+    // checked 2026-10-27).
+    __weak typeof(self) weakSelf = self;
+    [webView.configuration.websiteDataStore.httpCookieStore getAllCookies:^(NSArray<NSHTTPCookie *> *cookies) {
+        typeof(self) s = weakSelf;
+        if (!s || s.finished || s.oldRedditUnavailable || ![s.webView.URL isEqual:url]) return;
+        BOOL signedIn = NO;
+        for (NSHTTPCookie *cookie in cookies) {
+            if ([cookie.name isEqualToString:@"reddit_session"] && cookie.value.length > 0 &&
+                [cookie.domain.lowercaseString hasSuffix:@"reddit.com"]) {
+                signedIn = YES;
+                break;
+            }
+        }
+        ApolloLog(@"[WebAuth] Old Reddit's sign-in gate (%@)", signedIn ? @"signed in" : @"signed out");
+        if (!signedIn) return;
+        [s _noteOldRedditUnavailable:@"won't serve this account"];
+        [s _loadOnNewReddit:[s _gateDestinationOfURL:url]];
+    }];
+}
+
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
     [self.spinner stopAnimating];
     [self _rebuildOptionsMenu];
+
+    NSURL *url = webView.URL;
+    BOOL pageOK = self.lastMainFrameStatus < 400;
+    if (pageOK && !self.oldRedditUnavailable && [self _isOldRedditURL:url] && ![self _isOldRedditGateURL:url]) {
+        // Any Old Reddit page has its header. Without it, old.reddit.com
+        // answered with something else (Reddit's new site, or a notice), so
+        // carry on with the same page on www.
+        __weak typeof(self) weakSelf = self;
+        [webView evaluateJavaScript:@"!!document.getElementById('header-bottom-left')"
+                  completionHandler:^(id isOldReddit, NSError *error) {
+            typeof(self) s = weakSelf;
+            if (!s || s.finished || error || ![isOldReddit respondsToSelector:@selector(boolValue)] || [isOldReddit boolValue]) return;
+            if (![s.webView.URL isEqual:url]) return; // moved on meanwhile
+            [s _noteOldRedditUnavailable:@"answered with a page that isn't Old Reddit"];
+            [s _loadOnNewReddit:url];
+        }];
+        return;
+    }
+
+    // The consent page on www with no Old Reddit to fall back to: iOS < 16
+    // gets the in-app answer (once per sign-in; Reddit's 400 offers it again).
+    if (pageOK && ![self _usesOldRedditAutomatically] && ![self _isModernRedditSupported] &&
+        !self.offeredInAppConsent && [self _isAuthorizePageURL:url] && ![self _isOldRedditURL:url]) {
+        [self _offerInAppConsentAfterRejection:NO];
+    }
 }
 
 - (void)webView:(WKWebView *)webView didFailProvisionalNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [self.spinner stopAnimating];
+    // (oldRedditLoadPending stays: these cancels can land after the rewritten
+    // Old Reddit load started, and a real failure stops at the retry prompt.)
     // NSURLErrorCancelled (-999): fired by our own decisionHandler cancel.
     // WebKitErrorDomain 102 (WebKitErrorFrameLoadInterruptedByPolicyChange): also
     // fired when decidePolicyForNavigationAction cancels a navigation — expected.
@@ -410,14 +718,64 @@ decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler {
     if ([error.domain isEqualToString:@"WebKitErrorDomain"] && error.code == 102) return;
     // Domain + code only: the error's userInfo carries the failing authorize URL.
     ApolloLogError(@"[WebAuth] Provisional navigation failed: %@ %ld (%@)", error.domain, (long)error.code, error.localizedDescription);
-    [self _finishWithURL:nil error:error];
+    [self _offerRetryAfterLoadError:error];
 }
 
 - (void)webView:(WKWebView *)webView didFailNavigation:(WKNavigation *)navigation withError:(NSError *)error {
     [self.spinner stopAnimating];
     if (error.code == NSURLErrorCancelled) return;
     ApolloLogError(@"[WebAuth] Navigation failed: %@ %ld (%@)", error.domain, (long)error.code, error.localizedDescription);
-    [self _finishWithURL:nil error:error];
+    [self _offerRetryAfterLoadError:error];
+}
+
+#pragma mark - Load errors
+
+// A page that fails to load (offline, timed out, a host that can't be
+// reached) used to end the sign-in with that error. Apollo answers any error
+// other than a cancel by reopening the sign-in in SFSafariViewController
+// (0x10082f4d8), where an unregistered or http/https redirect URI can't come
+// back to the app. So the sign-in stays here and offers a retry; Cancel ends it
+// the way the Cancel button does.
+- (void)_offerRetryAfterLoadError:(NSError *)error {
+    if (self.finished) return;
+
+    // Retry the page that failed, unless it can't be loaded on its own (the
+    // grant endpoint) or isn't a web page; then start over from the authorize
+    // request.
+    NSURL *failingURL = error.userInfo[NSURLErrorFailingURLErrorKey];
+    if (![failingURL isKindOfClass:[NSURL class]]) failingURL = nil;
+    NSString *scheme = failingURL.scheme.lowercaseString;
+    BOOL isWebPage = [scheme isEqualToString:@"https"] || [scheme isEqualToString:@"http"];
+    NSURL *retryURL = (isWebPage && ![self _isGrantEndpointURL:failingURL]) ? failingURL : self.authURL;
+
+    UIViewController *top = self;
+    while (top.presentedViewController) top = top.presentedViewController;
+    if ([top isKindOfClass:[UIAlertController class]]) {
+        ApolloLog(@"[WebAuth] Load failed while an alert is up; not stacking a retry prompt");
+        return;
+    }
+
+    ApolloLog(@"[WebAuth] Offering a retry after the load failed (%@ %ld)", error.domain, (long)error.code);
+    NSString *message = [NSString stringWithFormat:@"%@\n\nCheck your connection and try again.",
+                         error.localizedDescription ?: @"The page couldn't be loaded."];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"Couldn't Load Reddit"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    UIAlertAction *retry = [UIAlertAction actionWithTitle:@"Try Again" style:UIAlertActionStyleDefault
+                                                  handler:^(__unused UIAlertAction *action) {
+        typeof(self) s = weakSelf;
+        if (!s || s.finished) return;
+        ApolloLog(@"[WebAuth] Retrying: %@", ApolloLogURL(retryURL));
+        [s.webView loadRequest:[NSURLRequest requestWithURL:retryURL]];
+    }];
+    [alert addAction:retry];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel
+                                            handler:^(__unused UIAlertAction *action) {
+        [weakSelf _cancelTapped];
+    }]];
+    alert.preferredAction = retry;
+    [top presentViewController:alert animated:YES completion:nil];
 }
 
 @end

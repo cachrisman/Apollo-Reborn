@@ -15,8 +15,9 @@ BOOL ApolloNativeFeedSearchActiveQuery(UIScrollView *tableView);
 // Flush and restore an expanded feed search before a cancelled navigation is drawn.
 void ApolloNativeFeedSearchRestoreCancelledNavigation(UIViewController *vc);
 
-// The Duo split is about to move this feed page to its other column. A list
-// resting at its revealed top keeps the bar revealed through the move.
+// The Duo split is about to move this feed or comments page to its other
+// column. A list resting at its revealed top keeps the bar revealed through
+// the move.
 void ApolloNativeFeedSearchWillMoveBetweenColumns(UIViewController *vc);
 // ...and the move has been laid out: repair the bar before anything captures it.
 void ApolloNativeFeedSearchFinishColumnMove(UIViewController *vc);
@@ -28,8 +29,11 @@ void ApolloNativeFeedSearchWillScrollToTop(UIScrollView *scrollView);
 
 // Host-owned Duo controls use UIKit's native navigation layout above Search.
 // Pass nil controls to remove this host's items when changing owner or folding.
+// layoutLeading places Layout right after List (opened portrait) instead of at
+// the trailing edge (opened landscape).
 void ApolloNativeFeedSearchSetDuoControls(UIViewController *vc, UIBarButtonItem *list,
-                                        UIBarButtonItem *split, UIBarButtonItem *layout);
+                                        UIBarButtonItem *split, UIBarButtonItem *layout,
+                                        BOOL layoutLeading);
 
 // Preserve registered trailing controls when Apollo replaces its action items.
 NSArray<UIBarButtonItem *> *ApolloNativeFeedSearchDuoTrailingItems(UINavigationItem *item,

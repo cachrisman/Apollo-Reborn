@@ -3,11 +3,16 @@
 // switching can keep addressing that object. Only its visible contents change
 // at an unfold/fold boundary. UIKit owns all column frames and transitions.
 #import "ApolloDuoSplitView.h"
+#import "ApolloDuoSplitDivider.h"
+#import "ApolloDuoFeedRail.h"
+#import "ApolloDuoDividerGeometry.h"
 #import "ApolloDuoNavigationGestures.h"
+#import "ApolloFrameRate.h"
 #import "ApolloMediaHinge.h"
 #import "ApolloSearchRecents.h"
 #import "ApolloSearchVisitRecording.h"
 #import "ApolloClasses.h"
+#import "ApolloAccountCredentials.h"
 #import "ApolloDuoAccount.h"
 #import "ApolloDuoSubsChrome.h"
 #import "ApolloThemeRuntime.h"
@@ -17,10 +22,14 @@
 #import "ApolloDuoRail.h"
 #import "ApolloDuoCompatibility.h"
 #import "ApolloDuoRailLayout.h"
+#import "ApolloDuoPaneDrag.h"
 #import "ApolloDuoUIKitCompatibility.h"
 #import "ApolloSearchNativeBar.h"
+#import "ApolloNavigationActions.h"
+#import "ApolloNavigationTitlePresentation.h"
 #import "ApolloFeedShortcutsAppearance.h"
 #import "ApolloFollowingSection.h"
+#import "ApolloGalleryViewController.h"
 #import "ApolloSwiftRuntime.h"
 #import "settings/CustomAPIViewController.h"
 #import <AVFoundation/AVFoundation.h>
@@ -30,8 +39,22 @@
 static UITableView *ApolloDuoSplitFindTable(UIView *view);
 static void ApolloDuoPostsStopGeometry(UIView *feed);
 @class ApolloDuoSplitHost;
+static void ApolloDuoUpdateDivider(ApolloDuoSplitHost *host);
 static void ApolloDuoToggleFeedLayout(ApolloDuoSplitHost *host);
 static void ApolloDuoToggleVisibleFeedLayout(UIViewController *controller, BOOL enabled);
+static BOOL ApolloDuoFeedRailReservesPage(UIViewController *page);
+static void ApolloDuoFeedRailApplyInsets(ApolloDuoSplitHost *host, UIViewController *top, UIViewController *leaving);
+static void ApolloDuoFeedRailRelease(ApolloDuoSplitHost *host);
+static CGFloat ApolloDuoPostsLeadingReserve(ApolloDuoSplitHost *host, UIViewController *page);
+static void ApolloDuoFeedRailSelect(ApolloDuoSplitHost *host, NSInteger feed);
+static void ApolloDuoFeedRailOpenSubreddit(ApolloDuoSplitHost *host, NSString *subreddit);
+static NSInteger ApolloDuoFeedRailSelection(UINavigationController *feed);
+static NSString *ApolloDuoFeedRailSubreddit(UINavigationController *feed);
+static NSUInteger ApolloDuoFeedStackKeptCount(UINavigationController *feed);
+static void ApolloDuoFeedRailRefreshSoon(ApolloDuoSplitHost *host);
+static BOOL ApolloDuoListShowsModerator(UINavigationController *list);
+// ApolloSubredditHeaders.xm: an open multireddit feed's "/user/<owner>/m/<name>".
+extern NSString *ApolloMultiredditPathFromViewController(UIViewController *viewController);
 
 @protocol ApolloDuoLayoutControl <NSObject>
 - (void)updateFeedLayoutButton;
@@ -52,11 +75,11 @@ static UIImage *ApolloDuoFeedLayoutImage(void) {
         originalImage = [UIImage systemImageNamed:@"rectangle"];
         focusedImage = [UIImage systemImageNamed:@"rectangle.center.inset.filled"];
     });
-    return sDuoLandscapeFeedLayout == 2 ? focusedImage : originalImage;
+    return sDuoUnfoldedFeedLayout == 2 ? focusedImage : originalImage;
 }
 
 static void ApolloDuoRefreshLayoutButton(UIButton *button, UIBarButtonItem *item) {
-    BOOL focused = sDuoLandscapeFeedLayout == 2;
+    BOOL focused = sDuoUnfoldedFeedLayout == 2;
     UIImage *image = ApolloDuoFeedLayoutImage();
     if (button.configuration.image != image) {
         UIButtonConfiguration *configuration = [button.configuration copy];
@@ -75,6 +98,18 @@ static void ApolloDuoRefreshLayoutButton(UIButton *button, UIBarButtonItem *item
 static void ApolloDuoRefreshLayoutControls(void) {
     for (id<ApolloDuoLayoutControl> control in sDuoLayoutControls.allObjects)
         [control updateFeedLayoutButton];
+}
+
+// Accent Navigation Buttons: a Duo glass control takes the theme accent while
+// the setting is on, else `neutral` (nil keeps the glass button's own color).
+static void ApolloDuoSetButtonForeground(UIButton *button, UIColor *neutral) {
+    if (!button.configuration) return;
+    UIColor *color = ApolloNavigationButtonAccentColor() ?: neutral;
+    UIColor *current = button.configuration.baseForegroundColor;
+    if (current == color || [current isEqual:color]) return;
+    UIButtonConfiguration *configuration = [button.configuration copy];
+    configuration.baseForegroundColor = color;
+    button.configuration = configuration;
 }
 
 // Each account column owns its vertical origin independently. Overview and
@@ -191,6 +226,7 @@ static void ApolloDuoSlideView(UIView *view, CGFloat from, CGFloat to, NSTimeInt
     slide.toValue = [NSValue valueWithCATransform3D:CATransform3DMakeTranslation(to, 0, 0)];
     slide.duration = duration;
     slide.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    ApolloAnimationUsesFullFrameRate(slide);
     // Tie cleanup to this animation, not UIKit's surrounding transaction.
     // A disabled-action navigation transaction can finish before the explicit
     // slide and otherwise hide the drawer at the beginning of dismissal.
@@ -222,6 +258,7 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
     slide.damping = 2 * omega;
     slide.initialVelocity = ApolloDuoDrawerSpringInitialVelocity(from, to, velocity);
     slide.duration = slide.settlingDuration;
+    ApolloAnimationUsesFullFrameRate(slide);
     ApolloDuoSlideCompletion *delegate = [ApolloDuoSlideCompletion new];
     delegate.completion = completion;
     delegate.started = CACurrentMediaTime();
@@ -231,12 +268,30 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
     [view.layer addAnimation:slide forKey:@"ApolloDuoSlide"];
 }
 
+// A drag moves the thread pane's contents through its layer's
+// sublayerTransform. The split column re-sets the navigation view's frame on
+// every layout (a playing video lays out each frame), which would cancel a
+// plain transform; layout never touches sublayerTransform.
+static void ApolloDuoSetThreadDragOffset(UIView *view, CGFloat offset) {
+    if (!view) return;
+    [view.layer removeAnimationForKey:@"ApolloDuoThreadDrag"];
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    view.layer.sublayerTransform = offset > 0 ? CATransform3DMakeTranslation(offset, 0, 0) : CATransform3DIdentity;
+    [CATransaction commit];
+}
+
+@class ApolloDuoColumnScrub;
+
 @interface ApolloDuoSplitHost : UIViewController <UISplitViewControllerDelegate, ApolloDuoLayoutControl>
 @property(nonatomic, strong) UISplitViewController *split;
 @property(nonatomic, strong) UINavigationController *subredditList;
 @property(nonatomic, weak) UINavigationController *postsNavigation;
 @property(nonatomic, strong) UIView *listContainer;
 @property(nonatomic, strong) UIVisualEffectView *listGlass;
+// The fixed corner radius the drawer takes beside the rail; 0 while it follows
+// the display's corners.
+@property(nonatomic) CGFloat listFixedCornerRadius;
 @property(nonatomic) BOOL listUsesGlass;
 @property(nonatomic) BOOL listStyleApplied;
 - (void)updateListAppearance;
@@ -245,10 +300,27 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
 @property(nonatomic, strong) UIControl *listDismiss;
 @property(nonatomic, strong) UIButton *listButton;
 @property(nonatomic) BOOL listVisible;
+// Unfolded from the folded subreddit list: the drawer stays open over an empty
+// feed until the reader picks a subreddit or feed.
+@property(nonatomic) BOOL listPinned;
+// How far down the list was read when the drawer last closed, from the top of
+// its visible area; nil until it first closes.
+@property(nonatomic, strong) NSNumber *listScrollTop;
+@property(nonatomic, strong) UIStackView *pinnedPrompt;
 @property(nonatomic) BOOL postsShowingDetail;
 @property(nonatomic) BOOL postsSplitEnabled;
 @property(nonatomic) BOOL postsColumnsPaired;
+@property(nonatomic, strong) ApolloDuoSplitDivider *dividerGrip;
+@property(nonatomic, strong) NSNumber *dividerPreviewWidth;
+// Text nodes drawing synchronously while the divider resizes the columns.
+@property(nonatomic, strong) NSHashTable *dividerHeldText;
+@property(nonatomic) NSUInteger dividerHeldTextGeneration;
 @property(nonatomic, strong) UIView *postsTransitionSnapshot;
+// A drag moving both columns with the finger.
+@property(nonatomic, strong) ApolloDuoColumnScrub *columnScrub;
+// The Back button's or an opened post's column slide is running.
+@property(nonatomic) BOOL columnsSliding;
+@property(nonatomic) NSUInteger columnSlideGeneration;
 @property(nonatomic, weak) UINavigationController *searchNavigation;
 @property(nonatomic) NSUInteger listAnimationGeneration;
 @property(nonatomic, strong) UIButton *splitButton;
@@ -258,6 +330,8 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
 @property(nonatomic, strong) UIBarButtonItem *feedLayoutBarItem;
 @property(nonatomic, weak) UIViewController *feedControlsOwner;
 @property(nonatomic) BOOL pendingFeedControlsReveal;
+// Reveal passes that found none of the controls on screen yet.
+@property(nonatomic) NSUInteger feedControlsRevealMisses;
 - (void)revealRestoredFeedControls;
 @property(nonatomic, copy) void (^togglePostsSplit)(void);
 @property(nonatomic, strong) NSMapTable *listBackgrounds;
@@ -271,6 +345,16 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
 - (void)restoreListBackgrounds;
 - (void)setListVisible:(BOOL)visible animated:(BOOL)animated;
 - (void)setListVisible:(BOOL)visible animated:(BOOL)animated velocity:(CGFloat)velocity;
+// A finger is moving the drawer; setListVisible: then settles it from there.
+@property(nonatomic) BOOL listDragging;
+// How much of the drawer's travel showed when the drag began.
+@property(nonatomic) CGFloat listDragStart;
+@property(nonatomic, strong) UIPanGestureRecognizer *listClosePan;
+@property(nonatomic, strong) UIPanGestureRecognizer *listCloseStripPan;
+- (CGFloat)listTravel;
+- (BOOL)beginListDrag:(BOOL)opening;
+- (void)moveListDrag:(CGFloat)shown;
+- (void)endListDrag:(BOOL)show velocity:(CGFloat)velocity;
 @property(nonatomic, strong) UIView *accountHeader;
 @property(nonatomic, strong) UIView *accountHeaderClip;
 @property(nonatomic, strong) ApolloDuoAccountColumn *accountPrimary;
@@ -286,7 +370,38 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
 @property(nonatomic, strong) UIButton *moreButton;
 @property(nonatomic, strong) UINavigationBar *sidebarNavigationBar;
 @property(nonatomic, strong) UIButton *profileBackButton;
+// Landscape: the leading column of feed shortcuts beside feed pages.
+@property(nonatomic, strong) ApolloDuoFeedRail *feedRail;
+// Beside the rail: a plain backdrop under UIKit's trailing rail with a divider
+// on its leading edge, so the feed's rows end there instead of running behind
+// the rail. The feed rail draws its own on the leading side.
+@property(nonatomic, strong) UIView *trailingBackdrop;
+@property(nonatomic, strong) UIView *trailingDivider;
+// A push or Back on the feed is moving the rail; layout leaves it alone.
+@property(nonatomic) BOOL feedRailTransitioning;
+// Until this time (CACurrentMediaTime), a feed arriving at the root came from
+// a pick in the rail and replaces the shown one in place. Apollo may load the
+// subreddit before it shows the page, so the pick only marks the switch.
+@property(nonatomic) CFTimeInterval feedRailSwitchDeadline;
+// The rail's last pick (a feed index, or a favorite), highlighted until the
+// feed it opens names itself: Apollo sets a page's title and type only once
+// it is set up, after the page is already shown.
+@property(nonatomic) NSInteger feedRailPickFeed;
+@property(nonatomic, copy) NSString *feedRailPickSubreddit;
+@property(nonatomic, weak) UIViewController *feedRailPickFrom;
+@property(nonatomic) CFTimeInterval feedRailPickDeadline;
+- (void)refreshFeedRailSelection;
+// Whether the drawer's list currently leaves out the rows the rail holds.
+@property(nonatomic) BOOL listOmitsRailRows;
+// Follows a push or Back on the feed frame by frame (see ApolloDuoFeedTransitionTick).
+@property(nonatomic, strong) CADisplayLink *feedTransitionLink;
+@property(nonatomic, weak) UIViewController *feedTransitionThread;
+- (BOOL)usesFeedRail;
+- (BOOL)showsFeedRail;
+- (void)toggleList;
 @end
+static void ApolloDuoColumnScrubFinishNow(ApolloDuoSplitHost *host);
+
 @implementation ApolloDuoSplitHost
 - (void)viewDidLoad {
     [super viewDidLoad];
@@ -309,6 +424,26 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
         [self.listDismiss addTarget:self action:@selector(dismissList) forControlEvents:UIControlEventTouchUpInside];
         self.listDismiss.hidden = YES;
         [self.view addSubview:self.listDismiss];
+        // Stands in for the feed while the pinned drawer waits for a pick.
+        UILabel *promptTitle = [UILabel new];
+        promptTitle.text = @"No Subreddit Selected";
+        promptTitle.font = [UIFont preferredFontForTextStyle:UIFontTextStyleTitle3];
+        UILabel *promptDetail = [UILabel new];
+        promptDetail.text = @"Choose a subreddit or feed from the list.";
+        promptDetail.font = [UIFont preferredFontForTextStyle:UIFontTextStyleSubheadline];
+        for (UILabel *label in @[promptTitle, promptDetail]) {
+            label.textColor = UIColor.secondaryLabelColor;
+            label.textAlignment = NSTextAlignmentCenter;
+            label.numberOfLines = 0;
+            label.adjustsFontForContentSizeCategory = YES;
+        }
+        self.pinnedPrompt = [[UIStackView alloc] initWithArrangedSubviews:@[promptTitle, promptDetail]];
+        self.pinnedPrompt.axis = UILayoutConstraintAxisVertical;
+        self.pinnedPrompt.spacing = 6;
+        self.pinnedPrompt.alignment = UIStackViewAlignmentFill;
+        self.pinnedPrompt.isAccessibilityElement = NO;
+        self.pinnedPrompt.hidden = !self.listPinned;
+        [self.view addSubview:self.pinnedPrompt];
         self.listGlass = [[UIVisualEffectView alloc] initWithEffect:nil];
         self.listGlass.clipsToBounds = YES;
         // Move a plain container so the material and list travel together.
@@ -318,6 +453,21 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
         [self.view addSubview:self.listContainer];
         self.listGlass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [self.listContainer addSubview:self.listGlass];
+        self.listClosePan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(listClosePanned:)];
+        self.listClosePan.name = @"ApolloReborn.Duo.ListClose";
+        self.listClosePan.delegate = (id<UIGestureRecognizerDelegate>)self;
+        [self.listDismiss addGestureRecognizer:self.listClosePan];
+        self.listCloseStripPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(listClosePanned:)];
+        self.listCloseStripPan.name = @"ApolloReborn.Duo.ListCloseStrip";
+        self.listCloseStripPan.delegate = (id<UIGestureRecognizerDelegate>)self;
+        [self.listContainer addGestureRecognizer:self.listCloseStripPan];
+        // Over the columns, under everything else, including the scrim.
+        self.trailingBackdrop = [UIView new];
+        self.trailingBackdrop.userInteractionEnabled = NO;
+        self.trailingBackdrop.hidden = YES;
+        self.trailingDivider = [UIView new];
+        [self.trailingBackdrop addSubview:self.trailingDivider];
+        [self.view insertSubview:self.trailingBackdrop aboveSubview:self.split.view];
         // The drawer's leading corners sit 12pt inside the display's rounded
         // corners. Follow them concentrically, as system sheets do, instead of
         // a fixed radius the display clips. The container resolves against the
@@ -447,9 +597,35 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
         [self.view addSubview:self.sidebarNavigationBar];
         if (self.profileBackButton) [self.view addSubview:self.profileBackButton];
     }
+    [self applyNavigationButtonColor];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applyNavigationButtonColor)
+                                               name:ApolloNavigationButtonColorDidChangeNotification object:nil];
+}
+// The list, split and profile controls follow Accent Navigation Buttons like
+// Apollo's own navigation buttons.
+- (void)applyNavigationButtonColor {
+    if (self.splitButton) [self updateSplitButton];
+    [self.feedRail refreshColors];
+    ApolloDuoSetButtonForeground(self.listButton, nil);
+    ApolloDuoSetButtonForeground(self.feedLayoutButton, nil);
+    ApolloDuoSetButtonForeground(self.profileBackButton, UIColor.labelColor);
+    ApolloDuoSetButtonForeground(self.accountsButton, UIColor.labelColor);
+    ApolloDuoSetButtonForeground(self.moreButton, UIColor.labelColor);
+    UIButton *buttons[] = { self.listButton, self.splitButton, self.feedLayoutButton,
+                            self.profileBackButton, self.accountsButton, self.moreButton };
+    for (size_t i = 0; i < sizeof(buttons) / sizeof(buttons[0]); i++) ApolloNavigationActionsAccentControl(buttons[i]);
+    for (UIBarButtonItem *item in self.listNavigationBar.topItem.leftBarButtonItems) ApolloNavigationActionsAccentItem(item);
+    UIBarButtonItem *sidebar = self.sidebarNavigationBar.topItem.rightBarButtonItem;
+    UIColor *accent = ApolloNavigationButtonAccentColor();
+    if (sidebar && sidebar.tintColor != accent) sidebar.tintColor = accent;
+}
+- (void)dealloc {
+    if (_feedTransitionLink) ApolloFullFrameRateEnd(0);
+    [_feedTransitionLink invalidate];
 }
 - (void)viewDidDisappear:(BOOL)animated {
     [super viewDidDisappear:animated];
+    [self.dividerGrip cancel];
     self.pendingFeedControlsReveal = NO;
     if (self.subredditList) {
         for (UIButton *button in @[self.listButton, self.splitButton, self.feedLayoutButton]) {
@@ -458,11 +634,14 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
         }
     }
     if (self.subredditList) [self setListVisible:NO animated:NO];
+    ApolloDuoColumnScrubFinishNow(self);
     [self.postsTransitionSnapshot removeFromSuperview];
     self.postsTransitionSnapshot = nil;
     ApolloDuoPostsStopGeometry(self.searchNavigation.viewIfLoaded);
 }
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [self.dividerGrip cancel];
+    ApolloDuoColumnScrubFinishNow(self);
     ApolloDuoPostsStopGeometry(self.searchNavigation.viewIfLoaded);
     [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
 }
@@ -484,9 +663,8 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
         self.listGlass.effect = effect;
         self.listStyleApplied = YES;
     }
-    NSString *panelTitle = self.listUsesGlass ? @"" : @"Subreddits";
-    if (![self.listNavigationBar.topItem.title isEqualToString:panelTitle])
-        self.listNavigationBar.topItem.title = panelTitle;
+    if (![self.listNavigationBar.topItem.title isEqualToString:@"Subreddits"])
+        self.listNavigationBar.topItem.title = @"Subreddits";
     self.listGlass.backgroundColor = self.listUsesGlass ? UIColor.clearColor
         : (ApolloThemeSubredditListBackgroundColor() ?: UIColor.systemBackgroundColor);
     // Re-vend only on an explicit style change, never on scroll/layout.
@@ -538,7 +716,7 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
     // The slashed state is a rendered template rather than an SF Symbol.
     // Give both states the navigation foreground so glass does not dim the
     // available toggle merely because its image representation changed.
-    configuration.baseForegroundColor = ApolloNavigationChromeColor();
+    configuration.baseForegroundColor = ApolloNavigationButtonAccentColor() ?: ApolloNavigationChromeColor();
     self.splitButton.configuration = configuration;
     self.splitBarItem.image = symbol;
     self.splitButton.accessibilityValue = self.postsSplitEnabled ? @"On" : @"Off";
@@ -567,13 +745,30 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
     // cannot consume the animation before the new navigation bar is visible.
     [self.view layoutIfNeeded];
     [self.feedControlsOwner.navigationController.navigationBar layoutIfNeeded];
+    NSArray<UIButton *> *controls = @[self.listButton, self.splitButton, self.feedLayoutButton];
     NSMutableArray<UIView *> *buttons = [NSMutableArray array];
-    for (UIButton *button in @[self.listButton, self.splitButton, self.feedLayoutButton]) {
+    for (UIButton *button in controls) {
         if (!button.hidden && button.window) [buttons addObject:button];
         else if (button.hidden) button.alpha = 1;
     }
-    if (!buttons.count) return;
+    if (!buttons.count) {
+        // None on screen yet: their page puts them in its bar on a later
+        // layout. Look again shortly, then show them as they are.
+        if (self.feedControlsRevealMisses++ < 3) {
+            __weak ApolloDuoSplitHost *weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf revealRestoredFeedControls];
+            });
+            return;
+        }
+    }
     self.pendingFeedControlsReveal = NO;
+    self.feedControlsRevealMisses = 0;
+    // Every control ends visible, also one its page hasn't put on screen yet:
+    // left transparent, its bar item shows an empty glass circle that still
+    // takes taps. Only the ones on screen fade in.
+    for (UIButton *button in controls) button.alpha = 1;
+    if (!buttons.count) return;
     BOOL visible = self.navigationController.topViewController == self
         && self.navigationController.tabBarController.selectedViewController == self.navigationController;
     BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
@@ -600,6 +795,33 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
     }
     ApolloLog(@"[DuoSplit] revealing %lu restored feed controls", (unsigned long)buttons.count);
 }
+// Drawer drags that close the list (named ApolloReborn.Duo.ListClose…)
+// can't take a pinned drawer, so it never stops partway off screen.
+static void ApolloDuoEnableListCloseDrags(UIView *view, BOOL enabled) {
+    for (UIGestureRecognizer *gesture in view.gestureRecognizers) {
+        if ([gesture.name hasPrefix:@"ApolloReborn.Duo.ListClose"] && gesture.enabled != enabled)
+            gesture.enabled = enabled;
+    }
+}
+- (void)updateListCloseDrags {
+    ApolloDuoEnableListCloseDrags(self.listDismiss, !self.listPinned);
+    ApolloDuoEnableListCloseDrags(self.listContainer, !self.listPinned);
+}
+- (void)setListPinned:(BOOL)listPinned {
+    if (_listPinned == listPinned) return;
+    _listPinned = listPinned;
+    [self updateListCloseDrags];
+    if (!self.pinnedPrompt || self.pinnedPrompt.hidden == !listPinned) return;
+    if (listPinned) {
+        self.pinnedPrompt.hidden = NO;
+        return;
+    }
+    [UIView animateWithDuration:0.2 animations:^{ self.pinnedPrompt.alpha = 0; } completion:^(BOOL finished) {
+        if (self.listPinned) return;
+        self.pinnedPrompt.hidden = YES;
+        self.pinnedPrompt.alpha = 1;
+    }];
+}
 - (void)toggleList { [self setListVisible:!self.listVisible animated:YES]; }
 - (void)dismissList { [self setListVisible:NO animated:YES]; }
 - (void)setListVisible:(BOOL)visible animated:(BOOL)animated {
@@ -607,41 +829,307 @@ static void ApolloDuoSlideDrawer(UIView *view, CGFloat from, CGFloat to, CGFloat
 }
 - (void)setListVisible:(BOOL)visible animated:(BOOL)animated velocity:(CGFloat)velocity {
     if (!self.subredditList) return;
+    // A pinned drawer only settles open, so a drag already under way springs back.
+    if (!visible && self.listPinned) visible = YES;
+    [self updateListCloseDrags];
     if (!visible) [self endListEditing];
-    if (self.listVisible == visible) return;
+    // A drag holds the drawer between its ends; settle it even when the
+    // target matches listVisible (a drag that springs back).
+    if (self.listVisible == visible && !self.listDragging) return;
     [self.view layoutIfNeeded];
-    BOOL wasHidden = self.listContainer.hidden;
-    CGFloat start = wasHidden ? -self.listGlass.bounds.size.width - 12
-        : (self.listContainer.layer.presentationLayer ?: self.listContainer.layer).transform.m41;
+    CGFloat start = [self listOffset];
+    BOOL reveal = visible && !self.listVisible;
+    if (!visible && self.listVisible) [self saveListScrollTop];
+    self.listDragging = NO;
     self.listVisible = visible;
+    self.feedRail.subredditsSelected = visible;
     [self.view setNeedsLayout];
-    if (visible) {
-        // Material must be cleared after UIKit installs its initial light-mode
-        // table background, before exposing the drawer.
-        [self.subredditList.view layoutIfNeeded];
-        UITableView *table = ApolloDuoSplitFindTable(self.subredditList.view);
-        // Reset before the first reveal frame, after the drawer's safe-area
-        // layout, so reopening always starts with the feed shortcuts.
-        [table setContentOffset:CGPointMake(-table.adjustedContentInset.left,
-                                           -table.adjustedContentInset.top) animated:NO];
-        [table layoutIfNeeded];
-        [self updateListAppearance];
-    }
+    if (reveal) [self prepareListReveal];
     self.listDismiss.hidden = NO;
     // The spring's tail is visually settled; let taps reach the feed then.
     self.listDismiss.userInteractionEnabled = visible;
     self.listContainer.hidden = NO;
     NSUInteger generation = ++self.listAnimationGeneration;
     NSTimeInterval duration = animated && !UIAccessibilityIsReduceMotionEnabled() ? 0.25 : 0;
-    [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveEaseOut
+    [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState
                      animations:^{ self.listDismiss.alpha = visible ? 1 : 0; } completion:nil];
     __weak typeof(self) weakSelf = self;
-    ApolloDuoSlideDrawer(self.listContainer, start, visible ? 0 : -self.listGlass.bounds.size.width - 12,
+    ApolloDuoSlideDrawer(self.listContainer, start, visible ? 0 : -[self listTravel],
                          velocity, animated, ^{
         if (weakSelf.listAnimationGeneration != generation) return;
         weakSelf.listContainer.hidden = !weakSelf.listVisible;
         weakSelf.listDismiss.hidden = !weakSelf.listVisible;
     });
+}
+- (void)prepareListReveal {
+    // Material must be cleared after UIKit installs its initial light-mode
+    // table background, before exposing the drawer.
+    [self.subredditList.view layoutIfNeeded];
+    UITableView *table = ApolloDuoSplitFindTable(self.subredditList.view);
+    // Reopen where the list was left, as Back to the list does on an iPhone,
+    // set before the first reveal frame and after the drawer's safe-area
+    // layout. Until the drawer first closes, that's where the folded list was.
+    CGFloat minimum = -table.adjustedContentInset.top;
+    CGFloat top = self.listScrollTop ? self.listScrollTop.doubleValue : table.contentOffset.y - minimum;
+    CGFloat maximum = MAX(minimum, table.contentSize.height - table.bounds.size.height
+                          + table.adjustedContentInset.bottom);
+    CGFloat y = MIN(maximum, MAX(minimum, minimum + top));
+    if (table && fabs(y - table.contentOffset.y) >= 0.5)
+        [table setContentOffset:CGPointMake(table.contentOffset.x, y) animated:NO];
+    [table layoutIfNeeded];
+    [self updateListAppearance];
+}
+// Measured from the top of the visible area, so a bar or safe-area change
+// while the drawer is hidden (a rotation) doesn't shift it.
+- (void)saveListScrollTop {
+    UITableView *table = ApolloDuoSplitFindTable(self.subredditList.viewIfLoaded);
+    if (!table) return;
+    // Stop a fling, or it carries on out of sight past the saved spot.
+    if (table.decelerating) [table setContentOffset:table.contentOffset animated:NO];
+    self.listScrollTop = @(table.contentOffset.y + table.adjustedContentInset.top);
+}
+// The drawer's leading edge when shown: 12pt in from the display, or 12pt
+// clear of the feed rail's panel.
+- (CGFloat)listLeading {
+    if (![self showsFeedRail]) return 12;
+    return [ApolloDuoFeedRail panelMaxXFilled:sDuoFeedSidebarStyle == ApolloDuoFeedSidebarStyleStandard] + 12;
+}
+// The display's corner radius, which container-concentric corners follow.
+// UIWindow reports 0 and a view resolves its radius only after a layout pass,
+// so ask the screen; 0 when it can't say.
+- (CGFloat)displayCornerRadius {
+    UIScreen *screen = self.view.window.windowScene.screen;
+    if (![screen respondsToSelector:@selector(_displayCornerRadius)]) return 0;
+    return ((CGFloat (*)(id, SEL))objc_msgSend)(screen, @selector(_displayCornerRadius));
+}
+// Beside the rail the drawer is too far from the display's corners to follow
+// them, and would fall back to the minimum. Keep the radius it has 12pt inside
+// those corners, as in portrait.
+- (void)applyListCorners API_AVAILABLE(ios(26.0)) {
+    BOOL besideRail = [self listLeading] > 12;
+    CGFloat display = besideRail ? [self displayCornerRadius] : 0;
+    CGFloat fixed = besideRail && display > 40 ? display - 12 : 0;
+    if (fixed == self.listFixedCornerRadius) return;
+    self.listFixedCornerRadius = fixed;
+    UICornerRadius *radius = fixed > 0 ? [UICornerRadius fixedRadius:fixed]
+        : [UICornerRadius containerConcentricRadiusWithMinimum:28];
+    UICornerConfiguration *corners = [UICornerConfiguration configurationWithUniformRadius:radius];
+    self.listContainer.cornerConfiguration = corners;
+    self.listGlass.cornerConfiguration = corners;
+    ApolloLog(@"[DuoSplit] drawer corners %@ (display radius %.1f)",
+              fixed > 0 ? [NSString stringWithFormat:@"fixed at %.1f beside the rail", fixed] : @"follow the display", display);
+}
+// How far the drawer travels between hidden and shown: its width plus its
+// leading edge. Before its first layout, the width viewDidLayoutSubviews will give.
+- (CGFloat)listTravel {
+    CGFloat width = self.listGlass.bounds.size.width;
+    if (width <= 0) width = MIN(360, self.view.bounds.size.width - 84 - [self listLeading]);
+    return MAX(0, width) + [self listLeading];
+}
+// Landscape, where the feed has room for the rail, while the Feed Sidebar
+// setting is on. Unfolded portrait and a short pane keep the List button.
+- (BOOL)usesFeedRail {
+    if (!sDuoFeedSidebarEnabled || !self.subredditList || ApolloDuoSplitIsShortPane()) return NO;
+    CGSize size = self.view.bounds.size;
+    return size.width > size.height;
+}
+// Whether the rail shows: a thread paired beside the feed takes its place,
+// and the List button comes back.
+- (BOOL)showsFeedRail {
+    return [self usesFeedRail] && !self.postsColumnsPaired;
+}
+- (void)refreshFeedRailSelection {
+    if (!self.feedRail) return;
+    UINavigationController *feed = self.postsNavigation;
+    NSInteger selection = ApolloDuoFeedRailSelection(feed);
+    NSString *subreddit = ApolloDuoFeedRailSubreddit(feed);
+    if (self.feedRailPickDeadline > CACurrentMediaTime()) {
+        // The pick stands while the feed it left still shows, or the one it
+        // opened can't be named yet.
+        NSUInteger count = ApolloDuoFeedStackKeptCount(feed);
+        UIViewController *page = count ? feed.viewControllers[count - 1] : nil;
+        if (page == self.feedRailPickFrom || (selection < 0 && !subreddit.length)) {
+            selection = self.feedRailPickFeed;
+            subreddit = self.feedRailPickSubreddit;
+        } else {
+            self.feedRailPickDeadline = 0;
+        }
+    }
+    self.feedRail.selectedFeed = selection;
+    self.feedRail.selectedSubreddit = subreddit;
+}
+- (void)setFeedRailShown:(BOOL)shown {
+    self.feedRail.alpha = shown ? 1 : 0;
+    self.feedRail.transform = shown ? CGAffineTransformIdentity
+        : CGAffineTransformMakeTranslation(-ApolloDuoFeedRail.reservedWidth / 2, 0);
+    self.feedRail.userInteractionEnabled = shown;
+}
+- (void)layoutTrailingBackdrop:(BOOL)rail {
+    CGRect bounds = self.view.bounds;
+    CGFloat inset = self.view.safeAreaInsets.right;
+    self.trailingBackdrop.hidden = !rail || inset < 1;
+    if (self.trailingBackdrop.hidden) return;
+    self.trailingBackdrop.frame = CGRectMake(CGRectGetMaxX(bounds) - inset, 0, inset, CGRectGetHeight(bounds));
+    CGFloat scale = self.view.window.screen.scale ?: UIScreen.mainScreen.scale;
+    self.trailingDivider.frame = CGRectMake(0, 0, 1 / scale, CGRectGetHeight(bounds));
+    UIColor *backdrop = ApolloThemePageBackgroundColor() ?: UIColor.systemBackgroundColor;
+    UIColor *divider = ApolloThemeSeparatorColor() ?: UIColor.separatorColor;
+    if (![self.trailingBackdrop.backgroundColor isEqual:backdrop]) self.trailingBackdrop.backgroundColor = backdrop;
+    if (![self.trailingDivider.backgroundColor isEqual:divider]) self.trailingDivider.backgroundColor = divider;
+}
+// Above the drawer and its scrim: the drawer slides out from under the rail,
+// which stays usable while it is open.
+- (void)installFeedRail {
+    self.feedRail = [ApolloDuoFeedRail new];
+    self.feedRail.alpha = 0;
+    self.feedRail.userInteractionEnabled = NO;
+    __weak ApolloDuoSplitHost *weakRailHost = self;
+    self.feedRail.selectFeed = ^(NSInteger feed) { ApolloDuoFeedRailSelect(weakRailHost, feed); };
+    self.feedRail.selectSubreddit = ^(NSString *subreddit) { ApolloDuoFeedRailOpenSubreddit(weakRailHost, subreddit); };
+    self.feedRail.toggleSubreddits = ^{ [weakRailHost toggleList]; };
+    [self.view insertSubview:self.feedRail aboveSubview:self.listContainer];
+    ApolloLog(@"[DuoSplit] feed sidebar built");
+}
+- (void)layoutFeedRail:(BOOL)rail {
+    // Only built while the setting is on, so the List button's users carry
+    // no hidden rail or favorite icon loads. Turning it off gives back every
+    // inset and drawer row it held, as folding does.
+    if (!sDuoFeedSidebarEnabled) {
+        if (!self.feedRail) return;
+        ApolloDuoFeedRailRelease(self);
+        [self.feedRail removeFromSuperview];
+        self.feedRail = nil;
+        [self layoutTrailingBackdrop:NO];
+        ApolloLog(@"[DuoSplit] feed sidebar removed (turned off)");
+        return;
+    }
+    if (!self.feedRail && self.listContainer) [self installFeedRail];
+    if (!self.feedRail) return;
+    self.feedRail.filled = sDuoFeedSidebarStyle == ApolloDuoFeedSidebarStyleStandard;
+    self.feedRail.content = sDuoFeedSidebarContent;
+    [self layoutTrailingBackdrop:rail];
+    if (self.listOmitsRailRows != rail) {
+        // The list measures those rows again (ApolloDuoSplitListOmitsRailRows).
+        self.listOmitsRailRows = rail;
+        __weak ApolloDuoSplitHost *weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *list = weakSelf.subredditList.viewControllers.firstObject;
+            [ApolloDuoSplitFindTable(list.viewIfLoaded) reloadData];
+        });
+    }
+    self.feedRail.bounds = CGRectMake(0, 0, ApolloDuoFeedRail.reservedWidth, self.view.bounds.size.height);
+    self.feedRail.center = CGPointMake(ApolloDuoFeedRail.reservedWidth / 2, self.view.bounds.size.height / 2);
+    self.feedRail.showsModerator = ApolloDuoListShowsModerator(self.subredditList);
+    [self.feedRail reloadShortcuts];
+    [self refreshFeedRailSelection];
+    self.feedRail.subredditsSelected = self.listVisible;
+    // A push or Back moves the rail with its own transition.
+    if (self.feedRailTransitioning || self.postsNavigation.transitionCoordinator) return;
+    UIViewController *top = self.postsNavigation.topViewController;
+    ApolloDuoFeedRailApplyInsets(self, top, nil);
+    [self setFeedRailShown:rail && ApolloDuoFeedRailReservesPage(top)];
+}
+// The drawer's on-screen translation: -listTravel hidden, 0 shown.
+- (CGFloat)listOffset {
+    if (self.listContainer.hidden) return -[self listTravel];
+    return (self.listContainer.layer.presentationLayer ?: self.listContainer.layer).transform.m41;
+}
+
+#pragma mark - Drawer drags
+
+// A drag takes the drawer from wherever it is, including mid-spring. An
+// opening drag counts the list as shown from the start (prepared as a reveal,
+// and no Back can begin under it); the release then settles either way
+// through setListVisible:, carrying the finger's velocity into the spring.
+- (BOOL)beginListDrag:(BOOL)opening {
+    if (!self.subredditList || !self.view.window) return NO;
+    [self.view layoutIfNeeded];
+    CGFloat offset = [self listOffset];
+    CGFloat scrim = (self.listDismiss.layer.presentationLayer ?: self.listDismiss.layer).opacity;
+    if (self.listDismiss.hidden) scrim = 0;
+    [self.listContainer.layer removeAnimationForKey:@"ApolloDuoSlide"];
+    [self.listDismiss.layer removeAllAnimations];
+    self.listAnimationGeneration++;
+    if (opening && !self.listVisible) {
+        self.listVisible = YES;
+        [self prepareListReveal];
+    }
+    self.listDragging = YES;
+    self.listContainer.hidden = NO;
+    self.listDismiss.hidden = NO;
+    self.listDismiss.userInteractionEnabled = YES;
+    self.listDismiss.alpha = scrim;
+    self.listContainer.transform = CGAffineTransformMakeTranslation(offset, 0);
+    self.listDragStart = offset + [self listTravel];
+    ApolloLog(@"[DuoDrag] list drag began opening=%d shown=%.0f", opening, self.listDragStart);
+    return YES;
+}
+// `shown` is how much of the travel is on screen, 0 hidden to listTravel shown.
+- (void)moveListDrag:(CGFloat)shown {
+    if (!self.listDragging) return;
+    CGFloat travel = [self listTravel];
+    shown = ApolloDuoDragClamp(shown, travel);
+    self.listContainer.transform = CGAffineTransformMakeTranslation(shown - travel, 0);
+    self.listDismiss.alpha = travel > 0 ? shown / travel : 0;
+}
+- (void)endListDrag:(BOOL)show velocity:(CGFloat)velocity {
+    if (!self.listDragging) return;
+    ApolloLog(@"[DuoDrag] list drag ended show=%d velocity=%.0f", show, velocity);
+    [self setListVisible:show animated:!UIAccessibilityIsReduceMotionEnabled() velocity:velocity];
+}
+// Closing drags that start on the list itself: anywhere on the dimmed feed,
+// or in the list's trailing 28pt strip. A tap on the dimmed feed still hides
+// the list through listDismiss's own action.
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture shouldReceiveTouch:(UITouch *)touch {
+    if (gesture != self.listCloseStripPan) return YES;
+    CGPoint point = [touch locationInView:self.listContainer];
+    return point.x >= CGRectGetMaxX(self.listContainer.bounds) - 28;
+}
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gesture {
+    if (gesture != self.listClosePan && gesture != self.listCloseStripPan) return YES;
+    UIPanGestureRecognizer *pan = (id)gesture;
+    CGPoint translation = [pan translationInView:self.view];
+    CGPoint velocity = [pan velocityInView:self.view];
+    return self.listVisible && !ApolloDuoSplitIsResizing()
+        && ApolloDuoDragIsLeftward(translation.x, translation.y, velocity.x, velocity.y);
+}
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gesture
+        shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
+    // In the strip a row's own drag (unsubscribe) waits for this one; it
+    // fails at once on any motion that is not a leftward drag.
+    return gesture == self.listCloseStripPan && [other isKindOfClass:UIPanGestureRecognizer.class]
+        && !([other.view isKindOfClass:UIScrollView.class] && other == ((UIScrollView *)other.view).panGestureRecognizer);
+}
+- (void)listClosePanned:(UIPanGestureRecognizer *)pan {
+    ApolloFullFrameRateFollowGesture(pan, 0.5);
+    CGFloat dx = [pan translationInView:self.view].x;
+    CGFloat vx = [pan velocityInView:self.view].x;
+    switch (pan.state) {
+        case UIGestureRecognizerStateBegan:
+            [self beginListDrag:NO];
+            [self moveListDrag:self.listDragStart + dx];
+            break;
+        case UIGestureRecognizerStateChanged:
+            if (ApolloDuoSplitIsResizing()) {
+                pan.enabled = NO;
+                pan.enabled = YES;
+                break;
+            }
+            [self moveListDrag:self.listDragStart + dx];
+            break;
+        case UIGestureRecognizerStateEnded: {
+            CGFloat travel = [self listTravel];
+            CGFloat hidden = self.listDragStart - ApolloDuoDragClamp(self.listDragStart + dx, travel);
+            [self endListDrag:!ApolloDuoDragCommits(hidden, self.listDragStart, -vx) velocity:vx];
+            break;
+        }
+        case UIGestureRecognizerStateCancelled:
+        case UIGestureRecognizerStateFailed:
+            [self endListDrag:YES velocity:0];
+            break;
+        default:
+            break;
+    }
 }
 - (void)splitViewController:(UISplitViewController *)splitViewController willChangeToDisplayMode:(UISplitViewControllerDisplayMode)displayMode {
     if (!self.accountHeader) return;
@@ -805,8 +1293,11 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self scheduleSplitSafeAreaSync];
+    ApolloDuoUpdateDivider(self);
     if (self.subredditList) {
-        CGFloat width = MIN(360, self.view.bounds.size.width - 96);
+        BOOL rail = [self showsFeedRail];
+        CGFloat listLeading = [self listLeading];
+        CGFloat width = MIN(360, self.view.bounds.size.width - 84 - listLeading);
         BOOL portrait = self.view.bounds.size.width <= self.view.bounds.size.height;
         CGFloat bottom = CGRectGetMaxY(self.view.bounds) - 12;
         if (portrait) {
@@ -827,12 +1318,26 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
         self.listDismiss.frame = self.view.bounds;
         // Bounds/center stay independent of the presentation transform.
         self.listContainer.bounds = CGRectMake(0, 0, width, height);
-        self.listContainer.center = CGPointMake(12 + width / 2, 12 + height / 2);
+        self.listContainer.center = CGPointMake(listLeading + width / 2, 12 + height / 2);
         self.listGlass.frame = self.listContainer.bounds;
+        if (@available(iOS 26.0, *)) [self applyListCorners];
+        if (!self.pinnedPrompt.hidden) {
+            // Center in the open area beside the drawer, level with its middle.
+            CGFloat leading = listLeading + width;
+            CGFloat trailing = CGRectGetMaxX(self.view.bounds) - self.view.safeAreaInsets.right;
+            CGFloat available = MAX(0, trailing - leading - 48);
+            CGSize size = [self.pinnedPrompt systemLayoutSizeFittingSize:CGSizeMake(available, UILayoutFittingCompressedSize.height)
+                                           withHorizontalFittingPriority:UILayoutPriorityRequired
+                                                 verticalFittingPriority:UILayoutPriorityFittingSizeLevel];
+            self.pinnedPrompt.bounds = CGRectMake(0, 0, available, size.height);
+            self.pinnedPrompt.center = CGPointMake((leading + trailing) / 2, 12 + height / 2);
+        }
         // The drawer covers/intercepts its underlying controls. Keep the
         // navigation items installed so opening it never reflows the bar.
-        self.listButton.hidden = NO;
+        // The rail's Subreddits button stands in for List.
+        self.listButton.hidden = rail;
         self.splitButton.hidden = portrait;
+        [self layoutFeedRail:rail];
         // UIKit lays out the real controls in the title row, above the search
         // field. They follow their content column and the bar's safe area.
         UINavigationController *navigation = self.postsNavigation;
@@ -846,16 +1351,18 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
         // Carry the same control into full-width comments, just like List and
         // Split. Replacing it with the thread's standalone item makes its
         // glass and glyph disappear/reappear during the native push and Back.
-        self.feedLayoutButton.hidden = portrait || !supportsLayout;
+        // Portrait has no Split, so Layout sits beside List instead of
+        // crowding Apollo's trailing actions.
+        self.feedLayoutButton.hidden = !supportsLayout;
         [self applyFeedLayoutAvailability];
         if (self.feedControlsOwner != owner) {
-            ApolloNativeFeedSearchSetDuoControls(self.feedControlsOwner, nil, nil, nil);
+            ApolloNativeFeedSearchSetDuoControls(self.feedControlsOwner, nil, nil, nil, NO);
             self.feedControlsOwner = owner;
         }
         ApolloNativeFeedSearchSetDuoControls(owner,
             self.listButton.hidden ? nil : self.listBarItem,
             self.splitButton.hidden ? nil : self.splitBarItem,
-            self.feedLayoutButton.hidden ? nil : self.feedLayoutBarItem);
+            self.feedLayoutButton.hidden ? nil : self.feedLayoutBarItem, portrait);
     }
     if (!self.accountHeader) return;
     UISplitViewControllerDisplayMode displayMode = self.accountDisplayMode
@@ -884,6 +1391,11 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
     self.sidebarNavigationBar.frame = CGRectMake(sidebarRightEdge - 88,
         MAX(24, self.view.safeAreaInsets.top), 88, 58);
     self.profileBackButton.frame = CGRectMake(24, MAX(24, self.view.safeAreaInsets.top), 48, 48);
+    // A full-width gallery owns the leading bar area; its Back returns here.
+    BOOL galleryCovers = displayMode == UISplitViewControllerDisplayModeSecondaryOnly
+        && [detail.topViewController isKindOfClass:ApolloGalleryViewController.class];
+    if (self.sidebarNavigationBar.hidden != galleryCovers) self.sidebarNavigationBar.hidden = galleryCovers;
+    if (self.profileBackButton.hidden != galleryCovers) self.profileBackButton.hidden = galleryCovers;
     self.moreButton.hidden = hasDetail;
     self.accountsButton.hidden = hasDetail;
     // Match the native rail's 48pt platter and 24pt physical edge inset.
@@ -896,6 +1408,7 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
 }
 @end
 
+@class ApolloDuoPostsClosedThread;
 @interface ApolloDuoSplitState : NSObject
 @property(nonatomic, weak) UINavigationController *outer;
 @property(nonatomic, strong) UIViewController *root;
@@ -912,22 +1425,63 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
 // closes the thread first, so a second Back in the feed pane is redundant.
 @property(nonatomic, weak) UINavigationItem *feedBackHiddenItem;
 @property(nonatomic, strong) NSArray<UIViewController *> *lastSettings;
+// The Settings pages the split installed by itself (ApolloDuoSplitOpenDefault),
+// weakly. A detail stack that still matches them was not opened by the reader.
+@property(nonatomic, strong) NSPointerArray *automaticDetail;
 @property(nonatomic, copy) NSString *kind;
 @property(nonatomic, copy) NSString *sidebarTitle;
 // Pages preceding a visited profile stay in their original tab's Back stack.
 @property(nonatomic, copy) NSArray<UIViewController *> *profilePrefix;
 @property(nonatomic, strong) UIViewController *tabRoot;
 @property(nonatomic, copy) NSString *tabKind;
+// A picture of the Posts split a visited profile was opened from, for a Back
+// drag to slide in; the size it was taken at.
+@property(nonatomic, strong) UIView *profileBackPicture;
+@property(nonatomic) CGSize profileBackPictureSize;
+// The profile a Back left, for a forward swipe to bring back, with its
+// picture and the Posts pages it returned to (it counts while they show).
+@property(nonatomic, strong) UIViewController *profileForwardPage;
+@property(nonatomic, strong) UIView *profileForwardPicture;
+@property(nonatomic) CGSize profileForwardPictureSize;
+@property(nonatomic, copy) NSArray<UIViewController *> *profileForwardStack;
+@property(nonatomic, weak) UIViewController *profileForwardFeedTop;
+@property(nonatomic, weak) UIViewController *profileForwardDetailTop;
+// A cover drag in flight (ApolloDuoSplitBeginCoverDrag): the cover, which way
+// it goes, whether the destination slides in from a parallax offset, and what
+// a completed drag does under the cover.
+@property(nonatomic, strong) UIView *coverDrag;
+@property(nonatomic) BOOL coverDragForward;
+@property(nonatomic) BOOL coverDragParallax;
+// The commit gets a clean picture of what the drag left (taken before the
+// cover went up): a snapshot taken during the commit would show the cover.
+@property(nonatomic, copy) void (^coverDragCommit)(UIView *leftPicture);
+@property(nonatomic, strong) UIView *coverDragLeftPicture;
+// The Account detail page a split Back left (the split's own pops never reach
+// Apollo's forward pages), while the pages it returned to still show.
+@property(nonatomic, strong) UIViewController *accountForwardPage;
+@property(nonatomic, copy) NSArray<UIViewController *> *accountForwardStack;
 @property(nonatomic) BOOL selectingAccountShortcut;
 @property(nonatomic) BOOL changing;
 @property(nonatomic) BOOL postsTogglingSplit;
+// The thread the last close took from beside the feed, which a forward swipe
+// brings back (ApolloDuoSplitRestoreClosedThread) until something forgets it.
+@property(nonatomic, strong) ApolloDuoPostsClosedThread *closedThread;
+// A Back drag is closing the thread: the columns are laid out without it, but
+// its pages stay on the stack and its view stays in the window behind the feed
+// until the drag commits, so a cancelled drag never takes the thread away.
+@property(nonatomic) BOOL threadParked;
 @property(nonatomic) BOOL navigationBarWasHidden;
 @property(nonatomic) BOOL needsDefault;
+// When the folded Posts tab last showed its bare subreddit list (0 otherwise).
+@property(nonatomic) CFTimeInterval foldedListShownAt;
+// Unfolding from that list opens the pinned drawer instead of a feed.
+@property(nonatomic) BOOL pinListOnOpen;
 @property(nonatomic) BOOL halfWidthSidebar;
 @property(nonatomic, weak) id<UIViewControllerTransitionCoordinator> pendingNavigationTransition;
 @property(nonatomic, weak) UIViewController *searchBackPage;
 @property(nonatomic, strong) UIBarButtonItem *searchBackItem;
 @property(nonatomic) BOOL searchBackSupplementedNative;
+@property(nonatomic) BOOL sidebarHiddenForGallery;
 @end
 @implementation ApolloDuoSplitState @end
 
@@ -937,7 +1491,6 @@ static BOOL ApolloDuoSafeAreaInsetsMatch(UIEdgeInsets a, UIEdgeInsets b) {
 @implementation ApolloDuoSplitReference @end
 
 static char kDuoSplitState, kDuoSplitReference;
-static char kDuoSplitHingeInteraction, kDuoSplitHingeStatus;
 static BOOL sDuoSplitUpdateScheduled;
 static BOOL sDuoSplitUpdating;
 static NSHashTable<ApolloDuoSplitState *> *sDuoSplitDeferredPresentations;
@@ -958,21 +1511,85 @@ BOOL ApolloDuoSplitIsResizing(void) {
     return sDuoSplitResizingTabs != nil;
 }
 
+// With a video pinned above Apollo on the open display, the keyboard grows
+// the window (669x565 to 669x763). Switching layouts then rebuilt the stacks
+// under the field and closed its keyboard, so while a field is edited a
+// height-only change keeps the earlier layout. A new width still applies.
+static BOOL sDuoSplitInputHold, sDuoSplitEditing, sDuoSplitKeyboardShown;
+static CGSize sDuoSplitInputHeldSize;
+static NSUInteger sDuoSplitInputReleaseGeneration;
+
+static CGSize ApolloDuoSplitLiveSize(UITabBarController *tabs) {
+    return tabs == sDuoSplitResizingTabs ? sDuoSplitTargetSize : tabs.view.bounds.size;
+}
+
+CGSize ApolloDuoLayoutSize(CGSize size) {
+    return sDuoSplitInputHold && fabs(size.width - sDuoSplitInputHeldSize.width) < 0.5 ? sDuoSplitInputHeldSize : size;
+}
+
+static CGSize ApolloDuoSplitLayoutSize(UITabBarController *tabs) {
+    return ApolloDuoLayoutSize(ApolloDuoSplitLiveSize(tabs));
+}
+
+static void ApolloDuoSplitHoldForInput(NSString *reason) {
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    if (sDuoSplitInputHold || ![tabs isKindOfClass:UITabBarController.class] || !tabs.isViewLoaded) return;
+    sDuoSplitInputHold = YES;
+    sDuoSplitInputHeldSize = ApolloDuoSplitLiveSize(tabs);
+    ApolloLog(@"[DuoSplit] %@: holding the %.0fx%.0f layout", reason,
+              sDuoSplitInputHeldSize.width, sDuoSplitInputHeldSize.height);
+}
+
+static void ApolloDuoSplitReleaseInputHold(void) {
+    if (!sDuoSplitInputHold) return;
+    sDuoSplitInputHold = NO;
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    CGSize size = [tabs isKindOfClass:UITabBarController.class] ? ApolloDuoSplitLiveSize(tabs) : CGSizeZero;
+    ApolloLog(@"[DuoSplit] input ended: layout follows %.0fx%.0f again", size.width, size.height);
+    ApolloDuoSplitScheduleUpdate();
+}
+
 BOOL ApolloDuoSplitIsUnfolded(void) {
     if (!ApolloDeviceIsDuo()) return NO;
     UITabBarController *tabs = (id)ApolloMainTabBarController();
     if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone
         || ![tabs isKindOfClass:UITabBarController.class] || !tabs.isViewLoaded) return NO;
     if (tabs != sDuoSplitKnownTabs && ApolloDuoCurrentMode() == ApolloDuoModePhone) return NO;
-    CGSize size = tabs == sDuoSplitResizingTabs ? sDuoSplitTargetSize : tabs.view.bounds.size;
+    CGSize size = ApolloDuoSplitLayoutSize(tabs);
     return MIN(size.width, size.height) >= 600.0;
 }
 
 BOOL ApolloDuoSplitIsUnfoldedPortrait(void) {
     if (!ApolloDuoSplitIsUnfolded()) return NO;
     UITabBarController *tabs = (id)ApolloMainTabBarController();
-    CGSize size = tabs == sDuoSplitResizingTabs ? sDuoSplitTargetSize : tabs.view.bounds.size;
+    CGSize size = ApolloDuoSplitLayoutSize(tabs);
     return size.height > size.width;
+}
+
+BOOL ApolloDuoSplitIsShortPane(void) {
+    if (!ApolloDeviceIsDuo() || !NSThread.isMainThread) return NO;
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPhone
+        || ![tabs isKindOfClass:UITabBarController.class] || !tabs.isViewLoaded) return NO;
+    UIWindow *window = tabs.view.window;
+    UIScreen *screen = window.windowScene.screen ?: window.screen;
+    if (!window || !screen) return NO;
+    CGSize size = ApolloDuoLayoutSize(tabs == sDuoSplitResizingTabs ? sDuoSplitTargetSize : window.bounds.size);
+    CGSize screenSize = screen.bounds.size;
+    BOOL shortPane = ApolloDuoIsShortPane(size.width, size.height, screenSize.width, screenSize.height);
+    // Log each change of pose once, with the sizes that decided it.
+    static int sLastShortPane = -1;
+    if (sLastShortPane != (int)shortPane) {
+        sLastShortPane = shortPane;
+        ApolloLog(@"[DuoFeed] short pane=%d window=%@ screen=%@ safe=%@", shortPane,
+                  NSStringFromCGSize(size), NSStringFromCGSize(screenSize),
+                  NSStringFromUIEdgeInsets(window.safeAreaInsets));
+    }
+    return shortPane;
+}
+
+BOOL ApolloDuoSplitShowsFeedLayout(void) {
+    return ApolloDuoSplitIsUnfolded() || ApolloDuoSplitIsShortPane();
 }
 
 // Apollo's native navigation delegate tests a 70pt edge band in its view.
@@ -1026,10 +1643,15 @@ CGFloat ApolloDuoSplitTransitionContentWidth(UIView *view, CGFloat trailingInset
     CGFloat width = sDuoSplitTargetSize.width;
     if (state.feed && state.split && MIN(sDuoSplitTargetSize.width, sDuoSplitTargetSize.height) >= 600) {
         if (owner.navigationController == state.primary) return MIN(360, width - 96);
-        BOOL paired = state.host.postsSplitEnabled && sDuoSplitTargetSize.width > sDuoSplitTargetSize.height && (state.secondary.viewControllers.count > 1 || state.feed.viewControllers.count > 1);
+        BOOL landscape = sDuoSplitTargetSize.width > sDuoSplitTargetSize.height;
+        BOOL paired = state.host.postsSplitEnabled && landscape && (state.secondary.viewControllers.count > 1 || state.feed.viewControllers.count > 1);
         if (paired) width *= 0.5;
         BOOL feedColumn = paired && owner.navigationController == state.feed;
-        return MAX(0, width - (!feedColumn && sDuoSplitTargetSize.width > sDuoSplitTargetSize.height ? trailingInset : 0));
+        // Feed pages sit beside the leading rail while it's on, unless a thread pairs.
+        CGFloat rail = sDuoFeedSidebarEnabled && landscape && !feedColumn && state.host.subredditList
+            && owner.navigationController == state.feed
+            && ApolloDuoFeedRailReservesPage(owner) ? ApolloDuoFeedRail.reservedWidth : 0;
+        return MAX(0, width - rail - (!feedColumn && landscape ? trailingInset : 0));
     }
     if (state.split && width >= 800.0 && width > sDuoSplitTargetSize.height) {
         UISplitViewController *split = state.split;
@@ -1062,6 +1684,11 @@ UINavigationController *ApolloDuoSplitDetailNavigation(UINavigationController *n
     return state.split && !state.changing ? (state.feed && !state.host.postsShowingDetail ? state.feed : state.secondary) : nav;
 }
 
+UINavigationController *ApolloDuoSplitFeedNavigation(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    return state.split && !state.changing ? state.feed : nil;
+}
+
 BOOL ApolloDuoSplitAllowsNavigationSwipe(UINavigationController *nav) {
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
     if (state.changing) return NO;
@@ -1089,11 +1716,52 @@ CGRect ApolloDuoSplitContentFrame(UIViewController *controller, UIView *coordina
     // safe-area guide, rather than its full bounds, is the visible column.
     UIView *view = nav.view;
     UIEdgeInsets insets = view.safeAreaInsets;
+    UIViewController *page = controller == nav ? nil : controller;
+    while (page.parentViewController && page.parentViewController != nav) page = page.parentViewController;
+    UIView *pageView = page.parentViewController == nav ? page.viewIfLoaded : nil;
     // Center across the whole detail pane, including its trailing navigation
     // strip. Only the leading sidebar is excluded from this alignment band.
-    insets.right = 0.0;
+    // Beside the feed rail a divider stands before the trailing rail, so the
+    // feed centers between the two dividers instead (the host's safe edge; the
+    // feed navigation's own runs past it by the bar's trailing gap). So does a
+    // thread Split View is moving into or out of its own column: it stands
+    // full width beside the rail meanwhile, and centering it across the
+    // trailing rail would shift its media as it joins or leaves the feed.
+    BOOL besideRail = [state.host showsFeedRail]
+        && (nav == state.feed || (state.host.postsShowingDetail && !state.host.postsColumnsPaired));
+    if (besideRail) {
+        insets.right = state.host.view.safeAreaInsets.right;
+        // The navigation's leading inset follows the page on top (the rail);
+        // a page under it keeps its own reserve,
+        // also while it is off screen with no safe area of its own.
+        if (nav == state.feed && pageView)
+            insets.left = state.host.view.safeAreaInsets.left + ApolloDuoPostsLeadingReserve(state.host, page);
+    } else {
+        insets.right = 0.0;
+    }
     CGRect content = UIEdgeInsetsInsetRect(view.bounds, insets);
-    return [coordinateView convertRect:content fromView:view];
+    CGRect column = [coordinateView convertRect:content fromView:view];
+    // A drag shifts the pane's contents by its sublayerTransform; measure at rest,
+    // or a title laid out mid-drag keeps the offset.
+    CATransform3D drag = view.layer.sublayerTransform;
+    if (coordinateView != view && CATransform3DIsAffine(drag) && [coordinateView isDescendantOfView:view])
+        column = CGRectOffset(column, drag.m41, drag.m42);
+    // A page rests at its navigation view's origin, but a push parks the
+    // outgoing page at its parallax offset as soon as an interactive peek
+    // begins. Map views inside the page through the page at rest, so what
+    // lays out mid-transition moves with the page instead of across it.
+    if (pageView && [coordinateView isDescendantOfView:pageView]) {
+        column.origin.x = CGRectGetMinX([coordinateView convertRect:content fromView:pageView]);
+    }
+    return column;
+}
+
+// Media covering the screen from a column's navigation view covers the whole
+// split instead: the tab's own navigation view, which holds every column and
+// is the view it would have covered on the cover display. Nil leaves it alone.
+static UIView *ApolloDuoSplitMediaSurface(ApolloDuoSplitState *state, UINavigationController *nav) {
+    if (!state.split || (nav != state.feed && nav != state.secondary && nav != state.primary)) return nil;
+    return state.outer.viewIfLoaded;
 }
 
 BOOL ApolloDuoSplitIsAccountFeedController(UIViewController *controller) {
@@ -1117,8 +1785,6 @@ BOOL ApolloDuoSplitIsOwnAccountController(UIViewController *controller) {
     }
     return NO;
 }
-
-static NSUInteger ApolloDuoFeedStackKeptCount(UINavigationController *feed);
 
 BOOL ApolloDuoSplitSuppressesFeedActions(UIViewController *controller) {
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(controller.navigationController, NO);
@@ -1220,8 +1886,19 @@ BOOL ApolloDuoSplitIsSidebarController(UIViewController *controller) {
 BOOL ApolloDuoSplitDismissPostsList(UINavigationController *nav) {
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
     if (!state.split || !state.feed || state.changing || !state.host.listVisible) return NO;
+    // A pinned drawer has no feed behind it; the tab reselect does nothing.
+    if (state.host.listPinned) {
+        ApolloLog(@"[PostsTab] Kept the pinned subreddit list open");
+        return YES;
+    }
     [state.host setListVisible:NO animated:!UIAccessibilityIsReduceMotionEnabled()];
+    ApolloLog(@"[PostsTab] Closed subreddit list");
     return YES;
+}
+
+BOOL ApolloDuoSplitPostsListCanClose(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    return state.split && state.feed && !state.changing && state.host.listVisible && !state.host.listPinned;
 }
 
 // A Posts-tab reselect at the feed root reveals the drawer. Other tabs and the
@@ -1244,7 +1921,7 @@ BOOL ApolloDuoSplitShowSidebar(UINavigationController *nav) {
 // Never infer Duo merely from a landscape iPhone. Its native trailing tab bar
 // or established Duo mode must be present, and two useful columns must fit.
 static BOOL ApolloDuoSplitShouldOpen(UITabBarController *tabs) {
-    CGSize size = tabs == sDuoSplitResizingTabs ? sDuoSplitTargetSize : tabs.view.bounds.size;
+    CGSize size = ApolloDuoSplitLayoutSize(tabs);
     if (ApolloDuoRailHasVisibleSideBar() || ApolloDuoCurrentMode() == ApolloDuoModeOpen) {
         sDuoSplitKnownTabs = tabs;
     }
@@ -1260,38 +1937,6 @@ static BOOL ApolloDuoSplitWantsHalfWidth(UITabBarController *tabs) {
     return !CGRectIsNull(ApolloDuoActiveVerticalDivision(tabs.view));
 }
 
-// The hinge interaction only prompts a re-check of that region. Resolve the
-// iOS 27.1 API dynamically so 26 SDK device builds and older iPhones work.
-
-static void ApolloDuoSplitObserveHinge(UITabBarController *tabs) {
-    if (objc_getAssociatedObject(tabs, &kDuoSplitHingeInteraction)) return;
-    if (@available(iOS 27.1, *)) {
-        Class cls = NSClassFromString(@"UIHingeInteraction");
-        if (!cls) return;
-        __weak UITabBarController *weakTabs = tabs;
-        void (^handler)(id, id) = ^(__unused id interaction, id update) {
-            UITabBarController *owner = weakTabs;
-            if (!owner) return;
-            id hinge = ((id (*)(id, SEL))objc_msgSend)(update, NSSelectorFromString(@"hinge"));
-            NSInteger status = hinge ? ((NSInteger (*)(id, SEL))objc_msgSend)(hinge, NSSelectorFromString(@"status")) : 0;
-            NSInteger previous = [objc_getAssociatedObject(owner, &kDuoSplitHingeStatus) integerValue];
-            if (previous == status) return;
-            objc_setAssociatedObject(owner, &kDuoSplitHingeStatus, @(status), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-            ApolloLog(@"[DuoSplit] hinge status %ld -> %ld; re-checking the division region", (long)previous, (long)status);
-            // Defer containment work out of UIKit's interaction delivery. The
-            // normal update also prepares the tabs that are not selected.
-            ApolloDuoSplitScheduleUpdate();
-            // The division region may publish a beat after the hinge reading;
-            // check once more instead of depending on the hinge update rate.
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{ ApolloDuoSplitScheduleUpdate(); });
-        };
-        id<UIInteraction> interaction = ((id (*)(id, SEL, id))objc_msgSend)([cls alloc], NSSelectorFromString(@"initWithUpdateHandler:"), handler);
-        objc_setAssociatedObject(tabs, &kDuoSplitHingeInteraction, interaction, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        [tabs.view addInteraction:interaction];
-    }
-}
-
 static void ApolloDuoSplitApplySidebarWidth(ApolloDuoSplitState *state, BOOL halfWidth) {
     UISplitViewController *split = state.split;
     if (!split) return;
@@ -1301,20 +1946,31 @@ static void ApolloDuoSplitApplySidebarWidth(ApolloDuoSplitState *state, BOOL hal
     CGSize canvas = sDuoSplitResizingTabs ? sDuoSplitTargetSize : state.host.view.bounds.size;
     BOOL postsLandscape = state.feed && canvas.width > canvas.height;
     CGFloat half = canvas.width * 0.5;
-    // UIKit may keep an earlier sidebar width across column replacement.
-    // Bound both ends for Posts so its actual divider stays at the midpoint.
-    CGFloat maximum = postsLandscape ? half : (state.feed || halfWidth ? CGFLOAT_MAX : 420.0);
+    // Keep UIKit's actual columns authoritative. The grip updates the requested
+    // width; no snapshots, private recognizer changes, or navigation handoffs.
+    CGFloat postsWidth = half;
+    // Unselected tabs are laid out too; read the fold as they will show it.
+    CGRect fold = ApolloDuoLayoutVerticalDivision(state.host.view);
+    if (postsLandscape && CGRectIsNull(fold)) {
+        double share = [NSUserDefaults.standardUserDefaults doubleForKey:UDKeyDuoDividerFeedShare];
+        if (!(share > 0 && share < 1) || !isfinite(share)) share = 0.5;
+        CGFloat inset = MAX(state.host.view.safeAreaInsets.right, state.secondary.view.safeAreaInsets.right);
+        postsWidth = ApolloDuoDividerClamp(state.host.dividerPreviewWidth ? state.host.dividerPreviewWidth.doubleValue : share * canvas.width,
+                                           canvas.width, inset);
+    }
+    // Pin the requested width so ordinary swipes never resize the divider.
+    CGFloat maximum = postsLandscape ? postsWidth : (state.feed || halfWidth ? CGFLOAT_MAX : 420.0);
     // Settings' widest native row is "Touch ID & Passcode" + its value +
     // disclosure: a third of the flat inner display (~317pt) cut "Off" to "O".
     // Give that sidebar enough room for the value at the default text size.
     CGFloat sidebarMinimum = [state.kind isEqualToString:@"settings"] ? 340.0 : 240.0;
-    CGFloat minimum = postsLandscape ? half : sidebarMinimum;
+    CGFloat minimum = postsLandscape ? postsWidth : sidebarMinimum;
     if (split.maximumPrimaryColumnWidth != maximum) split.maximumPrimaryColumnWidth = maximum;
     if (split.minimumPrimaryColumnWidth != minimum) split.minimumPrimaryColumnWidth = minimum;
     CGFloat fraction = halfWidth || state.feed ? 0.5 : 1.0 / 3.0;
+    if (postsLandscape && canvas.width > 0) fraction = postsWidth / canvas.width;
     if (halfWidth && !state.feed && canvas.width > 0.0) {
         // End the sidebar at the fold itself rather than an assumed midpoint.
-        CGRect fold = ApolloDuoActiveVerticalDivision(state.host.view);
         if (!CGRectIsNull(fold)) fraction = MIN(0.7, MAX(0.3, CGRectGetMinX(fold) / canvas.width));
     }
     if (split.preferredPrimaryColumnWidthFraction != fraction) split.preferredPrimaryColumnWidthFraction = fraction;
@@ -1328,6 +1984,98 @@ static void ApolloDuoSplitApplySidebarWidth(ApolloDuoSplitState *state, BOOL hal
         split.preferredDisplayMode = UISplitViewControllerDisplayModeOneBesideSecondary;
         [split showColumn:UISplitViewControllerColumnPrimary];
     }
+}
+
+// Only an idle, visible Posts pair offers resizing. The fold retains its
+// natural division and never overwrites the saved flat-display preference.
+static BOOL ApolloDuoDividerVisible(ApolloDuoSplitHost *host) {
+    return host.postsColumnsPaired && host.viewIfLoaded.window && !host.listVisible
+        && !host.columnScrub && !host.columnsSliding
+        && host.view.bounds.size.width > host.view.bounds.size.height
+        && CGRectIsNull(ApolloDuoActiveVerticalDivision(host.view));
+}
+static BOOL ApolloDuoDividerAvailable(ApolloDuoSplitHost *host) {
+    if (!ApolloDuoDividerVisible(host) || host.postsTransitionSnapshot.window
+        || sDuoSplitResizingTabs || sDuoFeedLayoutChanging) return NO;
+    for (UIViewController *vc = host; vc; vc = vc.parentViewController)
+        if (vc.presentedViewController || vc.transitionCoordinator || vc.isBeingDismissed) return NO;
+    UINavigationController *thread = (id)[host.split viewControllerForColumn:UISplitViewControllerColumnSecondary];
+    return !host.postsNavigation.transitionCoordinator && !thread.transitionCoordinator
+        && !host.postsNavigation.topViewController.presentedViewController
+        && !thread.topViewController.presentedViewController;
+}
+
+// Texture redraws text asynchronously, a frame or more after a resize gives
+// its layer new bounds; meanwhile the layer stretches the old bitmap to fit.
+// The divider resizes both columns every frame, so the text would stay
+// stretched for the whole drag. Draw it synchronously while the divider is
+// held: each redraw then lands in the same frame as its new bounds.
+static void ApolloDuoDividerHoldText(CALayer *layer, NSHashTable *held) {
+    id node = ApolloSendObject(layer, @selector(asyncdisplaykit_node));
+    if (node && ![held containsObject:node]
+        && ((ApolloClassASTextNode && [node isKindOfClass:ApolloClassASTextNode])
+            || (ApolloClassASTextNode2 && [node isKindOfClass:ApolloClassASTextNode2]))
+        && ((BOOL (*)(id, SEL))objc_msgSend)(node, @selector(displaysAsynchronously))) {
+        [held addObject:node];
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(node, @selector(setDisplaysAsynchronously:), NO);
+    }
+    for (CALayer *sublayer in layer.sublayers) ApolloDuoDividerHoldText(sublayer, held);
+}
+
+static void ApolloDuoDividerReleaseText(ApolloDuoSplitHost *host) {
+    if (!host.dividerHeldText.count) return;
+    // The release's own relayout redraws once more; keep it synchronous so it
+    // can't stretch either. Restore after it lands, unless a new drag has
+    // taken the text over by then.
+    NSUInteger generation = ++host.dividerHeldTextGeneration;
+    __weak ApolloDuoSplitHost *weakHost = host;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        ApolloDuoSplitHost *strongHost = weakHost;
+        if (!strongHost || strongHost.dividerHeldTextGeneration != generation || strongHost.dividerGrip.dragging) return;
+        NSHashTable *held = strongHost.dividerHeldText;
+        strongHost.dividerHeldText = nil;
+        for (id node in held)
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(node, @selector(setDisplaysAsynchronously:), YES);
+        ApolloLog(@"[DuoDivider] restored %lu text node(s)", (unsigned long)held.count);
+    });
+}
+
+static void ApolloDuoUpdateDivider(ApolloDuoSplitHost *host) {
+    if (!host.postsNavigation) return;
+    if (!host.dividerGrip) {
+        host.dividerGrip = [[ApolloDuoSplitDivider alloc] initWithFrame:CGRectZero];
+        __weak ApolloDuoSplitHost *weakHost = host;
+        host.dividerGrip.canBegin = ^BOOL { return ApolloDuoDividerAvailable(weakHost); };
+        host.dividerGrip.changeWidth = ^(CGFloat width, BOOL commit) {
+            ApolloDuoSplitHost *strongHost = weakHost;
+            if (!strongHost) return;
+            ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(strongHost.postsNavigation, NO);
+            if (!state || state.host != strongHost) return;
+            if (commit) [NSUserDefaults.standardUserDefaults setDouble:width / MAX(1, strongHost.view.bounds.size.width)
+                                                                forKey:UDKeyDuoDividerFeedShare];
+            strongHost.dividerPreviewWidth = strongHost.dividerGrip.dragging ? @(width) : nil;
+            // Before this frame's layout gives the text new bounds.
+            if (strongHost.dividerGrip.dragging) {
+                strongHost.dividerHeldTextGeneration++;
+                if (!strongHost.dividerHeldText) strongHost.dividerHeldText = [NSHashTable weakObjectsHashTable];
+                ApolloDuoDividerHoldText(strongHost.split.view.layer, strongHost.dividerHeldText);
+            } else {
+                ApolloDuoDividerReleaseText(strongHost);
+            }
+            ApolloDuoSplitApplySidebarWidth(state, state.halfWidthSidebar);
+            [strongHost.split.view setNeedsLayout];
+            [strongHost.split.view layoutIfNeeded];
+            [strongHost.view setNeedsLayout];
+        };
+        [host.view addSubview:host.dividerGrip];
+    }
+    UIViewController *thread = [host.split viewControllerForColumn:UISplitViewControllerColumnSecondary];
+    // The secondary navigation view spans the canvas on Duo; UIKit insets
+    // its content behind the primary. The feed edge is the actual divider.
+    CGRect frame = [host.postsNavigation.view convertRect:host.postsNavigation.view.bounds toView:host.view];
+    CGFloat inset = MAX(host.view.safeAreaInsets.right, thread.view.safeAreaInsets.right);
+    [host.dividerGrip updateWithDivider:CGRectGetMaxX(frame) trailingInset:inset
+                               enabled:ApolloDuoDividerVisible(host) && CGRectGetMaxX(frame) > 0];
 }
 
 BOOL ApolloDuoRequiresSubredditEnhancements(void) {
@@ -1344,6 +2092,14 @@ static BOOL ApolloDuoPostsUsesSplit(ApolloDuoSplitState *state) {
 }
 
 
+// Gallery View is a grid over its source listing, so it is a feed page too.
+// As a thread page it sat in the comments pane with the feed column covering
+// part of it; on the feed stack it uses the full width like any other feed.
+static BOOL ApolloDuoIsFeedPage(UIViewController *page) {
+    return (ApolloClassPostsViewController && [page isKindOfClass:ApolloClassPostsViewController])
+        || [page isKindOfClass:ApolloGalleryViewController.class];
+}
+
 // Feed pages (subreddits and multireddits, whether opened from a split link or
 // pushed while the split was off) belong on the feed stack; only the pages
 // above the last of them are thread pages for the right pane.
@@ -1353,14 +2109,547 @@ static NSUInteger ApolloDuoFeedStackKeptCount(UINavigationController *feed) {
     NSUInteger kept = MIN(pages.count, (NSUInteger)1);
     for (NSUInteger index = 1; index < pages.count; index++) {
         UIViewController *page = pages[index];
-        if ([objc_getAssociatedObject(page, &kDuoFeedLinkPage) boolValue]
-            || (ApolloClassPostsViewController && [page isKindOfClass:ApolloClassPostsViewController])) kept = index + 1;
+        if ([objc_getAssociatedObject(page, &kDuoFeedLinkPage) boolValue] || ApolloDuoIsFeedPage(page)) kept = index + 1;
     }
     return kept;
 }
 
+// Feed pages keep the rail's width beside them whether or not they are on top,
+// so opening and closing a post never re-measures the feed. So does a post on
+// the feed's own stack, which keeps the rail beside it. Every other page uses
+// the full width.
+static char kDuoFeedRailInset;
+static BOOL ApolloDuoFeedRailReservesPage(UIViewController *page) {
+    if (!page) return NO;
+    // The empty feed's placeholder, while the pinned drawer waits for a pick.
+    if (page.class == UIViewController.class || ApolloDuoIsFeedPage(page)
+        || [objc_getAssociatedObject(page, &kDuoFeedLinkPage) boolValue]) return YES;
+    return ApolloClassCommentsViewController && [page isKindOfClass:ApolloClassCommentsViewController];
+}
+
+// The rail's share of a controller's additionalSafeAreaInsets.left. Applied
+// as a difference, so insets other code sets stay as they are.
+static void ApolloDuoSetFeedRailInset(UIViewController *controller, CGFloat inset) {
+    if (!controller) return;
+    CGFloat previous = [objc_getAssociatedObject(controller, &kDuoFeedRailInset) doubleValue];
+    if (fabs(previous - inset) < 0.5) return;
+    UIEdgeInsets insets = controller.additionalSafeAreaInsets;
+    insets.left += inset - previous;
+    controller.additionalSafeAreaInsets = insets;
+    objc_setAssociatedObject(controller, &kDuoFeedRailInset, fabs(inset) < 0.5 ? nil : @(inset),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Beside the rail, UIKit lays the feed's bar out flush against its trailing
+// rail (no margin past the safe area there, 20pt on the leading side), which
+// put the search field and the bar's buttons right on the divider. The feed
+// navigation takes this much more on its trailing edge and each page gives it
+// back, so the bar keeps 20pt from the divider while the posts keep their width.
+static const CGFloat kDuoFeedRailTrailingGap = 20;
+static char kDuoFeedRailTrailingInset;
+static void ApolloDuoSetFeedRailTrailingInset(UIViewController *controller, CGFloat inset) {
+    if (!controller) return;
+    CGFloat previous = [objc_getAssociatedObject(controller, &kDuoFeedRailTrailingInset) doubleValue];
+    if (fabs(previous - inset) < 0.5) return;
+    UIEdgeInsets insets = controller.additionalSafeAreaInsets;
+    insets.right += inset - previous;
+    controller.additionalSafeAreaInsets = insets;
+    objc_setAssociatedObject(controller, &kDuoFeedRailTrailingInset, fabs(inset) < 0.5 ? nil : @(inset),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// What a page keeps clear on its leading edge: the feed rail beside feed
+// pages, nothing elsewhere.
+static CGFloat ApolloDuoPostsLeadingReserve(ApolloDuoSplitHost *host, UIViewController *page) {
+    if (!page || ![host showsFeedRail]) return 0;
+    return ApolloDuoFeedRailReservesPage(page) ? ApolloDuoFeedRail.reservedWidth : 0;
+}
+
+// The feed navigation controller takes the reserve of the page on top (or
+// arriving), so its bar's title and search field clear the rail. Each page's
+// own inset makes up the difference, so no page changes width when another
+// comes or goes, including one a Back is taking off.
+static void ApolloDuoFeedRailApplyInsets(ApolloDuoSplitHost *host, UIViewController *top, UIViewController *leaving) {
+    UINavigationController *feed = host.postsNavigation;
+    if (!feed) return;
+    CGFloat navigation = ApolloDuoPostsLeadingReserve(host, top);
+    ApolloDuoSetFeedRailInset(feed, navigation);
+    CGFloat gap = [host showsFeedRail] && host.view.safeAreaInsets.right >= 1 ? kDuoFeedRailTrailingGap : 0;
+    ApolloDuoSetFeedRailTrailingInset(feed, gap);
+    NSMutableArray<UIViewController *> *pages = [feed.viewControllers mutableCopy];
+    if (leaving && ![pages containsObject:leaving]) [pages addObject:leaving];
+    for (UIViewController *page in pages) {
+        ApolloDuoSetFeedRailInset(page, ApolloDuoPostsLeadingReserve(host, page) - navigation);
+        ApolloDuoSetFeedRailTrailingInset(page, -gap);
+    }
+    // Feed & Thread's Split View toggle shows a thread's own stack full width
+    // beside the rail while the columns move. It takes the same room, so the
+    // thread neither slides under the rail nor jumps when it joins the feed.
+    UINavigationController *thread = ApolloDuoSplitStateForNavigation(feed, NO).secondary;
+    if (!thread || thread == feed) return;
+    BOOL besideRail = [host showsFeedRail] && host.postsShowingDetail && !host.postsColumnsPaired;
+    CGFloat threadGap = besideRail ? gap : 0;
+    ApolloDuoSetFeedRailInset(thread, besideRail ? ApolloDuoFeedRail.reservedWidth : 0);
+    ApolloDuoSetFeedRailTrailingInset(thread, threadGap);
+    for (UIViewController *page in thread.viewControllers) {
+        ApolloDuoSetFeedRailInset(page, 0);
+        ApolloDuoSetFeedRailTrailingInset(page, -threadGap);
+    }
+}
+
+// Gives back every inset the rail took, before the feed's pages leave it.
+static void ApolloDuoFeedRailRelease(ApolloDuoSplitHost *host) {
+    UINavigationController *feed = host.postsNavigation;
+    for (UIViewController *page in feed.viewControllers) {
+        ApolloDuoSetFeedRailInset(page, 0);
+        ApolloDuoSetFeedRailTrailingInset(page, 0);
+    }
+    ApolloDuoSetFeedRailInset(feed, 0);
+    ApolloDuoSetFeedRailTrailingInset(feed, 0);
+    UINavigationController *thread = ApolloDuoSplitStateForNavigation(feed, NO).secondary;
+    if (thread != feed) {
+        for (UIViewController *page in thread.viewControllers) ApolloDuoSetFeedRailTrailingInset(page, 0);
+        ApolloDuoSetFeedRailInset(thread, 0);
+        ApolloDuoSetFeedRailTrailingInset(thread, 0);
+    }
+    [host setFeedRailShown:NO];
+    if (host.listOmitsRailRows) {
+        // The list leaves with every row again.
+        host.listOmitsRailRows = NO;
+        UITableView *list = ApolloDuoSplitFindTable(host.subredditList.viewControllers.firstObject.viewIfLoaded);
+        dispatch_async(dispatch_get_main_queue(), ^{ [list reloadData]; });
+    }
+}
+
+// Feed & Thread: a thread pairing beside the feed takes the rail and the
+// trailing divider away, and closing it brings them back. Layout set them
+// with animations off (the columns replay their own geometry), so they move
+// from where they were over the columns' duration.
+static void ApolloDuoFeedRailAnimateChange(ApolloDuoSplitHost *host, BOOL railWasShown, BOOL backdropWasHidden,
+                                           NSTimeInterval duration) {
+    if (!host.feedRail) return;
+    BOOL shown = host.feedRail.alpha > 0.5;
+    if (shown != railWasShown) {
+        [UIView performWithoutAnimation:^{ [host setFeedRailShown:railWasShown]; }];
+        [UIView animateWithDuration:duration delay:0 options:UIViewAnimationOptionCurveEaseInOut
+                         animations:^{ [host setFeedRailShown:shown]; } completion:nil];
+        ApolloLog(@"[DuoFeedRail] %@", shown ? @"back as the paired thread closed" : @"hidden for a paired thread");
+    }
+    if (host.trailingBackdrop.hidden != backdropWasHidden) {
+        CATransition *fade = [CATransition animation];
+        fade.type = kCATransitionFade;
+        fade.duration = duration;
+        [host.trailingBackdrop.layer addAnimation:fade forKey:@"ApolloDuoFade"];
+    }
+}
+
+// UIKit scrubs an interactive Back's animations only inside its own
+// container; the rail lives outside it. So while a feed transition runs, each
+// frame reads where the moving page actually is on screen: the rail shows as
+// much as that page has uncovered the feed.
+@interface ApolloDuoFeedTransitionTicker : NSObject
+@property(nonatomic, weak) ApolloDuoSplitHost *host;
+@end
+
+static CGFloat ApolloDuoPresentedOffset(UIView *view, UIView *container) {
+    CALayer *layer = view.layer.presentationLayer ?: view.layer;
+    CALayer *reference = container.layer.presentationLayer ?: container.layer;
+    if (!layer || !reference) return 0;
+    return [layer convertPoint:CGPointZero toLayer:reference].x;
+}
+
+static void ApolloDuoFeedTransitionTick(ApolloDuoSplitHost *host) {
+    UINavigationController *feed = host.postsNavigation;
+    UIView *container = feed.viewIfLoaded;
+    if (!container) return;
+    CGFloat travel = MAX(1, CGRectGetWidth(container.bounds));
+    UIViewController *thread = host.feedTransitionThread;
+    if (thread.isViewLoaded && [host showsFeedRail]) {
+        CGFloat shown = MAX(0, MIN(1, ApolloDuoPresentedOffset(thread.view, container) / travel));
+        host.feedRail.alpha = shown;
+        host.feedRail.transform = CGAffineTransformMakeTranslation(-(1 - shown) * ApolloDuoFeedRail.reservedWidth / 2, 0);
+    }
+}
+
+@implementation ApolloDuoFeedTransitionTicker
+- (void)tick:(__unused CADisplayLink *)link { ApolloDuoFeedTransitionTick(self.host); }
+@end
+
+static void ApolloDuoFeedTransitionStopTracking(ApolloDuoSplitHost *host) {
+    if (host.feedTransitionLink) ApolloFullFrameRateEnd(0.1);
+    [host.feedTransitionLink invalidate];
+    host.feedTransitionLink = nil;
+    host.feedTransitionThread = nil;
+}
+
+// `thread` is the page between the feed and the rail in this transition (a
+// full-width page arriving over a feed page, or leaving one), nil when the
+// rail stays.
+static void ApolloDuoFeedTransitionStartTracking(ApolloDuoSplitHost *host, UIViewController *thread) {
+    ApolloDuoFeedTransitionStopTracking(host);
+    host.feedTransitionThread = thread;
+    ApolloDuoFeedTransitionTicker *ticker = [ApolloDuoFeedTransitionTicker new];
+    ticker.host = host;
+    host.feedTransitionLink = [CADisplayLink displayLinkWithTarget:ticker selector:@selector(tick:)];
+    // The rail moves at the display's full rate, with the pages UIKit slides
+    // beside it.
+    ApolloDisplayLinkUsesFullFrameRate(host.feedTransitionLink);
+    ApolloFullFrameRateBegin();
+    [host.feedTransitionLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+}
+
+// A push or Back on the feed. The rail fades out under an arriving page that
+// takes the full width and back in with the feed; an interactive Back moves
+// it with the finger.
+static void ApolloDuoFeedRailFollowNavigation(ApolloDuoSplitHost *host) {
+    UINavigationController *feed = host.postsNavigation;
+    if (!host.feedRail || !feed) return;
+    // While the split moves its stacks (opening, the Split View toggle, a
+    // fold), layout places the rail once they settle. A fold has already
+    // given the insets back (ApolloDuoFeedRailRelease); applying them again
+    // here sent the thread's pages to the cover 20pt too wide.
+    if (ApolloDuoSplitStateForNavigation(feed, NO).changing) return;
+    id<UIViewControllerTransitionCoordinator> coordinator = feed.transitionCoordinator;
+    UIViewController *to = [coordinator viewControllerForKey:UITransitionContextToViewControllerKey] ?: feed.topViewController;
+    UIViewController *from = [coordinator viewControllerForKey:UITransitionContextFromViewControllerKey];
+    ApolloDuoFeedRailApplyInsets(host, to, from);
+    BOOL shown = [host showsFeedRail] && ApolloDuoFeedRailReservesPage(to);
+    if (!coordinator) {
+        [host setFeedRailShown:shown];
+        __weak ApolloDuoSplitHost *weakSelectionHost = host;
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelectionHost refreshFeedRailSelection]; });
+        [host.view setNeedsLayout];
+        return;
+    }
+    host.feedRailTransitioning = YES;
+    // Between a feed page and a full-width page, the rail follows that page
+    // frame by frame.
+    BOOL railMoves = ApolloDuoFeedRailReservesPage(to) != ApolloDuoFeedRailReservesPage(from);
+    UIViewController *thread = railMoves ? (ApolloDuoFeedRailReservesPage(to) ? from : to) : nil;
+    ApolloDuoFeedTransitionStartTracking(host, thread);
+    if (shown && thread) host.feedRail.userInteractionEnabled = NO;
+    __weak ApolloDuoSplitHost *weakHost = host;
+    __weak UIViewController *weakFrom = from;
+    [coordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
+        ApolloDuoSplitHost *live = weakHost;
+        // Rail changes no page drives (a feed over a feed) fade with time.
+        if (!live.feedTransitionThread) [live setFeedRailShown:shown];
+    } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
+        ApolloDuoSplitHost *live = weakHost;
+        if (!live) return;
+        ApolloDuoFeedTransitionStopTracking(live);
+        live.feedRailTransitioning = NO;
+        UIViewController *left = weakFrom;
+        // A finished Back drops the page it took; it keeps no inset.
+        if (left && ![live.postsNavigation.viewControllers containsObject:left]) ApolloDuoSetFeedRailInset(left, 0);
+        UIViewController *top = live.postsNavigation.topViewController;
+        ApolloDuoFeedRailApplyInsets(live, top, nil);
+        [live setFeedRailShown:[live showsFeedRail] && ApolloDuoFeedRailReservesPage(top)];
+        [live.view setNeedsLayout];
+        if (context.isCancelled) ApolloLog(@"[DuoFeedRail] Back cancelled; rail stays %@", ApolloDuoFeedRailReservesPage(top) ? @"shown" : @"hidden");
+    }];
+}
+
+// Which rail shortcut the feed shows: 0 Home, 1 Popular, 2 All, else -1.
+extern NSInteger ApolloPostsTypeTagFromViewController(UIViewController *viewController);
+extern NSString *ApolloSpecialFeedSlugFromViewController(UIViewController *viewController);
+static NSInteger ApolloDuoFeedRailSelection(UINavigationController *feed) {
+    NSUInteger count = ApolloDuoFeedStackKeptCount(feed);
+    UIViewController *page = count ? feed.viewControllers[count - 1] : nil;
+    if (!ApolloClassPostsViewController || ![page isKindOfClass:ApolloClassPostsViewController]) return -1;
+    NSString *title = page.navigationItem.title ?: page.title;
+    if (ApolloPostsTypeTagFromViewController(page) == 6 && [title isEqualToString:@"Home"]) return 0;
+    NSString *slug = ApolloSpecialFeedSlugFromViewController(page).lowercaseString;
+    if ([slug isEqualToString:@"popular"]) return 1;
+    if ([slug isEqualToString:@"all"]) return 2;
+    if ([slug isEqualToString:@"mod"]) return 3;
+    return -1;
+}
+
+// Moderator is a shortcut only while the subreddit list has its row: Settings
+// shows it and the account moderates.
+static BOOL ApolloDuoListShowsModerator(UINavigationController *list) {
+    NSArray<NSNumber *> *visible = ApolloFeedShortcutVisibleIndexes();
+    if (![visible containsObject:@3]) return NO;
+    UITableView *table = ApolloDuoSplitFindTable(list.viewControllers.firstObject.viewIfLoaded);
+    return table.numberOfSections > 0 && [table numberOfRowsInSection:0] >= (NSInteger)visible.count;
+}
+
+// The subreddit the feed shows (nil for Home and other multi-subreddit feeds).
+// The subreddit the feed shows, or a multireddit's "/user/<owner>/m/<name>".
+static NSString *ApolloDuoFeedRailSubreddit(UINavigationController *feed) {
+    NSUInteger count = ApolloDuoFeedStackKeptCount(feed);
+    UIViewController *page = count ? feed.viewControllers[count - 1] : nil;
+    if (!ApolloClassPostsViewController || ![page isKindOfClass:ApolloClassPostsViewController]) return nil;
+    return ApolloNamedSubredditForPostsController(page) ?: ApolloMultiredditPathFromViewController(page);
+}
+
+// Looks again once a feed that just opened has had time to name itself.
+static void ApolloDuoFeedRailRefreshSoon(ApolloDuoSplitHost *host) {
+    __weak ApolloDuoSplitHost *weakHost = host;
+    for (NSNumber *delay in @[@0.5, @1.5, @4.1]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakHost refreshFeedRailSelection];
+        });
+    }
+}
+
+// Highlights a pick in the rail at once (see feedRailPickFeed), then looks
+// again once the feed it opens has had time to name itself.
+static void ApolloDuoFeedRailNotePick(ApolloDuoSplitHost *host, NSInteger feed, NSString *subreddit) {
+    UINavigationController *posts = host.postsNavigation;
+    NSUInteger count = ApolloDuoFeedStackKeptCount(posts);
+    host.feedRailPickFeed = feed;
+    host.feedRailPickSubreddit = subreddit;
+    host.feedRailPickFrom = count ? posts.viewControllers[count - 1] : nil;
+    host.feedRailPickDeadline = CACurrentMediaTime() + 4.0;
+    [host refreshFeedRailSelection];
+    ApolloDuoFeedRailRefreshSoon(host);
+}
+
+// The host whose drawer shows `table` as its subreddit list, or nil. Its
+// callers run for every subreddit list table on every device, so anything but
+// the Duo leaves at once.
+static ApolloDuoSplitHost *ApolloDuoSplitHostForListTable(UITableView *table) {
+    if (!table || !ApolloDeviceIsDuo() || !NSThread.isMainThread) return nil;
+    UIViewController *owner = nil;
+    for (UIResponder *responder = table.nextResponder; responder; responder = responder.nextResponder) {
+        if ([responder isKindOfClass:UIViewController.class]) { owner = (id)responder; break; }
+    }
+    UINavigationController *nav = owner.navigationController;
+    ApolloDuoSplitHost *host = nav ? ApolloDuoSplitStateForNavigation(nav, NO).host : nil;
+    return nav && nav == host.subredditList ? host : nil;
+}
+
+BOOL ApolloDuoSplitListOmitsRailRows(UITableView *table) {
+    return ApolloDuoSplitHostForListTable(table).listOmitsRailRows;
+}
+
+void ApolloDuoSplitSubredditListDidReload(UITableView *table) {
+    ApolloDuoSplitHost *host = ApolloDuoSplitHostForListTable(table);
+    // The rail's Moderator shortcut follows the list's row (an account switch,
+    // the moderated subreddits arriving); layout reads it again.
+    if (host.feedRail) [host.viewIfLoaded setNeedsLayout];
+}
+
+// Picking what already shows scrolls the feed to the top instead, or goes
+// back to it from a post the rail stays beside.
+static BOOL ApolloDuoFeedRailScrollShowingFeed(UINavigationController *posts) {
+    NSUInteger count = ApolloDuoFeedStackKeptCount(posts);
+    UIViewController *feedPage = count ? posts.viewControllers[count - 1] : nil;
+    if (!ApolloDuoIsFeedPage(feedPage)) return NO;
+    // Mid push or Back, picking what shows does nothing.
+    if (posts.transitionCoordinator) return YES;
+    if (posts.topViewController != feedPage) {
+        [posts popToViewController:feedPage animated:!UIAccessibilityIsReduceMotionEnabled()];
+        return YES;
+    }
+    UITableView *table = ApolloDuoSplitFindTable(feedPage.view);
+    [table setContentOffset:CGPointMake(table.contentOffset.x, -table.adjustedContentInset.top) animated:YES];
+    return YES;
+}
+
+// A favorite: opened through Apollo's own router with its apollo:// address,
+// as session restore reopens a subreddit, which puts it at the feed's root.
+static void ApolloDuoFeedRailOpenSubreddit(ApolloDuoSplitHost *host, NSString *subreddit) {
+    if (!host || !subreddit.length) return;
+    if (host.listVisible && !host.listPinned) [host setListVisible:NO animated:YES];
+    UINavigationController *posts = host.postsNavigation;
+    NSString *showing = ApolloDuoFeedRailSubreddit(posts);
+    if (showing && [showing caseInsensitiveCompare:subreddit] == NSOrderedSame && ApolloDuoFeedRailScrollShowingFeed(posts)) {
+        ApolloLog(@"[DuoFeedRail] favorite already showing; scrolled to top");
+        return;
+    }
+    NSURLComponents *url = [NSURLComponents new];
+    url.scheme = @"apollo";
+    url.host = @"reddit.com";
+    // A followed user is a favorite too ("u/name"); a multireddit is its path.
+    BOOL user = [subreddit.lowercaseString hasPrefix:@"u/"];
+    url.path = [subreddit hasPrefix:@"/"] ? subreddit
+        : user ? [@"/user/" stringByAppendingString:[subreddit substringFromIndex:2]]
+        : [@"/r/" stringByAppendingString:subreddit];
+    host.feedRailSwitchDeadline = CACurrentMediaTime() + 3.0;
+    ApolloDuoFeedRailNotePick(host, -1, subreddit);
+    BOOL routed = ApolloRouteURLThroughApp(url.URL);
+    if (!routed) {
+        host.feedRailSwitchDeadline = 0;
+        host.feedRailPickDeadline = 0;
+        [host refreshFeedRailSelection];
+    }
+    ApolloLog(@"[DuoFeedRail] opening a %@ routed=%d", [subreddit hasPrefix:@"/"] ? @"multireddit" : @"favorite", routed);
+}
+
+// A rail shortcut: the subreddit list's own row for that feed, as the list
+// and the startup default open it.
+static void ApolloDuoFeedRailSelect(ApolloDuoSplitHost *host, NSInteger feed) {
+    if (!host || feed < 0 || feed > 3) return;
+    if (host.listVisible && !host.listPinned) [host setListVisible:NO animated:YES];
+    UINavigationController *posts = host.postsNavigation;
+    if (ApolloDuoFeedRailSelection(posts) == feed && ApolloDuoFeedRailScrollShowingFeed(posts)) {
+        ApolloLog(@"[DuoFeedRail] feed %ld already showing; scrolled to top", (long)feed);
+        return;
+    }
+    UIViewController *list = host.subredditList.viewControllers.firstObject;
+    UITableView *table = ApolloDuoSplitFindTable(list.view);
+    NSUInteger row = [ApolloFeedShortcutVisibleIndexes() indexOfObject:@(feed)];
+    if (!table || row == NSNotFound || table.numberOfSections == 0
+        || row >= (NSUInteger)[table numberOfRowsInSection:0]
+        || ![table.delegate respondsToSelector:@selector(tableView:didSelectRowAtIndexPath:)]) {
+        ApolloLog(@"[DuoFeedRail] no list row for feed %ld", (long)feed);
+        return;
+    }
+    ApolloLog(@"[DuoFeedRail] opening feed %ld", (long)feed);
+    host.feedRailSwitchDeadline = CACurrentMediaTime() + 3.0;
+    ApolloDuoFeedRailNotePick(host, feed, nil);
+    [table.delegate tableView:table didSelectRowAtIndexPath:[NSIndexPath indexPathForRow:row inSection:0]];
+}
+
+// The closed thread's memory: its pure pieces. A close of the thread column
+// (the button, a Back) remembers the thread for a forward swipe, as Apollo
+// keeps a page popped on a regular iPhone. Apollo forgets that page when a new
+// one is pushed or memory runs low; the split forgets the thread on the same
+// occasions, and whenever it could no longer come back where it was.
+typedef NS_ENUM(NSInteger, ApolloDuoClosedThreadEvent) {
+    ApolloDuoClosedThreadEventCheck,          // nothing happened; the facts alone decide
+    ApolloDuoClosedThreadEventThreadOpened,   // another thread is opening beside the feed
+    ApolloDuoClosedThreadEventFeedOpened,     // a feed is opening: a list row, a feed link, Search, a reroot
+    ApolloDuoClosedThreadEventMemoryWarning,  // the feed's didReceiveMemoryWarning, Apollo's forward wipe
+    ApolloDuoClosedThreadEventAccountChanged, // Apollo switched account
+    ApolloDuoClosedThreadEventScrolledAway,   // Forget Forward Swipe After Scrolling: the feed scrolled on
+    ApolloDuoClosedThreadEventForeground,     // the app is back after `away` seconds in the background
+};
+typedef struct {
+    BOOL split;            // the feed pairs a thread beside it (unfolded, landscape, split on)
+    BOOL threadOpen;       // a thread shows beside the feed
+    BOOL feedPageOnTop;    // the feed page it was closed from is still the feed's top page
+    BOOL feedUnchanged;    // and it still shows the same feed (Apollo reuses it in place)
+    BOOL accountUnchanged; // and the same account is signed in (Apollo reloads in place for that too)
+    BOOL pagesOnStack;     // one of its pages is on a navigation stack again
+    NSTimeInterval away;   // Foreground only: the time in the background
+} ApolloDuoClosedThreadFacts;
+
+// Apollo keeps its own forward page through any time in the background. A
+// thread the reader closed beside the feed is not on screen to remind them,
+// so it lasts only a short trip to another app.
+static const NSTimeInterval kApolloDuoClosedThreadBackgroundLimit = 60.0;
+
+// Why the remembered thread is forgotten now, or nil to keep it.
+static NSString *ApolloDuoClosedThreadForgetReason(ApolloDuoClosedThreadEvent event, ApolloDuoClosedThreadFacts facts) {
+    if (event == ApolloDuoClosedThreadEventThreadOpened) return @"another thread opened";
+    if (event == ApolloDuoClosedThreadEventFeedOpened) return @"a feed opened";
+    if (event == ApolloDuoClosedThreadEventMemoryWarning) return @"memory warning";
+    if (event == ApolloDuoClosedThreadEventAccountChanged) return @"the account changed";
+    if (event == ApolloDuoClosedThreadEventScrolledAway) return @"the feed scrolled away";
+    if (event == ApolloDuoClosedThreadEventForeground && facts.away > kApolloDuoClosedThreadBackgroundLimit)
+        return @"a long stay in the background";
+    if (!facts.split) return @"the split ended";
+    if (facts.threadOpen) return @"a thread is beside the feed";
+    if (!facts.feedPageOnTop) return @"the feed changed";
+    if (!facts.feedUnchanged) return @"the feed page shows another feed";
+    if (!facts.accountUnchanged) return @"the feed page belongs to another account";
+    if (facts.pagesOnStack) return @"its pages are on a stack again";
+    return nil;
+}
+
+// What a close remembers: the thread pane's pages above its backstop, the
+// thread and anything pushed over it. Nothing when only the backstop is left.
+static NSArray *ApolloDuoClosedThreadPages(NSArray *paneStack) {
+    return paneStack.count > 1 ? [paneStack subarrayWithRange:NSMakeRange(1, paneStack.count - 1)] : @[];
+}
+
+// A thread a Back closed beside the feed, held for the forward swipe: its
+// pages strongly (no stack holds them any more) and its feed page weakly.
+@interface ApolloDuoPostsClosedThread : NSObject
+@property(nonatomic, copy) NSArray<UIViewController *> *pages;
+// Where the thread pane was when it closed: how far a forward drag brings it.
+@property(nonatomic) CGRect paneFrame;
+@property(nonatomic) CGSize surfaceSize;
+@property(nonatomic, weak) UIViewController *feedPage;
+@property(nonatomic, copy) NSString *feedIdentity;
+@property(nonatomic, copy) NSString *account;
+@end
+@implementation ApolloDuoPostsClosedThread @end
+
+// What a feed page shows. Apollo switches a PostsViewController's feed in
+// place (the title jump bar, the subreddit list reusing the visible feed), so
+// the page alone does not say. It writes the PostsType case and the title
+// synchronously on every such switch (see ApolloSubredditHeaders.xm).
+extern NSInteger ApolloPostsTypeTagFromViewController(UIViewController *viewController);
+static NSString *ApolloDuoPostsFeedIdentity(UIViewController *page) {
+    if (!page) return nil;
+    return [NSString stringWithFormat:@"%@|%ld|%@|%@", NSStringFromClass(page.class),
+            (long)ApolloPostsTypeTagFromViewController(page), page.navigationItem.title ?: page.title ?: @"",
+            ApolloNamedSubredditForPostsController(page) ?: @""];
+}
+
+// The signed-in account, which the same feed page reloads for in place when
+// Apollo switches account.
+static NSString *ApolloDuoPostsAccountIdentity(void) {
+    return ApolloActiveAccountUsername() ?: @"";
+}
+
+// The state holding a closed thread, for the app-wide events (the background,
+// an account switch).
+static __weak ApolloDuoSplitState *sDuoPostsClosedThreadState;
+static CFAbsoluteTime sDuoPostsBackgroundedAt;
+
+static void ApolloDuoPostsForgetClosedThread(ApolloDuoSplitState *state, NSString *reason) {
+    if (!state.closedThread) return;
+    ApolloLog(@"[DuoSplit] forgot the closed thread (%lu page(s)): %@",
+              (unsigned long)state.closedThread.pages.count, reason);
+    state.closedThread = nil;
+    if (sDuoPostsClosedThreadState == state) sDuoPostsClosedThreadState = nil;
+}
+
+static void ApolloDuoPostsReviewClosedThread(ApolloDuoSplitState *state, ApolloDuoClosedThreadEvent event,
+                                             NSTimeInterval away) {
+    ApolloDuoPostsClosedThread *closed = state.closedThread;
+    if (!closed) return;
+    // On a stack's pages, not merely parented: a page a non-animated
+    // setViewControllers: just removed can keep its parent a moment longer.
+    BOOL onStack = NO;
+    for (UIViewController *page in closed.pages)
+        onStack = onStack || [page.navigationController.viewControllers containsObject:page];
+    ApolloDuoClosedThreadFacts facts = {
+        .split = state.split && state.feed && ApolloDuoPostsUsesSplit(state),
+        .threadOpen = state.secondary.viewControllers.count > 1,
+        .feedPageOnTop = closed.feedPage && closed.feedPage == state.feed.topViewController,
+        .feedUnchanged = [ApolloDuoPostsFeedIdentity(closed.feedPage) isEqualToString:closed.feedIdentity],
+        .accountUnchanged = [ApolloDuoPostsAccountIdentity() isEqualToString:closed.account],
+        .pagesOnStack = onStack,
+        .away = away,
+    };
+    NSString *reason = ApolloDuoClosedThreadForgetReason(event, facts);
+    if (reason) ApolloDuoPostsForgetClosedThread(state, reason);
+}
+
+static void ApolloDuoPostsRememberClosedThread(ApolloDuoSplitState *state, NSArray<UIViewController *> *pages,
+                                               CGRect paneFrame) {
+    UIViewController *feedPage = state.feed.topViewController;
+    if (!pages.count || !feedPage) return;
+    ApolloDuoSplitState *previous = sDuoPostsClosedThreadState;
+    if (previous && previous != state) ApolloDuoPostsForgetClosedThread(previous, @"a thread closed in another split");
+    ApolloDuoPostsClosedThread *closed = [ApolloDuoPostsClosedThread new];
+    closed.pages = pages;
+    closed.feedPage = feedPage;
+    closed.feedIdentity = ApolloDuoPostsFeedIdentity(feedPage);
+    closed.account = ApolloDuoPostsAccountIdentity();
+    closed.paneFrame = paneFrame;
+    closed.surfaceSize = state.host.view.bounds.size;
+    state.closedThread = closed;
+    sDuoPostsClosedThreadState = state;
+    ApolloLog(@"[DuoSplit] remembered the closed thread (%lu page(s)) for a forward swipe", (unsigned long)pages.count);
+}
+
 static void ApolloDuoPostsSyncColumnsWithAnimation(ApolloDuoSplitState *state, BOOL animateDisplayMode) {
+    if (!state.split || !state.feed) ApolloDuoPostsForgetClosedThread(state, @"the split ended");
     if (!state.feed || !state.split || state.changing) return;
+    // A pane drag outlives its pane leaving the window mid-drag (ApolloDuoColumnScrub).
+    ApolloDuoAttachPaneGestures(state.feed, state.host.view);
+    ApolloDuoAttachPaneGestures(state.secondary, state.host.view);
+    // A rotation to portrait, the split turned off or a thread put beside the
+    // feed by any path ends what a forward swipe could bring back.
+    ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventCheck, 0.0);
     if (sDuoSplitResizingTabs || !ApolloDuoPostsHasLandscapeColumns(state)) {
         ApolloDuoPostsStopGeometry(state.feed.viewIfLoaded);
         ApolloDuoPostsStopGeometry(state.secondary.viewIfLoaded);
@@ -1399,7 +2688,7 @@ static void ApolloDuoPostsSyncColumnsWithAnimation(ApolloDuoSplitState *state, B
         state.changing = NO;
     }
     [state.host.viewIfLoaded setNeedsLayout];
-    BOOL detail = state.secondary.viewControllers.count > 1;
+    BOOL detail = state.secondary.viewControllers.count > 1 && !state.threadParked;
     BOOL paired = detail && ApolloDuoPostsUsesSplit(state);
     UISplitViewController *split = state.split;
     // A hidden primary can lose its parent while UIKit still retains it as
@@ -1495,22 +2784,124 @@ static CGRect ApolloDuoPostsDetailPane(ApolloDuoSplitState *state) {
     return CGRectIntersection(surface.bounds, [surface convertRect:pane fromView:detail]);
 }
 
+// Text in a Texture node is drawn into its layer's contents, and redrawn in
+// the background at a new width. A column resize animates that layer's own
+// bounds and position from the old width, stretching whichever drawing is
+// showing: squashed while a column widens, enlarged while it narrows. Drop
+// those animations so each text layer takes its final layout in its row at
+// once; the rows and columns around it still animate.
+static void ApolloDuoCollectTextLayers(CALayer *layer, NSMutableArray<CALayer *> *out) {
+    if (!layer || layer.hidden) return;
+    id node = [layer respondsToSelector:@selector(asyncdisplaykit_node)]
+        ? ((id (*)(id, SEL))objc_msgSend)(layer, @selector(asyncdisplaykit_node)) : nil;
+    if ((ApolloClassASTextNode && [node isKindOfClass:ApolloClassASTextNode])
+        || (ApolloClassASTextNode2 && [node isKindOfClass:ApolloClassASTextNode2])) {
+        [out addObject:layer];
+        return;
+    }
+    for (CALayer *sublayer in layer.sublayers) ApolloDuoCollectTextLayers(sublayer, out);
+}
+
+static void ApolloDuoHoldTextLayout(NSArray<UIView *> *roots) {
+    NSMutableArray<CALayer *> *text = [NSMutableArray array];
+    for (UIView *root in roots) ApolloDuoCollectTextLayers(root.layer, text);
+    NSUInteger held = 0;
+    for (CALayer *layer in text) {
+        for (NSString *key in layer.animationKeys) {
+            CAAnimation *animation = [layer animationForKey:key];
+            NSString *path = [animation isKindOfClass:CAPropertyAnimation.class] ? ((CAPropertyAnimation *)animation).keyPath : nil;
+            if ([key isEqualToString:@"ApolloDuoPostsGeometry"] || [path hasPrefix:@"bounds"] || [path hasPrefix:@"position"]) {
+                [layer removeAnimationForKey:key];
+                held++;
+            }
+        }
+    }
+    // Texture redraws text at its new width in the background, which leaves
+    // a frame or two of the old drawing stretched to the new bounds. Draw the
+    // resized ones now instead.
+    SEL drawNow = @selector(recursivelyEnsureDisplaySynchronously:);
+    NSUInteger drawn = 0;
+    for (CALayer *layer in text) {
+        id contents = layer.contents;
+        if (!contents || CFGetTypeID((__bridge CFTypeRef)contents) != CGImageGetTypeID()) continue;
+        CGFloat width = CGRectGetWidth(layer.bounds) * layer.contentsScale;
+        if (fabs((CGFloat)CGImageGetWidth((__bridge CGImageRef)contents) - width) < 2) continue;
+        id node = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(asyncdisplaykit_node));
+        if (![node respondsToSelector:drawNow]) continue;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(node, drawNow, YES);
+        drawn++;
+    }
+    if (held || drawn) ApolloLog(@"[DuoSplit] held %lu text animations, redrew %lu of %lu text layers",
+                                 (unsigned long)held, (unsigned long)drawn, (unsigned long)text.count);
+}
+
 @interface ApolloDuoPostsGeometry : NSObject
 @property(nonatomic, weak) UIView *view;
 @property(nonatomic, weak) UIView *parent;
+// A bare layer (no view), or the mask of `maskOwner`.
+@property(nonatomic, weak) CALayer *layer;
+@property(nonatomic, weak) CALayer *superlayer;
+@property(nonatomic, weak) CALayer *maskOwner;
 @property(nonatomic) CGRect bounds;
 @property(nonatomic) CGPoint position;
+// The part of its image a layer shows (a banner cropped to its width).
+@property(nonatomic) CGRect contentsRect;
 @property(nonatomic) CGRect surfaceFrame;
 @end
 @implementation ApolloDuoPostsGeometry @end
 
-static void ApolloDuoPostsStopGeometry(UIView *feed) {
-    if (!feed) return;
-    [feed.layer removeAnimationForKey:@"ApolloDuoPostsGeometry"];
-    for (UIView *child in feed.subviews) ApolloDuoPostsStopGeometry(child);
+static void ApolloDuoPostsStopGeometryLayer(CALayer *layer) {
+    [layer removeAnimationForKey:@"ApolloDuoPostsGeometry"];
+    // Masks aren't sublayers, and a drag's held animation would keep their width.
+    if (layer.mask) ApolloDuoPostsStopGeometryLayer(layer.mask);
+    for (CALayer *sublayer in layer.sublayers) ApolloDuoPostsStopGeometryLayer(sublayer);
 }
 
-static NSArray<ApolloDuoPostsGeometry *> *ApolloDuoPostsCaptureGeometry(UIView *feed, UIView *surface) {
+static void ApolloDuoPostsStopGeometry(UIView *feed) {
+    if (feed) ApolloDuoPostsStopGeometryLayer(feed.layer);
+}
+
+// Texture rows are mostly layer-backed nodes, and some chrome is a bare
+// sublayer (a header's fade). Without this they jump to the new layout.
+static BOOL ApolloDuoGeometryTracksBareLayer(CALayer *layer) {
+    if (layer.hidden || layer.opacity < 0.01f || [layer.delegate isKindOfClass:UIView.class]) return NO;
+    Class cls = layer.class;
+    if (cls == CALayer.class || cls == CAGradientLayer.class || cls == CAShapeLayer.class) return YES;
+    return strncmp(class_getName(cls), "_AS", 3) == 0;
+}
+
+// A mask (a banner's fade) isn't a sublayer; left alone it jumps to its new size.
+static void ApolloDuoCaptureMask(CALayer *owner, NSMutableArray<ApolloDuoPostsGeometry *> *geometry) {
+    CALayer *mask = owner.mask;
+    if (!mask) return;
+    CALayer *shown = mask.presentationLayer ?: mask;
+    ApolloDuoPostsGeometry *item = [ApolloDuoPostsGeometry new];
+    item.layer = mask;
+    item.maskOwner = owner;
+    item.bounds = shown.bounds;
+    item.position = shown.position;
+    item.contentsRect = shown.contentsRect;
+    [geometry addObject:item];
+}
+
+static void ApolloDuoCaptureBareLayers(CALayer *parent, NSMutableArray<ApolloDuoPostsGeometry *> *geometry) {
+    for (CALayer *layer in parent.sublayers) {
+        if (!ApolloDuoGeometryTracksBareLayer(layer)) continue;
+        CALayer *shown = layer.presentationLayer ?: layer;
+        ApolloDuoPostsGeometry *item = [ApolloDuoPostsGeometry new];
+        item.layer = layer;
+        item.superlayer = parent;
+        item.bounds = shown.bounds;
+        item.position = shown.position;
+        item.contentsRect = shown.contentsRect;
+        [geometry addObject:item];
+        ApolloDuoCaptureMask(layer, geometry);
+        ApolloDuoCaptureBareLayers(layer, geometry);
+    }
+}
+
+static NSArray<ApolloDuoPostsGeometry *> *ApolloDuoPostsCaptureGeometryWithLayers(UIView *feed, UIView *surface,
+                                                                                  BOOL bareLayers) {
     NSMutableArray *geometry = [NSMutableArray array];
     NSMutableArray<UIView *> *views = [NSMutableArray arrayWithObject:feed];
     for (NSUInteger i = 0; i < views.count; i++) {
@@ -1522,13 +2913,23 @@ static NSArray<ApolloDuoPostsGeometry *> *ApolloDuoPostsCaptureGeometry(UIView *
         item.parent = view.superview;
         item.bounds = layer.bounds;
         item.position = layer.position;
+        item.contentsRect = layer.contentsRect;
         item.surfaceFrame = [view.superview.layer convertRect:layer.frame toLayer:surface.layer];
         [geometry addObject:item];
         // The effect's compositor owns its internal backdrop geometry. Move
         // its public surface, just as UIKit does during a window resize.
-        if (![view isKindOfClass:UIVisualEffectView.class]) [views addObjectsFromArray:view.subviews];
+        if ([view isKindOfClass:UIVisualEffectView.class]) continue;
+        [views addObjectsFromArray:view.subviews];
+        if (bareLayers) {
+            ApolloDuoCaptureMask(view.layer, geometry);
+            ApolloDuoCaptureBareLayers(view.layer, geometry);
+        }
     }
     return geometry;
+}
+
+static NSArray<ApolloDuoPostsGeometry *> *ApolloDuoPostsCaptureGeometry(UIView *feed, UIView *surface) {
+    return ApolloDuoPostsCaptureGeometryWithLayers(feed, surface, NO);
 }
 
 // A centered bar title (and trailing items) would travel half the screen as
@@ -1544,14 +2945,143 @@ static BOOL ApolloDuoGeometryRecentersBarItem(ApolloDuoPostsGeometry *item, UIVi
         && fabs(CGRectGetWidth(now) - CGRectGetWidth(item.surfaceFrame)) < 8.0;
 }
 
-static void ApolloDuoAnimateRetainedGeometry(NSArray<ApolloDuoPostsGeometry *> *geometry,
-                                             UIView *feed, UIView *surface, NSTimeInterval duration,
-                                             BOOL convertReparentedDescendants, BOOL fadeRecenteredBarItems) {
-    NSUInteger count = 0;
+// A column move's animations run on their own clock (Back button, opened post)
+// or, `scrubbed`, wait from `begin` in paused time for a finger to drive them.
+typedef struct {
+    NSTimeInterval duration;
+    BOOL scrubbed;
+    CFTimeInterval begin;
+} ApolloDuoGeometryTiming;
+
+static void ApolloDuoGeometryTime(CAAnimation *animation, ApolloDuoGeometryTiming timing) {
+    animation.duration = timing.duration;
+    if (!timing.scrubbed) return;
+    animation.beginTime = timing.begin;
+    animation.fillMode = kCAFillModeBoth;
+    animation.removedOnCompletion = NO;
+}
+
+static BOOL ApolloDuoLayerIsInside(CALayer *layer, CALayer *ancestor) {
+    NSUInteger depth = 0;
+    for (CALayer *parent = layer; parent && depth < 128; parent = parent.superlayer, depth++)
+        if (parent == ancestor) return YES;
+    return NO;
+}
+
+// Resized text draws at its new width at once, so it would rewrap as a move
+// starts. Its old drawing stays on top in a copy of the moving box and crossfades
+// into the new one; neither stretches, each held at the text's aligned edge.
+@interface ApolloDuoTextFade : NSObject
+@property(nonatomic, strong) CALayer *text;
+@property(nonatomic, weak) id node;
+@property(nonatomic, strong) CALayer *clip;
+@property(nonatomic, strong) CALayer *mask;
+@end
+@implementation ApolloDuoTextFade @end
+
+// 0 for leading text, 0.5 centered, 1 trailing.
+static CGFloat ApolloDuoTextNodeEdge(id node) {
+    if (![node respondsToSelector:@selector(attributedText)]) return 0;
+    NSAttributedString *text = ((id (*)(id, SEL))objc_msgSend)(node, @selector(attributedText));
+    if (![text isKindOfClass:NSAttributedString.class] || !text.length) return 0;
+    NSParagraphStyle *style = [text attribute:NSParagraphStyleAttributeName atIndex:0 effectiveRange:NULL];
+    return style.alignment == NSTextAlignmentCenter ? 0.5 : style.alignment == NSTextAlignmentRight ? 1 : 0;
+}
+
+static void ApolloDuoGeometryCurve(CAAnimation *animation, ApolloDuoGeometryTiming timing) {
+    ApolloDuoGeometryTime(animation, timing);
+    if (!timing.scrubbed) animation.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+}
+
+// Keeps a text layer at its new size while its box moves: its aligned edge
+// (`edge`) and top follow the box, and a mask clips it. Returns the mask.
+static CALayer *ApolloDuoPinText(CALayer *layer, CGRect fromBounds, CGPoint fromPosition, CGFloat edge,
+                                 ApolloDuoGeometryTiming timing) {
+    if (layer.mask) return nil;
+    CGRect toBounds = layer.bounds;
+    CGPoint toPosition = layer.position;
+    CGPoint anchor = layer.anchorPoint;
+    CGFloat fromMinX = fromPosition.x - CGRectGetWidth(fromBounds) * anchor.x;
+    CGFloat fromMinY = fromPosition.y - CGRectGetHeight(fromBounds) * anchor.y;
+    CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
+    move.fromValue = [NSValue valueWithCGPoint:CGPointMake(
+        fromMinX + edge * (CGRectGetWidth(fromBounds) - CGRectGetWidth(toBounds)) + CGRectGetWidth(toBounds) * anchor.x,
+        fromMinY + CGRectGetHeight(toBounds) * anchor.y)];
+    move.toValue = [NSValue valueWithCGPoint:toPosition];
+    ApolloDuoGeometryCurve(move, timing);
+    [layer addAnimation:move forKey:@"ApolloDuoPostsGeometry"];
+    CALayer *mask = [CALayer layer];
+    mask.backgroundColor = UIColor.blackColor.CGColor;
+    mask.anchorPoint = CGPointMake(edge, 0);
+    mask.bounds = CGRectMake(0, 0, CGRectGetWidth(toBounds), CGRectGetHeight(toBounds));
+    mask.position = CGPointMake(CGRectGetMinX(toBounds) + edge * CGRectGetWidth(toBounds), CGRectGetMinY(toBounds));
+    CABasicAnimation *reveal = [CABasicAnimation animationWithKeyPath:@"bounds"];
+    reveal.fromValue = [NSValue valueWithCGRect:CGRectMake(0, 0, CGRectGetWidth(fromBounds), CGRectGetHeight(fromBounds))];
+    reveal.toValue = [NSValue valueWithCGRect:mask.bounds];
+    ApolloDuoGeometryCurve(reveal, timing);
+    [mask addAnimation:reveal forKey:@"ApolloDuoPostsGeometry"];
+    layer.mask = mask;
+    return mask;
+}
+
+static CGFloat ApolloDuoLabelEdge(UILabel *label) {
+    return label.textAlignment == NSTextAlignmentCenter ? 0.5 : label.textAlignment == NSTextAlignmentRight ? 1 : 0;
+}
+
+static BOOL ApolloDuoAddGeometryResize(CALayer *layer, CGRect bounds, CGPoint position, CGRect contentsRect,
+                                       ApolloDuoGeometryTiming timing) {
+    NSMutableArray<CAAnimation *> *animations = [NSMutableArray array];
+    // A width-derived crop would otherwise jump while the box moves.
+    if (!CGRectIsEmpty(contentsRect) && !CGRectEqualToRect(contentsRect, layer.contentsRect)) {
+        CABasicAnimation *crop = [CABasicAnimation animationWithKeyPath:@"contentsRect"];
+        crop.fromValue = [NSValue valueWithCGRect:contentsRect];
+        crop.toValue = [NSValue valueWithCGRect:layer.contentsRect];
+        crop.duration = timing.duration;
+        [animations addObject:crop];
+    }
+    if (!CGRectEqualToRect(bounds, layer.bounds)) {
+        CABasicAnimation *resize = [CABasicAnimation animationWithKeyPath:@"bounds"];
+        resize.fromValue = [NSValue valueWithCGRect:bounds];
+        resize.toValue = [NSValue valueWithCGRect:layer.bounds];
+        resize.duration = timing.duration;
+        [animations addObject:resize];
+    }
+    if (!CGPointEqualToPoint(position, layer.position)) {
+        CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
+        move.fromValue = [NSValue valueWithCGPoint:position];
+        move.toValue = [NSValue valueWithCGPoint:layer.position];
+        move.duration = timing.duration;
+        [animations addObject:move];
+    }
+    if (!animations.count) return NO;
+    CAAnimationGroup *group = [CAAnimationGroup animation];
+    group.animations = animations;
+    // A scrub stays linear, so the feed's edge stays on the thread's.
+    if (!timing.scrubbed) group.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    ApolloDuoGeometryTime(group, timing);
+    [layer addAnimation:group forKey:@"ApolloDuoPostsGeometry"];
+    return YES;
+}
+
+// `pins`: resized labels keep their new size (ApolloDuoPinText) and are collected.
+static void ApolloDuoAnimateGeometry(NSArray<ApolloDuoPostsGeometry *> *geometry, UIView *feed, UIView *surface,
+                                     ApolloDuoGeometryTiming timing, BOOL convertReparentedDescendants,
+                                     BOOL fadeRecenteredBarItems, UIView *fadeHost, NSMutableArray<ApolloDuoTextFade *> *pins) {
+    NSUInteger count = 0, layers = 0;
     NSMutableArray<UIView *> *faded = [NSMutableArray array];
     for (ApolloDuoPostsGeometry *item in geometry) {
+        CALayer *bare = item.layer;
+        if (bare || !item.view) {
+            CALayer *owner = item.maskOwner;
+            if (!bare || (owner ? owner.mask != bare : bare.superlayer != item.superlayer)
+                || !ApolloDuoLayerIsInside(owner ?: bare, feed.layer)) continue;
+            BOOL insideFaded = NO;
+            for (UIView *ancestor in faded) if (ApolloDuoLayerIsInside(owner ?: bare, ancestor.layer)) insideFaded = YES;
+            if (!insideFaded && ApolloDuoAddGeometryResize(bare, item.bounds, item.position, item.contentsRect, timing)) layers++;
+            continue;
+        }
         UIView *view = item.view;
-        if (!view || (view != feed && ![view isDescendantOfView:feed])) continue;
+        if (view != feed && ![view isDescendantOfView:feed]) continue;
         CALayer *layer = view.layer;
         BOOL insideFaded = NO;
         for (UIView *ancestor in faded) if ([view isDescendantOfView:ancestor]) insideFaded = YES;
@@ -1561,23 +3091,34 @@ static void ApolloDuoAnimateRetainedGeometry(NSArray<ApolloDuoPostsGeometry *> *
             // item fades in at its destination, so the bar is never empty.
             UIView *old = [view snapshotViewAfterScreenUpdates:NO];
             if (old) {
-                old.frame = item.surfaceFrame;
+                old.frame = [fadeHost convertRect:item.surfaceFrame fromView:surface];
                 old.userInteractionEnabled = NO;
-                [surface addSubview:old];
-                [UIView animateWithDuration:duration * 0.6 delay:0 options:UIViewAnimationOptionCurveEaseOut
-                                 animations:^{ old.alpha = 0; }
-                                 completion:^(__unused BOOL finished) { [old removeFromSuperview]; }];
+                [fadeHost addSubview:old];
+                if (timing.scrubbed) {
+                    CABasicAnimation *leave = [CABasicAnimation animationWithKeyPath:@"opacity"];
+                    leave.fromValue = @1;
+                    leave.toValue = @0;
+                    ApolloDuoGeometryTime(leave, timing);
+                    leave.duration = timing.duration * 0.6;
+                    leave.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseOut];
+                    [old.layer addAnimation:leave forKey:@"ApolloDuoPostsGeometry"];
+                } else {
+                    [UIView animateWithDuration:timing.duration * 0.6 delay:0 options:UIViewAnimationOptionCurveEaseOut
+                                     animations:^{ old.alpha = 0; }
+                                     completion:^(__unused BOOL finished) { [old removeFromSuperview]; }];
+                }
             }
             CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
             fade.values = @[@0, @0, @(layer.opacity)];
             fade.keyTimes = @[@0, @0.2, @1];
-            fade.duration = duration;
+            ApolloDuoGeometryTime(fade, timing);
             [layer addAnimation:fade forKey:@"ApolloDuoPostsGeometry"];
             [faded addObject:view];
             count++;
             continue;
         }
         CGPoint position = item.position;
+        CGRect fromBounds = item.bounds;
         if (view == feed || item.parent != view.superview) {
             // A container can keep its direct wrapper while its ancestors
             // move between column coordinate spaces, so convert the root
@@ -1588,30 +3129,244 @@ static void ApolloDuoAnimateRetainedGeometry(NSArray<ApolloDuoPostsGeometry *> *
             position = CGPointMake(CGRectGetMinX(frame) + CGRectGetWidth(frame) * layer.anchorPoint.x,
                                    CGRectGetMinY(frame) + CGRectGetHeight(frame) * layer.anchorPoint.y);
         }
-        NSMutableArray<CAAnimation *> *animations = [NSMutableArray array];
-        if (!CGRectEqualToRect(item.bounds, layer.bounds)) {
-            CABasicAnimation *bounds = [CABasicAnimation animationWithKeyPath:@"bounds"];
-            bounds.fromValue = [NSValue valueWithCGRect:item.bounds];
-            bounds.toValue = [NSValue valueWithCGRect:layer.bounds];
-            bounds.duration = duration;
-            [animations addObject:bounds];
+        // A column width never changes the bar's height: keep bar items (even the
+        // re-hosted title, whose new slot sits differently) at their height.
+        BOOL inBar = NO;
+        for (UIView *ancestor = view.superview; ancestor && ancestor != feed; ancestor = ancestor.superview) {
+            if ([ancestor isKindOfClass:UINavigationBar.class]) { inBar = YES; break; }
         }
-        if (!CGPointEqualToPoint(position, layer.position)) {
-            CABasicAnimation *move = [CABasicAnimation animationWithKeyPath:@"position"];
-            move.fromValue = [NSValue valueWithCGPoint:position];
-            move.toValue = [NSValue valueWithCGPoint:layer.position];
-            move.duration = duration;
-            [animations addObject:move];
+        if (inBar) {
+            position.y = layer.position.y;
+            fromBounds.size.height = layer.bounds.size.height;
+            fromBounds.origin.y = layer.bounds.origin.y;
         }
-        if (!animations.count) continue;
-        CAAnimationGroup *resize = [CAAnimationGroup animation];
-        resize.animations = animations;
-        resize.duration = duration;
-        resize.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
-        [layer addAnimation:resize forKey:@"ApolloDuoPostsGeometry"];
-        count++;
+        if (pins && view != feed && [view isKindOfClass:UILabel.class]
+            && !CGSizeEqualToSize(fromBounds.size, layer.bounds.size)) {
+            CALayer *mask = ApolloDuoPinText(layer, fromBounds, position, ApolloDuoLabelEdge((UILabel *)view), timing);
+            if (mask) {
+                ApolloDuoTextFade *pin = [ApolloDuoTextFade new];
+                pin.text = layer;
+                pin.mask = mask;
+                [pins addObject:pin];
+                count++;
+                continue;
+            }
+        }
+        if (ApolloDuoAddGeometryResize(layer, fromBounds, position, item.contentsRect, timing)) count++;
     }
-    ApolloLog(@"[DuoSplit] animating %lu retained surfaces", (unsigned long)count);
+    ApolloLog(@"[DuoSplit] animating %lu retained surfaces and %lu layers%@", (unsigned long)count,
+              (unsigned long)layers, timing.scrubbed ? @" under the finger" : @"");
+}
+
+static void ApolloDuoAnimateRetainedGeometry(NSArray<ApolloDuoPostsGeometry *> *geometry,
+                                             UIView *feed, UIView *surface, NSTimeInterval duration,
+                                             BOOL convertReparentedDescendants, BOOL fadeRecenteredBarItems) {
+    ApolloDuoGeometryTiming timing = {duration, NO, 0};
+    ApolloDuoAnimateGeometry(geometry, feed, surface, timing, convertReparentedDescendants, fadeRecenteredBarItems, surface, nil);
+}
+
+static void ApolloDuoAddTextFade(CALayer *layer, NSArray<NSNumber *> *values, NSArray<NSNumber *> *times,
+                                 NSString *key, ApolloDuoGeometryTiming timing) {
+    CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+    fade.values = values;
+    fade.keyTimes = times;
+    ApolloDuoGeometryTime(fade, timing);
+    [layer addAnimation:fade forKey:key];
+}
+
+// Texture can consider a drawing current after its bounds changed back.
+static void ApolloDuoRedrawTextNode(id node) {
+    SEL drawNow = @selector(recursivelyEnsureDisplaySynchronously:);
+    if (![node respondsToSelector:drawNow]) return;
+    if ([node respondsToSelector:@selector(setNeedsDisplay)]) ((void (*)(id, SEL))objc_msgSend)(node, @selector(setNeedsDisplay));
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(node, drawNow, YES);
+}
+
+static BOOL ApolloDuoIsImage(id contents) {
+    return contents && CFGetTypeID((__bridge CFTypeRef)contents) == CGImageGetTypeID();
+}
+
+// Text drawings from before a column change (Texture may redraw during it).
+static NSMapTable<CALayer *, id> *ApolloDuoCaptureTextDrawings(NSArray<UIView *> *roots) {
+    NSMutableArray<CALayer *> *text = [NSMutableArray array];
+    for (UIView *root in roots) ApolloDuoCollectTextLayers(root.layer, text);
+    NSMapTable<CALayer *, id> *drawings = [NSMapTable weakToStrongObjectsMapTable];
+    for (CALayer *layer in text) if (ApolloDuoIsImage(layer.contents)) [drawings setObject:layer.contents forKey:layer];
+    return drawings;
+}
+
+static NSArray<ApolloDuoTextFade *> *ApolloDuoCrossfadeTextLayout(NSArray<UIView *> *roots, NSMapTable<CALayer *, id> *drawings,
+                                                                  ApolloDuoGeometryTiming timing) {
+    NSMutableArray<CALayer *> *text = [NSMutableArray array];
+    for (UIView *root in roots) ApolloDuoCollectTextLayers(root.layer, text);
+    NSMutableArray<ApolloDuoTextFade *> *fades = [NSMutableArray array];
+    NSUInteger drawn = 0;
+    // Texture leaves its layers' contentsScale at 1 and draws at the screen's.
+    CGFloat scale = MAX((CGFloat)1, roots.firstObject.traitCollection.displayScale);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (CALayer *layer in text) {
+        CGFloat width = CGRectGetWidth(layer.bounds) * scale;
+        id old = [drawings objectForKey:layer];
+        id node = ((id (*)(id, SEL))objc_msgSend)(layer, @selector(asyncdisplaykit_node));
+        // Draw now: Texture's background redraw would show the old one stretched.
+        id current = layer.contents;
+        if (ApolloDuoIsImage(current) && fabs((CGFloat)CGImageGetWidth((__bridge CGImageRef)current) - width) >= 2) {
+            ApolloDuoRedrawTextNode(node);
+            drawn++;
+        }
+        if (!ApolloDuoIsImage(old) || fabs((CGFloat)CGImageGetWidth((__bridge CGImageRef)old) - width) < 2) continue;
+        CAAnimationGroup *geometry = (id)[layer animationForKey:@"ApolloDuoPostsGeometry"];
+        if (![geometry isKindOfClass:CAAnimationGroup.class] || !layer.superlayer || layer.mask) continue;
+        CGRect fromBounds = layer.bounds;
+        CGPoint fromPosition = layer.position;
+        for (CAAnimation *part in geometry.animations) {
+            if (![part isKindOfClass:CABasicAnimation.class]) continue;
+            CABasicAnimation *basic = (CABasicAnimation *)part;
+            if ([basic.keyPath isEqualToString:@"bounds"]) fromBounds = [basic.fromValue CGRectValue];
+            else if ([basic.keyPath isEqualToString:@"position"]) fromPosition = [basic.fromValue CGPointValue];
+        }
+        CGRect toBounds = layer.bounds;
+        CGPoint toPosition = layer.position;
+        CGPoint anchor = layer.anchorPoint;
+        CGFloat edge = ApolloDuoTextNodeEdge(node);
+        CALayer *mask = ApolloDuoPinText(layer, fromBounds, fromPosition, edge, timing);
+        if (!mask) continue;
+        // The old drawing, in a copy of the moving box.
+        CALayer *clip = [CALayer layer];
+        clip.masksToBounds = YES;
+        clip.anchorPoint = anchor;
+        clip.bounds = toBounds;
+        clip.position = toPosition;
+        clip.zPosition = layer.zPosition;
+        [clip addAnimation:geometry forKey:@"ApolloDuoPostsGeometry"];
+        CALayer *ghost = [CALayer layer];
+        ghost.contents = old;
+        ghost.contentsScale = scale;
+        ghost.anchorPoint = CGPointMake(edge, 0);
+        ghost.bounds = CGRectMake(0, 0, CGRectGetWidth(fromBounds), CGRectGetHeight(fromBounds));
+        ghost.position = CGPointMake(CGRectGetMinX(toBounds) + edge * CGRectGetWidth(toBounds), CGRectGetMinY(toBounds));
+        if (edge > 0) {
+            CABasicAnimation *follow = [CABasicAnimation animationWithKeyPath:@"position"];
+            follow.fromValue = [NSValue valueWithCGPoint:CGPointMake(CGRectGetMinX(fromBounds) + edge * CGRectGetWidth(fromBounds),
+                                                                    CGRectGetMinY(fromBounds))];
+            follow.toValue = [NSValue valueWithCGPoint:ghost.position];
+            ApolloDuoGeometryCurve(follow, timing);
+            [ghost addAnimation:follow forKey:@"ApolloDuoPostsGeometry"];
+        }
+        [clip addSublayer:ghost];
+        [layer.superlayer insertSublayer:clip above:layer];
+        // Match the text's opacity (a read post's dimming).
+        ghost.opacity = layer.opacity;
+        ApolloDuoAddTextFade(ghost, @[@(layer.opacity), @(layer.opacity), @0, @0], @[@0, @0.2, @0.6, @1],
+                             @"ApolloDuoPostsTextFade", timing);
+        ApolloDuoAddTextFade(layer, @[@0, @0, @(layer.opacity), @(layer.opacity)], @[@0, @0.4, @0.8, @1],
+                             @"ApolloDuoPostsTextFade", timing);
+        ApolloDuoTextFade *fade = [ApolloDuoTextFade new];
+        fade.text = layer;
+        fade.node = node;
+        fade.clip = clip;
+        fade.mask = mask;
+        [fades addObject:fade];
+    }
+    [CATransaction commit];
+    if (drawn) ApolloLog(@"[DuoSplit] redrew %lu of %lu text layers, crossfading %lu",
+                         (unsigned long)drawn, (unsigned long)text.count, (unsigned long)fades.count);
+    return fades;
+}
+
+// `redraw`: the text is back at its old width (a cancelled drag).
+static void ApolloDuoEndTextCrossfade(NSArray<ApolloDuoTextFade *> *fades, BOOL redraw) {
+    if (!fades.count) return;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    for (ApolloDuoTextFade *fade in fades) {
+        if (redraw) ApolloDuoRedrawTextNode(fade.node);
+        [fade.clip removeFromSuperlayer];
+        [fade.text removeAnimationForKey:@"ApolloDuoPostsTextFade"];
+        if (fade.text.mask == fade.mask) fade.text.mask = nil;
+    }
+    [CATransaction commit];
+}
+
+// UIKit settles some of the bar (its scroll edge) a pass after the move is set
+// up. Re-aim moving layers whose geometry changed since, keeping start and timing.
+static void ApolloDuoRetargetGeometry(UIView *feed) {
+    if (!feed) return;
+    NSMutableArray<CALayer *> *layers = [NSMutableArray arrayWithObject:feed.layer];
+    NSUInteger retargeted = 0;
+    for (NSUInteger i = 0; i < layers.count; i++) {
+        CALayer *layer = layers[i];
+        if (layer.sublayers) [layers addObjectsFromArray:layer.sublayers];
+        CAAnimationGroup *group = (CAAnimationGroup *)[layer animationForKey:@"ApolloDuoPostsGeometry"];
+        if (![group isKindOfClass:CAAnimationGroup.class]) continue;
+        BOOL changed = NO;
+        NSMutableArray<CAAnimation *> *parts = [NSMutableArray array];
+        for (CAAnimation *part in group.animations) {
+            CABasicAnimation *basic = [part isKindOfClass:CABasicAnimation.class] ? [(CABasicAnimation *)part copy] : nil;
+            if ([basic.keyPath isEqualToString:@"bounds"] && !CGRectEqualToRect([basic.toValue CGRectValue], layer.bounds)) {
+                basic.toValue = [NSValue valueWithCGRect:layer.bounds];
+                changed = YES;
+            } else if ([basic.keyPath isEqualToString:@"position"] && !CGPointEqualToPoint([basic.toValue CGPointValue], layer.position)) {
+                basic.toValue = [NSValue valueWithCGPoint:layer.position];
+                changed = YES;
+            } else if ([basic.keyPath isEqualToString:@"contentsRect"]
+                       && !CGRectEqualToRect([basic.toValue CGRectValue], layer.contentsRect)) {
+                basic.toValue = [NSValue valueWithCGRect:layer.contentsRect];
+                changed = YES;
+            }
+            [parts addObject:basic ?: part];
+        }
+        if (!changed) continue;
+        CAAnimationGroup *aimed = [group copy];
+        aimed.animations = parts;
+        [layer addAnimation:aimed forKey:@"ApolloDuoPostsGeometry"];
+        retargeted++;
+    }
+    if (retargeted) ApolloLog(@"[DuoSplit] re-aimed %lu moving layers at geometry settled after the move began", (unsigned long)retargeted);
+}
+
+static void ApolloDuoScheduleRetarget(UIView *feed, BOOL (^stillMoving)(void)) {
+    __weak UIView *weakFeed = feed;
+    for (NSNumber *delay in @[@0.02, @0.08, @0.2]) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (stillMoving()) ApolloDuoRetargetGeometry(weakFeed);
+        });
+    }
+}
+
+// Fades in bar items only the new layout has (the feed's actions beside a
+// thread). A container that took over a moving item (the re-hosted title) stays.
+static void ApolloDuoFadeInNewBarItems(UINavigationBar *bar, NSArray<ApolloDuoPostsGeometry *> *geometry,
+                                       ApolloDuoGeometryTiming timing) {
+    if (!bar) return;
+    NSHashTable<UIView *> *captured = [NSHashTable weakObjectsHashTable];
+    for (ApolloDuoPostsGeometry *item in geometry) if (item.view) [captured addObject:item.view];
+    NSMutableArray<UIView *> *views = [bar.subviews mutableCopy];
+    NSUInteger faded = 0;
+    for (NSUInteger i = 0; i < views.count && i < 600; i++) {
+        UIView *view = views[i];
+        if (view.hidden || view.alpha < 0.01) continue;
+        if ([captured containsObject:view]) {
+            [views addObjectsFromArray:view.subviews];
+            continue;
+        }
+        BOOL hostsMovingItem = NO;
+        for (UIView *moving in captured) {
+            if ([moving isDescendantOfView:view]) { hostsMovingItem = YES; break; }
+        }
+        if (hostsMovingItem) {
+            [views addObjectsFromArray:view.subviews];
+            continue;
+        }
+        CAKeyframeAnimation *fade = [CAKeyframeAnimation animationWithKeyPath:@"opacity"];
+        fade.values = @[@0, @0, @(view.layer.opacity)];
+        fade.keyTimes = @[@0, @0.3, @1];
+        ApolloDuoGeometryTime(fade, timing);
+        [view.layer addAnimation:fade forKey:@"ApolloDuoPostsGeometry"];
+        faded++;
+    }
+    if (faded) ApolloLog(@"[DuoSplit] fading in %lu new bar item(s)", (unsigned long)faded);
 }
 
 static void ApolloDuoPostsAnimateGeometry(NSArray<ApolloDuoPostsGeometry *> *geometry,
@@ -1636,7 +3391,7 @@ static void ApolloDuoPostsAnimateGeometry(NSArray<ApolloDuoPostsGeometry *> *geo
 static void ApolloDuoToggleVisibleFeedLayout(UIViewController *controller, BOOL enabled) {
     UIWindow *window = controller.viewIfLoaded.window;
     if (!window || !enabled || sDuoFeedLayoutChanging || ApolloDuoSplitIsResizing()
-        || !ApolloDuoSplitIsUnfolded() || ApolloDuoSplitIsUnfoldedPortrait()) return;
+        || !ApolloDuoSplitShowsFeedLayout()) return;
     [window layoutIfNeeded];
     BOOL animate = !UIAccessibilityIsReduceMotionEnabled();
     NSMutableArray<ApolloDuoLayoutTransition *> *transitions = [NSMutableArray array];
@@ -1677,8 +3432,8 @@ static void ApolloDuoToggleVisibleFeedLayout(UIViewController *controller, BOOL 
     }
     if (!transitions.count) return;
     sDuoFeedLayoutChanging = YES;
-    sDuoLandscapeFeedLayout = sDuoLandscapeFeedLayout == 2 ? 0 : 2;
-    [NSUserDefaults.standardUserDefaults setInteger:sDuoLandscapeFeedLayout forKey:UDKeyDuoLandscapeFeedLayout];
+    sDuoUnfoldedFeedLayout = sDuoUnfoldedFeedLayout == 2 ? 0 : 2;
+    [NSUserDefaults.standardUserDefaults setInteger:sDuoUnfoldedFeedLayout forKey:UDKeyDuoUnfoldedFeedLayout];
     ApolloDuoRefreshLayoutControls();
     [NSNotificationCenter.defaultCenter postNotificationName:@"ApolloDuoFeedLayoutDidChange" object:nil];
     // Media invalidation queues first. Finish Texture's transaction before
@@ -1711,7 +3466,7 @@ static void ApolloDuoToggleVisibleFeedLayout(UIViewController *controller, BOOL 
             }];
             [transition.cover removeFromSuperview];
             if (animate && CGSizeEqualToSize(transition.size, surface.bounds.size)
-                && ApolloDuoSplitIsUnfolded() && !ApolloDuoSplitIsUnfoldedPortrait())
+                && ApolloDuoSplitShowsFeedLayout())
                 ApolloDuoPostsAnimateGeometry(transition.geometry, surface, surface, 0.32);
         }
         sDuoFeedLayoutChanging = NO;
@@ -1723,56 +3478,86 @@ static void ApolloDuoToggleFeedLayout(ApolloDuoSplitHost *host) {
     ApolloDuoToggleVisibleFeedLayout(host.feedControlsOwner, host.feedLayoutButton.enabled);
 }
 
-// Threads outside Posts need their own control. Inside Posts, the host carries
-// its retained layout item between the feed and comments with List and Split.
-static NSString *const kApolloDuoCommentsLayoutID = @"ApolloDuoCommentsLayoutControl";
-static char kApolloDuoCommentsLayoutKey, kApolloDuoCommentsLayoutPendingKey;
-@interface ApolloDuoCommentsLayoutControl : NSObject <ApolloDuoLayoutControl>
+// Feeds and threads outside Posts (a subreddit opened from Inbox, Account or
+// Search) need their own control. Inside Posts, the host carries its retained
+// layout item between the feed and comments with List and Split.
+static NSString *const kApolloDuoPageLayoutID = @"ApolloDuoPageLayoutControl";
+static char kApolloDuoPageLayoutKey, kApolloDuoPageLayoutPendingKey;
+@interface ApolloDuoPageLayoutControl : NSObject <ApolloDuoLayoutControl>
 @property(nonatomic, weak) UIViewController *controller;
 @property(nonatomic, strong) UIBarButtonItem *item;
 - (void)update;
 - (void)toggle;
 @end
-static NSMapTable<UINavigationItem *, ApolloDuoCommentsLayoutControl *> *sDuoCommentsLayoutOwners;
+static NSMapTable<UINavigationItem *, ApolloDuoPageLayoutControl *> *sDuoPageLayoutOwners;
 
-static BOOL ApolloDuoCommentsShowsLayoutControl(UIViewController *controller) {
-    if (!ApolloDuoSplitIsUnfolded() || ApolloDuoSplitIsUnfoldedPortrait()) return NO;
+static BOOL ApolloDuoPageShowsLayoutControl(UIViewController *controller) {
+    // A short pane under a Picture in Picture has no columns: every feed and
+    // thread, the Posts tab's included, carries its own control there.
+    if (!ApolloDuoSplitShowsFeedLayout()) return NO;
+    // Only the Posts tab's split has a feed column; its host owns the control.
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(controller.navigationController, NO);
     return !state.feed;
 }
 
 // NavigationActions calls this before normalizing native items, so an async
 // Apollo action refresh cannot remove the independent layout control.
-NSArray<UIBarButtonItem *> *ApolloDuoCommentsLayoutItems(UINavigationItem *item, NSArray<UIBarButtonItem *> *items) {
-    ApolloDuoCommentsLayoutControl *control = [sDuoCommentsLayoutOwners objectForKey:item];
-    if (!control) return items;
+// A short pane places the control on the leading side, beside Back, as the
+// opened portrait display does beside List; elsewhere it leads the trailing
+// actions.
+static BOOL ApolloDuoPageLayoutLeads(void) {
+    return ApolloDuoSplitIsShortPane();
+}
+
+static NSArray<UIBarButtonItem *> *ApolloDuoPageLayoutItemsOnSide(ApolloDuoPageLayoutControl *control,
+                                                                  NSArray<UIBarButtonItem *> *items, BOOL leading) {
     NSMutableArray *result = [NSMutableArray array];
-    if (ApolloDuoCommentsShowsLayoutControl(control.controller)) [result addObject:control.item];
+    BOOL shows = ApolloDuoPageShowsLayoutControl(control.controller) && ApolloDuoPageLayoutLeads() == leading;
+    if (shows && !leading) [result addObject:control.item];
     for (UIBarButtonItem *candidate in items)
-        if (![candidate.accessibilityIdentifier isEqualToString:kApolloDuoCommentsLayoutID]) [result addObject:candidate];
+        if (![candidate.accessibilityIdentifier isEqualToString:kApolloDuoPageLayoutID]) [result addObject:candidate];
+    if (shows && leading) [result addObject:control.item];
     return result;
 }
 
-@implementation ApolloDuoCommentsLayoutControl
+NSArray<UIBarButtonItem *> *ApolloDuoPageLayoutItems(UINavigationItem *item, NSArray<UIBarButtonItem *> *items) {
+    ApolloDuoPageLayoutControl *control = [sDuoPageLayoutOwners objectForKey:item];
+    if (!control) return items;
+    return ApolloDuoPageLayoutItemsOnSide(control, items, NO);
+}
+
+@implementation ApolloDuoPageLayoutControl
 - (void)updateFeedLayoutButton { ApolloDuoRefreshLayoutButton(nil, self.item); }
+- (void)applyNavigationButtonColor {
+    UIColor *color = ApolloNavigationButtonAccentColor() ?: ApolloNavigationChromeColor();
+    if (![self.item.tintColor isEqual:color]) self.item.tintColor = color;
+}
 - (void)toggle {
-    if (ApolloDuoCommentsShowsLayoutControl(self.controller))
+    if (ApolloDuoPageShowsLayoutControl(self.controller))
         ApolloDuoToggleVisibleFeedLayout(self.controller, self.item.enabled);
 }
 - (void)update {
     [self updateFeedLayoutButton];
     UINavigationItem *navigationItem = self.controller.navigationItem;
-    NSArray *items = ApolloDuoCommentsLayoutItems(navigationItem, navigationItem.rightBarButtonItems);
+    NSArray *items = ApolloDuoPageLayoutItems(navigationItem, navigationItem.rightBarButtonItems);
     if (![(navigationItem.rightBarButtonItems ?: @[]) isEqualToArray:items])
         [navigationItem setRightBarButtonItems:items animated:NO];
+    NSArray *leading = ApolloDuoPageLayoutItemsOnSide(self, navigationItem.leftBarButtonItems, YES);
+    if (![(navigationItem.leftBarButtonItems ?: @[]) isEqualToArray:leading]) {
+        // Keep Back: the control sits beside it rather than replacing it.
+        // Pages with their own leading items keep their own Back choice.
+        if (leading.count == 1 && leading.firstObject == self.item)
+            navigationItem.leftItemsSupplementBackButton = YES;
+        [navigationItem setLeftBarButtonItems:leading animated:NO];
+    }
 }
 @end
 
-static void ApolloDuoCommentsUpdateLayoutControl(UIViewController *controller) {
-    ApolloDuoCommentsLayoutControl *control = objc_getAssociatedObject(controller, &kApolloDuoCommentsLayoutKey);
-    if (!control && !ApolloDuoCommentsShowsLayoutControl(controller)) return;
+static void ApolloDuoPageUpdateLayoutControl(UIViewController *controller) {
+    ApolloDuoPageLayoutControl *control = objc_getAssociatedObject(controller, &kApolloDuoPageLayoutKey);
+    if (!control && !ApolloDuoPageShowsLayoutControl(controller)) return;
     if (!control) {
-        control = [ApolloDuoCommentsLayoutControl new];
+        control = [ApolloDuoPageLayoutControl new];
         control.controller = controller;
         // A native image item lets UIKit own glyph visibility, accessibility,
         // sizing and glass. No configured UIButton or custom wrapper is needed.
@@ -1780,41 +3565,67 @@ static void ApolloDuoCommentsUpdateLayoutControl(UIViewController *controller) {
             style:UIBarButtonItemStylePlain target:control action:@selector(toggle)];
         control.item.title = @"Feed Layout";
         control.item.accessibilityLabel = @"Feed Layout";
-        control.item.accessibilityIdentifier = kApolloDuoCommentsLayoutID;
-        control.item.tintColor = ApolloNavigationChromeColor();
+        control.item.accessibilityIdentifier = kApolloDuoPageLayoutID;
+        [control applyNavigationButtonColor];
+        [NSNotificationCenter.defaultCenter addObserver:control selector:@selector(applyNavigationButtonColor)
+                                                   name:ApolloNavigationButtonColorDidChangeNotification object:nil];
         if (@available(iOS 26.0, *)) {
             control.item.hidesSharedBackground = NO;
             control.item.sharesBackground = NO;
         }
         if (@available(iOS 27.1, *)) control.item.axisBehavior = UIBarButtonItemAxisBehaviorHorizontalOnly;
-        objc_setAssociatedObject(controller, &kApolloDuoCommentsLayoutKey, control, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (!sDuoCommentsLayoutOwners) sDuoCommentsLayoutOwners = [NSMapTable weakToWeakObjectsMapTable];
-        [sDuoCommentsLayoutOwners setObject:control forKey:controller.navigationItem];
+        objc_setAssociatedObject(controller, &kApolloDuoPageLayoutKey, control, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (!sDuoPageLayoutOwners) sDuoPageLayoutOwners = [NSMapTable weakToWeakObjectsMapTable];
+        [sDuoPageLayoutOwners setObject:control forKey:controller.navigationItem];
         ApolloDuoRegisterLayoutControl(control);
     }
     [control update];
 }
 
-static void ApolloDuoCommentsScheduleLayoutControl(UIViewController *controller) {
-    ApolloDuoCommentsLayoutControl *control = objc_getAssociatedObject(controller, &kApolloDuoCommentsLayoutKey);
-    if (objc_getAssociatedObject(controller, &kApolloDuoCommentsLayoutPendingKey)
-        || (!control && !ApolloDuoCommentsShowsLayoutControl(controller))) return;
-    objc_setAssociatedObject(controller, &kApolloDuoCommentsLayoutPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+static void ApolloDuoPageScheduleLayoutControl(UIViewController *controller) {
+    ApolloDuoPageLayoutControl *control = objc_getAssociatedObject(controller, &kApolloDuoPageLayoutKey);
+    if (objc_getAssociatedObject(controller, &kApolloDuoPageLayoutPendingKey)
+        || (!control && !ApolloDuoPageShowsLayoutControl(controller))) return;
+    objc_setAssociatedObject(controller, &kApolloDuoPageLayoutPendingKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     __weak UIViewController *weakController = controller;
     dispatch_async(dispatch_get_main_queue(), ^{
         UIViewController *page = weakController;
         if (!page) return;
-        objc_setAssociatedObject(page, &kApolloDuoCommentsLayoutPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        ApolloDuoCommentsUpdateLayoutControl(page);
+        objc_setAssociatedObject(page, &kApolloDuoPageLayoutPendingKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        ApolloDuoPageUpdateLayoutControl(page);
     });
 }
 
 // A split toggle changes only the width of an already open comments page.
 // Both native column controllers stay attached; UIKit owns their divider,
 // clipping, safe areas, and the disappearance/reappearance of the feed.
+// Moving the thread between its own column and the feed's stack rebuilds
+// both navigation bars in one pass: for a frame the title sits at the bar's
+// leading edge and the bar items swap columns. Hold a picture of the bars
+// over that handoff and fade it out once the new ones are laid out. The
+// title comes back to its slot a frame or two after the move, so the picture
+// holds a moment first; fading at once showed it twice.
+static void ApolloDuoCoverBarHandoff(ApolloDuoSplitState *state, NSTimeInterval fade) {
+    UIView *surface = state.host.view;
+    UINavigationBar *bar = state.feed.navigationBar;
+    if (!surface.window || !bar.window || UIAccessibilityIsReduceMotionEnabled()) return;
+    CGFloat bottom = CGRectGetMaxY([bar convertRect:bar.bounds toView:surface]);
+    if (bottom <= 0) return;
+    CGRect band = CGRectMake(0, 0, CGRectGetWidth(surface.bounds), MIN(bottom, CGRectGetHeight(surface.bounds)));
+    UIView *cover = [surface resizableSnapshotViewFromRect:band afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+    if (!cover) return;
+    cover.frame = band;
+    cover.userInteractionEnabled = NO;
+    [surface insertSubview:cover belowSubview:state.host.listDismiss];
+    [UIView animateWithDuration:fade delay:0.12 options:UIViewAnimationOptionCurveEaseOut
+                     animations:^{ cover.alpha = 0; }
+                     completion:^(__unused BOOL finished) { [cover removeFromSuperview]; }];
+}
+
 static void ApolloDuoPostsToggleSplit(ApolloDuoSplitState *state) {
     if (!state.feed || state.changing || state.postsTogglingSplit
         || state.feed.transitionCoordinator || state.secondary.transitionCoordinator) return;
+    ApolloDuoColumnScrubFinishNow(state.host);
     UIView *surface = state.host.view;
     [surface layoutIfNeeded];
     BOOL hasComments = state.secondary.viewControllers.count > 1 || state.feed.viewControllers.count > 1;
@@ -1848,14 +3659,32 @@ static void ApolloDuoPostsToggleSplit(ApolloDuoSplitState *state) {
             [table layoutIfNeeded];
         }
     };
+    // Moving the thread between the feed's stack and its own column rebuilds
+    // both bars: UIKit collapses the thread's Find bar and lays the new bar's
+    // title out at its leading edge for a frame. Keep a revealed Find bar
+    // revealed and settle the titles before anything is drawn or captured.
+    void (^settleBars)(void) = ^{
+        for (UINavigationController *navigation in @[state.feed, state.secondary]) {
+            UINavigationBar *bar = navigation.navigationBar;
+            [bar layoutIfNeeded];
+            ApolloNavigationTitlePresentationSettle(bar);
+            [bar layoutIfNeeded];
+        }
+        [surface layoutIfNeeded];
+    };
+    void (^moveThread)(UIViewController *) = ^(UIViewController *thread) {
+        ApolloNativeFeedSearchWillMoveBetweenColumns(thread);
+        ApolloDuoPostsSyncColumns(state);
+        commitTables();
+        ApolloNativeFeedSearchFinishColumnMove(thread);
+        settleBars();
+    };
     if (!state.host.postsSplitEnabled && state.feed.viewControllers.count > 1) {
         // Move the SAME comments page to a full-width secondary first. Its
         // appearance and geometry stay fixed; UIKit can then animate the
         // retained columns to 50/50 without a pop/re-push or an empty surface.
-        [UIView performWithoutAnimation:^{
-            ApolloDuoPostsSyncColumns(state);
-            commitTables();
-        }];
+        UIViewController *thread = state.feed.topViewController;
+        [UIView performWithoutAnimation:^{ moveThread(thread); }];
     }
     state.host.postsSplitEnabled = !state.host.postsSplitEnabled;
     [NSUserDefaults.standardUserDefaults setBool:!state.host.postsSplitEnabled forKey:@"ApolloDuoPostsSplitDisabled"];
@@ -1863,15 +3692,31 @@ static void ApolloDuoPostsToggleSplit(ApolloDuoSplitState *state) {
     void (^updateColumns)(void) = ^{
         ApolloDuoPostsSyncColumnsWithAnimation(state, animate);
         commitTables();
+        if (animate) ApolloDuoHoldTextLayout(@[state.feed.view, state.secondary.view]);
     };
     void (^finish)(void) = ^{
         state.postsTogglingSplit = NO;
         // Hiding the primary has completed. Rejoin the stacks at the same
         // full-width geometry so subsequent Back uses Apollo's own animator.
         if (state.feed && state.split) {
+            BOOL rejoins = !state.host.postsSplitEnabled && state.secondary.viewControllers.count > 1;
+            if (animate && rejoins) ApolloDuoCoverBarHandoff(state, 0.2);
+            UIViewController *thread = rejoins ? state.secondary.topViewController : nil;
             [UIView performWithoutAnimation:^{
-                ApolloDuoPostsSyncColumns(state);
-                commitTables();
+                if (thread) moveThread(thread);
+                else {
+                    ApolloDuoPostsSyncColumns(state);
+                    commitTables();
+                }
+                // The rail's Back is UIKit's floating copy of one navigation
+                // bar, adopted while the thread had its own column. Once the
+                // feed takes the thread back onto its stack, re-show the
+                // feed's bar so the rail adopts it instead of the detached one.
+                if (!state.host.postsSplitEnabled && state.feed.viewControllers.count > 1 && !state.feed.navigationBarHidden) {
+                    [state.feed setNavigationBarHidden:YES animated:NO];
+                    [state.feed setNavigationBarHidden:NO animated:NO];
+                    settleBars();
+                }
             }];
         }
         ApolloDuoSplitScheduleUpdate();
@@ -1950,76 +3795,136 @@ static void ApolloDuoRestoreFeedAnchor(UITableView *table, ApolloDuoFeedAnchor *
     [table setContentOffset:CGPointMake(table.contentOffset.x, offset) animated:NO];
 }
 
-static void ApolloDuoPostsSetDetail(ApolloDuoSplitState *state, UIViewController *page, BOOL animated) {
+// UIKit applies a non-animated setViewControllers: on the navigation view's next
+// layout. Closing the thread takes its pane off screen first (the column hides,
+// or a parked thread leaves the window), so the closed pages would never get
+// viewWillDisappear:/viewDidDisappear:, and a forward swipe would bring the
+// thread back with its Find bar collapsed. Run it now, while it is on screen.
+static void ApolloDuoRunNavigationChangeNow(UINavigationController *nav) {
+    UIView *view = nav.viewIfLoaded;
+    if (view.window) [view layoutIfNeeded];
+}
+
+// The thread pane at `pane` (surface coordinates), without overlays.
+static UIView *ApolloDuoPostsPanePicture(ApolloDuoSplitState *state, CGRect pane) {
+    UIView *detail = state.secondary.viewIfLoaded;
+    if (!detail.window || CGRectIsNull(pane) || CGRectIsEmpty(pane)) return nil;
+    CGRect rect = [detail convertRect:pane fromView:state.host.view];
+    return [detail resizableSnapshotViewFromRect:rect afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+}
+
+// Puts `stack` in the thread pane and lays out both columns without animation;
+// callers animate from geometry captured before. Remembers `closedPages`.
+static void ApolloDuoPostsApplyDetailStack(ApolloDuoSplitState *state, NSArray<UIViewController *> *stack,
+                                           NSArray<UIViewController *> *closedPages, CGRect closedPane,
+                                           ApolloDuoFeedAnchor *feedAnchor) {
     UIView *surface = state.host.view;
-    BOOL entering = page != nil;
+    [UIView performWithoutAnimation:^{
+        if (![state.secondary.viewControllers isEqualToArray:stack]) {
+            state.changing = YES;
+            [state.secondary setViewControllers:stack animated:NO];
+            ApolloDuoRunNavigationChangeNow(state.secondary);
+            state.changing = NO;
+        }
+        if (closedPages) ApolloDuoPostsRememberClosedThread(state, closedPages, closedPane);
+        ApolloDuoPostsSyncColumns(state);
+        [surface layoutIfNeeded];
+        ApolloNativeFeedSearchFinishColumnMove(state.feed.topViewController);
+        // Commit Texture's row measurement so rows resize with the columns.
+        UITableView *table = ApolloDuoSplitFindTable(state.feed.topViewController.viewIfLoaded);
+        ApolloDuoMediaPrepareTableForTransition(table);
+        SEL commit = NSSelectorFromString(@"waitUntilAllUpdatesAreCommitted");
+        if ([table respondsToSelector:commit]) ((void (*)(id, SEL))objc_msgSend)(table, commit);
+        [table layoutIfNeeded];
+        // Anchor before endpoints are read, so the reader's place stays put.
+        if (feedAnchor) {
+            ApolloDuoRestoreFeedAnchor(table, feedAnchor);
+            [table layoutIfNeeded];
+        }
+        // Settle the title presentation's pending re-host now, or the title jumps
+        // after the animation is set up. Later bar changes are re-aimed instead.
+        UINavigationBar *bar = state.feed.navigationBar;
+        [bar layoutIfNeeded];
+        ApolloNavigationTitlePresentationSettle(bar);
+        [bar layoutIfNeeded];
+        [surface layoutIfNeeded];
+    }];
+}
+
+static void ApolloDuoPostsSetDetailPages(ApolloDuoSplitState *state, NSArray<UIViewController *> *pages, BOOL animated) {
+    ApolloDuoColumnScrubFinishNow(state.host);
+    if (pages.count) ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventThreadOpened, 0.0);
+    UIView *surface = state.host.view;
+    BOOL entering = pages.count > 0;
     BOOL animate = animated && surface.window && !UIAccessibilityIsReduceMotionEnabled();
     if (!animate) {
         ApolloDuoPostsStopGeometry(state.feed.viewIfLoaded);
         ApolloDuoPostsStopGeometry(state.secondary.viewIfLoaded);
     }
     UIViewController *backstop = state.secondary.viewControllers.firstObject;
+    NSArray<UIViewController *> *closedPages = entering ? nil : ApolloDuoClosedThreadPages(state.secondary.viewControllers);
+    NSArray<UIViewController *> *stack = [@[backstop] arrayByAddingObjectsFromArray:pages];
     [state.host.postsTransitionSnapshot removeFromSuperview];
     state.host.postsTransitionSnapshot = nil;
     [state.secondary.view.layer removeAnimationForKey:@"ApolloDuoSlide"];
     if (entering && state.host.postsShowingDetail) {
         [surface layoutIfNeeded];
-        [state.secondary setViewControllers:@[backstop, page] animated:animate];
+        [state.secondary setViewControllers:stack animated:animate];
         return;
     }
 
     [surface layoutIfNeeded];
     NSArray<ApolloDuoPostsGeometry *> *feedGeometry = animate
-        ? ApolloDuoPostsCaptureGeometry(state.feed.view, surface) : nil;
+        ? ApolloDuoPostsCaptureGeometryWithLayers(state.feed.view, surface, YES) : nil;
+    NSMapTable<CALayer *, id> *feedText = animate ? ApolloDuoCaptureTextDrawings(@[state.feed.view]) : nil;
     CGRect pane = !entering ? ApolloDuoPostsDetailPane(state) : CGRectNull;
-    UIView *snapshot = !entering && animate && !CGRectIsNull(pane) && !CGRectIsEmpty(pane)
-        ? [surface resizableSnapshotViewFromRect:pane afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero] : nil;
+    UIView *snapshot = !entering && animate ? ApolloDuoPostsPanePicture(state, pane) : nil;
     if (snapshot) {
         snapshot.frame = pane;
         snapshot.userInteractionEnabled = NO;
         [surface insertSubview:snapshot belowSubview:state.host.listDismiss];
         state.host.postsTransitionSnapshot = snapshot;
     }
+    ApolloDuoSetThreadDragOffset(state.secondary.viewIfLoaded, 0);
     ApolloDuoPostsStopGeometry(state.feed.viewIfLoaded);
     ApolloDuoPostsStopGeometry(state.secondary.viewIfLoaded);
     ApolloDuoFeedAnchor *feedAnchor = ApolloDuoCaptureFeedAnchor(
         ApolloDuoSplitFindTable(state.feed.topViewController.viewIfLoaded));
-    void (^updateColumns)(void) = ^{
-        state.changing = YES;
-        [state.secondary setViewControllers:page ? @[backstop, page] : @[backstop] animated:NO];
-        state.changing = NO;
-        ApolloDuoPostsSyncColumns(state);
-        [surface layoutIfNeeded];
-        ApolloNativeFeedSearchFinishColumnMove(state.feed.topViewController);
-        // Texture schedules its row geometry separately from UIKit's column
-        // layout. Commit the existing measurement before taking endpoints so
-        // cell/media widths participate in the same resize as their live nav.
-        UITableView *table = ApolloDuoSplitFindTable(state.feed.topViewController.viewIfLoaded);
-        ApolloDuoMediaPrepareTableForTransition(table);
-        SEL commit = NSSelectorFromString(@"waitUntilAllUpdatesAreCommitted");
-        if ([table respondsToSelector:commit]) ((void (*)(id, SEL))objc_msgSend)(table, commit);
-        [table layoutIfNeeded];
-        // Anchor before the geometry replay reads its endpoints, so rows
-        // glide to where the reader's place stays put instead of jumping.
-        if (feedAnchor) {
-            ApolloDuoRestoreFeedAnchor(table, feedAnchor);
-            [table layoutIfNeeded];
-        }
-    };
     if (!animate) {
-        [UIView performWithoutAnimation:updateColumns];
+        ApolloDuoPostsApplyDetailStack(state, stack, closedPages, pane, feedAnchor);
         return;
     }
-    // Finish containment with UIKit animation disabled. Running this inside
-    // a UIView animation also animates UIKit's column wrappers, which moves
-    // the whole feed a second time on top of its explicit geometry replay.
-    // Model geometry remains UIKit-owned; only presentation endpoints below
-    // animate from the captured full-width/half-width live view hierarchy.
-    [UIView performWithoutAnimation:updateColumns];
+    // The divider stays hidden until the columns arrive.
+    BOOL railWasShown = state.host.feedRail.alpha > 0.5;
+    BOOL backdropWasHidden = state.host.trailingBackdrop.hidden;
     __weak ApolloDuoSplitHost *weakHost = state.host;
+    NSUInteger slide = ++state.host.columnSlideGeneration;
+    state.host.columnsSliding = YES;
+    // Containment runs with UIKit animation off, or UIKit's column wrappers move
+    // the feed a second time; only the captured geometry animates.
+    ApolloDuoPostsApplyDetailStack(state, stack, closedPages, pane, feedAnchor);
+    ApolloDuoFeedRailAnimateChange(state.host, railWasShown, backdropWasHidden, 0.32);
+    __block NSArray<ApolloDuoTextFade *> *textFades = nil;
     [CATransaction begin];
-    [CATransaction setCompletionBlock:^{ ApolloDuoSplitScheduleUpdate(); }];
-    ApolloDuoPostsAnimateGeometry(feedGeometry, state.feed.view, surface, 0.32);
+    [CATransaction setCompletionBlock:^{
+        ApolloDuoEndTextCrossfade(textFades, NO);
+        ApolloDuoSplitHost *strongHost = weakHost;
+        if (strongHost && strongHost.columnSlideGeneration == slide) {
+            strongHost.columnsSliding = NO;
+            ApolloDuoUpdateDivider(strongHost);
+        }
+        ApolloDuoSplitScheduleUpdate();
+    }];
+    ApolloDuoGeometryTiming slideTiming = {0.32, NO, 0};
+    NSMutableArray<ApolloDuoTextFade *> *pins = [NSMutableArray array];
+    // Bar items slide with their column, as under the finger.
+    ApolloDuoAnimateGeometry(feedGeometry, state.feed.view, surface, slideTiming, YES, NO, surface, pins);
+    ApolloDuoFadeInNewBarItems(state.feed.navigationBar, feedGeometry, slideTiming);
+    [pins addObjectsFromArray:ApolloDuoCrossfadeTextLayout(@[state.feed.view], feedText, slideTiming)];
+    textFades = pins;
+    ApolloDuoScheduleRetarget(state.feed.view, ^BOOL {
+        return weakHost.columnsSliding && weakHost.columnSlideGeneration == slide;
+    });
     if (entering) {
         // Use the live navigation surface so async comment/media updates
         // remain visible throughout the first push.
@@ -2029,13 +3934,684 @@ static void ApolloDuoPostsSetDetail(ApolloDuoSplitState *state, UIViewController
             ApolloDuoSlideView(state.secondary.view, travel, 0, 0.32, nil);
     } else if (snapshot) {
         CGFloat travel = CGRectGetMaxX(surface.bounds) - CGRectGetMinX(pane);
-        ApolloDuoSlideView(snapshot, 0, travel, 0.32, ^{
+        dispatch_block_t finished = ^{
             [snapshot removeFromSuperview];
             if (weakHost.postsTransitionSnapshot == snapshot) weakHost.postsTransitionSnapshot = nil;
             ApolloDuoSplitScheduleUpdate();
-        });
+        };
+        // A transaction completion also runs when a fold or backgrounding cuts the
+        // slide short, so the snapshot never stays over the feed.
+        [CATransaction begin];
+        [CATransaction setCompletionBlock:finished];
+        ApolloDuoSlideView(snapshot, 0, travel, 0.32, nil);
+        [CATransaction commit];
     }
     [CATransaction commit];
+}
+
+static void ApolloDuoPostsSetDetail(ApolloDuoSplitState *state, UIViewController *page, BOOL animated) {
+    ApolloDuoPostsSetDetailPages(state, page ? @[page] : @[], animated);
+}
+
+#pragma mark - Column drags
+
+// Back and forward drags move both columns with the finger. The columns change
+// as the drag begins and the feed's geometry animations wait in paused time for
+// the finger to scrub. The thread rides along (its picture when closing, the
+// live pane when opening), and a release springs to either end. The drags live
+// on the split's view, so a pane leaving the window doesn't cancel them.
+static const CFTimeInterval kApolloDuoScrubBegin = 1.0;
+static const CFTimeInterval kApolloDuoScrubLength = 1.0;
+
+@interface ApolloDuoColumnScrub : NSObject
+@property(nonatomic, weak) ApolloDuoSplitState *state;
+@property(nonatomic, weak) ApolloDuoSplitHost *host;
+@property(nonatomic, weak) UIView *feedView;
+@property(nonatomic) BOOL opening;
+@property(nonatomic) CGFloat travel;
+@property(nonatomic) CGFloat progress;
+@property(nonatomic) CGSize surfaceSize;
+// The thread's pages and the pane they show in.
+@property(nonatomic, copy) NSArray<UIViewController *> *pages;
+@property(nonatomic) CGRect pane;
+// Closing: the pane's picture, sliding out.
+@property(nonatomic, strong) UIView *thread;
+// Paused with the feed: the bar items' old renderings fading out.
+@property(nonatomic, strong) UIView *fadeHost;
+@property(nonatomic, copy) NSArray<ApolloDuoTextFade *> *textFades;
+// Paused with the feed: the rail and trailing divider the drag shows or hides.
+@property(nonatomic, copy) NSArray<CALayer *> *railLayers;
+// After release, a critically damped spring to `target` (0 or 1).
+@property(nonatomic, strong) CADisplayLink *link;
+@property(nonatomic) CGFloat target;
+@property(nonatomic) CGFloat settleFrom;
+@property(nonatomic) CGFloat settleVelocity;
+@property(nonatomic) CFTimeInterval settleStart;
+@end
+
+static void ApolloDuoColumnScrubTick(ApolloDuoColumnScrub *scrub);
+
+static NSHashTable<ApolloDuoColumnScrub *> *sDuoColumnScrubs;
+BOOL ApolloDuoSplitIsColumnDragging(void) {
+    return sDuoColumnScrubs.anyObject != nil;
+}
+
+@implementation ApolloDuoColumnScrub
+- (void)tick:(__unused CADisplayLink *)link { ApolloDuoColumnScrubTick(self); }
+@end
+
+// Feed & Thread: a column drag shows or hides the rail and the trailing
+// divider. Layout already put them where the drag ends, so each moves from
+// where it was, paused like the feed for the finger to drive.
+static NSString *const kApolloDuoRailScrubFade = @"ApolloDuoRailScrubFade";
+static NSString *const kApolloDuoRailScrubSlide = @"ApolloDuoRailScrubSlide";
+static NSArray<CALayer *> *ApolloDuoFeedRailScrubChange(ApolloDuoSplitHost *host, BOOL railWasShown,
+                                                        BOOL backdropWasHidden, ApolloDuoGeometryTiming timing) {
+    NSMutableArray<CALayer *> *layers = [NSMutableArray array];
+    BOOL shown = host.feedRail.alpha > 0.5;
+    if (host.feedRail && shown != railWasShown) {
+        // setFeedRailShown: hides the rail half its width to the left.
+        CGFloat hidden = -ApolloDuoFeedRail.reservedWidth / 2;
+        CABasicAnimation *fade = [CABasicAnimation animationWithKeyPath:@"opacity"];
+        fade.fromValue = @(railWasShown ? 1.0 : 0.0);
+        fade.toValue = @(shown ? 1.0 : 0.0);
+        CABasicAnimation *slide = [CABasicAnimation animationWithKeyPath:@"transform.translation.x"];
+        slide.fromValue = @(railWasShown ? 0.0 : hidden);
+        slide.toValue = @(shown ? 0.0 : hidden);
+        ApolloDuoGeometryTime(fade, timing);
+        ApolloDuoGeometryTime(slide, timing);
+        [host.feedRail.layer addAnimation:fade forKey:kApolloDuoRailScrubFade];
+        [host.feedRail.layer addAnimation:slide forKey:kApolloDuoRailScrubSlide];
+        [layers addObject:host.feedRail.layer];
+        ApolloLog(@"[DuoFeedRail] %@ with the column drag", shown ? @"comes back" : @"leaves");
+    }
+    UIView *backdrop = host.trailingBackdrop;
+    if (backdrop && backdrop.hidden != backdropWasHidden) {
+        CATransition *fade = [CATransition animation];
+        fade.type = kCATransitionFade;
+        ApolloDuoGeometryTime(fade, timing);
+        [backdrop.layer addAnimation:fade forKey:kApolloDuoRailScrubFade];
+        [layers addObject:backdrop.layer];
+    }
+    for (CALayer *layer in layers) {
+        layer.speed = 0;
+        layer.timeOffset = timing.begin;
+    }
+    return layers;
+}
+
+static void ApolloDuoFeedRailScrubEnd(NSArray<CALayer *> *layers) {
+    for (CALayer *layer in layers) {
+        [layer removeAnimationForKey:kApolloDuoRailScrubFade];
+        [layer removeAnimationForKey:kApolloDuoRailScrubSlide];
+        layer.speed = 1;
+        layer.timeOffset = 0;
+    }
+}
+
+static void ApolloDuoColumnScrubApply(ApolloDuoColumnScrub *scrub) {
+    CGFloat progress = MIN(1, MAX(0, scrub.progress));
+    CFTimeInterval time = kApolloDuoScrubBegin + progress * kApolloDuoScrubLength;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    scrub.feedView.layer.timeOffset = time;
+    scrub.fadeHost.layer.timeOffset = time;
+    for (CALayer *layer in scrub.railLayers) layer.timeOffset = time;
+    if (scrub.opening) ApolloDuoSetThreadDragOffset(scrub.state.secondary.viewIfLoaded, (1 - progress) * scrub.travel);
+    else scrub.thread.transform = CGAffineTransformMakeTranslation(progress * scrub.travel, 0);
+    [CATransaction commit];
+}
+
+// A Back drag lays the columns out without the thread, but leaving its pages
+// on the stack and its view in the window: the view moves behind the columns
+// (within the same window, so no page disappears), where the feed covers it
+// and the thread's picture slides out above. Popping the thread at the start
+// would end its Find in Comments bar and shift its comments, which a
+// cancelled drag couldn't undo. The feed's appear still takes the header's
+// shared video into its row; ApolloVideoSwipeFix.xm moves it straight back.
+static void ApolloDuoParkThread(ApolloDuoSplitState *state, ApolloDuoFeedAnchor *anchor) {
+    UINavigationController *thread = state.secondary;
+    // Inside the split's own view: UIKit then still sees the split as the
+    // thread's container when a cancel puts it back in its column.
+    UIView *parking = state.split.viewIfLoaded;
+    UIView *view = thread.viewIfLoaded;
+    CGRect frame = view && parking ? [parking convertRect:view.bounds fromView:view] : CGRectNull;
+    state.threadParked = YES;
+    if (view && parking) {
+        [parking insertSubview:view atIndex:0];
+        view.frame = frame;
+        view.userInteractionEnabled = NO;
+    }
+    ApolloDuoPostsApplyDetailStack(state, thread.viewControllers, nil, CGRectNull, anchor);
+    // The split's column change mustn't have taken the view out of the window.
+    if (view && parking && view.superview != parking) {
+        ApolloLog(@"[DuoDrag] the column change moved the parked thread to %@ (window=%d)",
+                  view.superview.class, view.window != nil);
+        [parking insertSubview:view atIndex:0];
+        view.frame = frame;
+    }
+    ApolloLog(@"[DuoDrag] parked the thread (%lu page(s)) behind the feed",
+              (unsigned long)MAX((NSInteger)thread.viewControllers.count - 1, 0));
+}
+
+// The drag ends. Cancelled, the parked thread goes back into its column as it
+// was. Committed, its pages close now and are kept for a forward swipe.
+static void ApolloDuoUnparkThread(ApolloDuoSplitState *state, BOOL close, NSArray<UIViewController *> *pages,
+                                  CGRect pane) {
+    if (!state.threadParked) return;
+    UINavigationController *thread = state.secondary;
+    UIView *view = thread.viewIfLoaded;
+    UIViewController *backstop = thread.viewControllers.firstObject;
+    BOOL laidOut = state.split && state.feed && backstop;
+    ApolloDuoFeedAnchor *anchor = laidOut ? ApolloDuoCaptureFeedAnchor(
+        ApolloDuoSplitFindTable(state.feed.topViewController.viewIfLoaded)) : nil;
+    state.threadParked = NO;
+    view.userInteractionEnabled = YES;
+    if (!close && laidOut) {
+        ApolloDuoPostsApplyDetailStack(state, thread.viewControllers, nil, CGRectNull, anchor);
+        ApolloLog(@"[DuoDrag] put the parked thread back in its column (window=%d)", view.window != nil);
+        return;
+    }
+    // Pop while the view is still in the window, so the pages see a real pop.
+    if (backstop && thread.viewControllers.count > 1) {
+        state.changing = YES;
+        [thread setViewControllers:@[backstop] animated:NO];
+        ApolloDuoRunNavigationChangeNow(thread);
+        state.changing = NO;
+    }
+    if (view && !thread.parentViewController) [view removeFromSuperview];
+    if (laidOut) ApolloDuoPostsApplyDetailStack(state, @[backstop], pages, pane, anchor);
+    ApolloLog(@"[DuoDrag] closed the parked thread (%lu page(s))", (unsigned long)pages.count);
+}
+
+// The thread open beside the Posts feed `feedPage` (its top page), parked
+// behind the feed by a Back drag included; nil without one.
+UIViewController *ApolloDuoSplitThreadBesideFeed(UIViewController *feedPage) {
+    UINavigationController *nav = feedPage.navigationController;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.split || nav != state.feed || state.secondary.viewControllers.count < 2) return nil;
+    return state.secondary.topViewController;
+}
+
+// Whether `page`, open in the Posts thread pane, sits beside the feed column
+// that shows `layer`.
+BOOL ApolloDuoSplitThreadBesideFeedLayer(UIViewController *page, CALayer *layer) {
+    UINavigationController *nav = page.navigationController;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.split || !state.feed || nav != state.secondary || nav.viewControllers.count < 2
+        || ![nav.viewControllers containsObject:page]) return NO;
+    CALayer *feedLayer = state.feed.viewIfLoaded.layer;
+    for (CALayer *ancestor = layer.superlayer; ancestor && feedLayer; ancestor = ancestor.superlayer) {
+        if (ancestor == feedLayer) return YES;
+    }
+    return NO;
+}
+
+// Ends the scrub at its target. Back at the start, the columns are put back
+// while the feed shows its starting geometry, so nothing on screen moves.
+static void ApolloDuoColumnScrubComplete(ApolloDuoColumnScrub *scrub) {
+    ApolloDuoSplitHost *host = scrub.host;
+    if (host && host.columnScrub != scrub) return;
+    host.columnScrub = nil;
+    [sDuoColumnScrubs removeObject:scrub];
+    [scrub.link invalidate];
+    scrub.link = nil;
+    ApolloDuoSplitState *state = scrub.state;
+    BOOL completed = scrub.target > 0.5;
+    BOOL laidOut = state.split && state.feed && state.host == host;
+    if (!scrub.opening) {
+        // A split that went away mid-drag closes the thread, as the drag began to.
+        ApolloDuoUnparkThread(state, completed || !laidOut, scrub.pages, scrub.pane);
+    } else if (!completed && laidOut) {
+        UIViewController *backstop = state.secondary.viewControllers.firstObject;
+        ApolloDuoFeedAnchor *anchor = ApolloDuoCaptureFeedAnchor(
+            ApolloDuoSplitFindTable(state.feed.topViewController.viewIfLoaded));
+        // Closed again, and still there for the next forward drag.
+        if (backstop) ApolloDuoPostsApplyDetailStack(state, @[backstop], scrub.pages, scrub.pane, anchor);
+    }
+    UIView *feedView = scrub.feedView;
+    // A drag put back leaves the rail as it found it (the stack above runs
+    // layout), so neither end jumps when its animations come off.
+    ApolloDuoFeedRailScrubEnd(scrub.railLayers);
+    ApolloDuoEndTextCrossfade(scrub.textFades, !completed);
+    ApolloDuoPostsStopGeometry(feedView);
+    feedView.layer.speed = 1;
+    feedView.layer.timeOffset = 0;
+    [scrub.fadeHost removeFromSuperview];
+    [scrub.thread removeFromSuperview];
+    ApolloDuoSetThreadDragOffset(state.secondary.viewIfLoaded, 0);
+    ApolloFullFrameRateEnd(0.1);
+    ApolloLog(@"[DuoDrag] column drag ended opening=%d completed=%d", scrub.opening, completed);
+    if (host) ApolloDuoUpdateDivider(host);
+    ApolloDuoSplitScheduleUpdate();
+}
+
+static void ApolloDuoColumnScrubFinishNow(ApolloDuoSplitHost *host) {
+    ApolloDuoColumnScrub *scrub = host.columnScrub;
+    if (scrub) ApolloDuoColumnScrubComplete(scrub);
+}
+
+static void ApolloDuoColumnScrubTick(ApolloDuoColumnScrub *scrub) {
+    ApolloDuoSplitHost *host = scrub.host;
+    // A fold, a rotation or the split ending mid-settle: end it there.
+    if (!host.view.window || !scrub.state.split || host.columnScrub != scrub
+        || !CGSizeEqualToSize(host.view.bounds.size, scrub.surfaceSize)) {
+        ApolloDuoColumnScrubComplete(scrub);
+        return;
+    }
+    // The drawer's spring, in progress units: e(t) = (e0 + (v0 + w e0) t) e^-wt,
+    // with the release velocity capped at w so it never overshoots.
+    double omega = ApolloDuoDrawerSpringOmega();
+    double distance = scrub.target - scrub.settleFrom;
+    double fraction = fabs(distance) > 1e-6 ? MIN(omega, MAX(0.0, scrub.settleVelocity / distance)) : 0.0;
+    double e0 = -distance;
+    double t = CACurrentMediaTime() - scrub.settleStart;
+    double e = (e0 + (fraction * distance + omega * e0) * t) * exp(-omega * t);
+    if (fabs(e) * scrub.travel < 0.5 || t > 1.5) {
+        ApolloDuoColumnScrubComplete(scrub);
+        return;
+    }
+    scrub.progress = scrub.target + e;
+    ApolloDuoColumnScrubApply(scrub);
+}
+
+// Begins a column drag, or returns nil without changing anything.
+static ApolloDuoColumnScrub *ApolloDuoColumnScrubBegin(ApolloDuoSplitState *state, BOOL opening,
+                                                       NSArray<UIViewController *> *pages) {
+    ApolloDuoSplitHost *host = state.host;
+    UIView *surface = host.view;
+    UIView *feedView = state.feed.viewIfLoaded;
+    UIViewController *backstop = state.secondary.viewControllers.firstObject;
+    if (!surface.window || !feedView || !state.split || !backstop) return nil;
+    ApolloDuoColumnScrubFinishNow(host);
+    [surface layoutIfNeeded];
+    CGRect pane = CGRectNull;
+    UIView *thread = nil;
+    if (!opening) {
+        pane = ApolloDuoPostsDetailPane(state);
+        thread = ApolloDuoPostsPanePicture(state, pane);
+        if (!thread) return nil;
+        pages = ApolloDuoClosedThreadPages(state.secondary.viewControllers);
+    } else {
+        ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventThreadOpened, 0.0);
+    }
+    [host.postsTransitionSnapshot removeFromSuperview];
+    host.postsTransitionSnapshot = nil;
+    [state.secondary.viewIfLoaded.layer removeAnimationForKey:@"ApolloDuoSlide"];
+    ApolloDuoSetThreadDragOffset(state.secondary.viewIfLoaded, 0);
+    ApolloDuoPostsStopGeometry(feedView);
+    ApolloDuoPostsStopGeometry(state.secondary.viewIfLoaded);
+    NSArray<ApolloDuoPostsGeometry *> *geometry = ApolloDuoPostsCaptureGeometryWithLayers(feedView, surface, YES);
+    NSMapTable<CALayer *, id> *text = ApolloDuoCaptureTextDrawings(@[feedView]);
+    ApolloDuoFeedAnchor *anchor = ApolloDuoCaptureFeedAnchor(
+        ApolloDuoSplitFindTable(state.feed.topViewController.viewIfLoaded));
+    BOOL railWasShown = host.feedRail.alpha > 0.5;
+    BOOL backdropWasHidden = host.trailingBackdrop.hidden;
+    if (opening) {
+        ApolloDuoPostsApplyDetailStack(state, [@[backstop] arrayByAddingObjectsFromArray:pages], nil, CGRectNull, anchor);
+        pane = ApolloDuoPostsDetailPane(state);
+    } else {
+        ApolloDuoParkThread(state, anchor);
+    }
+    CGFloat travel = CGRectIsNull(pane) ? 0 : CGRectGetMaxX(surface.bounds) - CGRectGetMinX(pane);
+    if (travel < 1) {
+        // Nothing to slide across; the columns stay as the drag left them.
+        if (!opening) ApolloDuoUnparkThread(state, YES, pages, pane);
+        ApolloDuoFeedRailAnimateChange(host, railWasShown, backdropWasHidden, 0.32);
+        ApolloDuoSplitScheduleUpdate();
+        return nil;
+    }
+    ApolloDuoColumnScrub *scrub = [ApolloDuoColumnScrub new];
+    scrub.state = state;
+    scrub.host = host;
+    scrub.feedView = feedView;
+    scrub.opening = opening;
+    scrub.travel = travel;
+    scrub.pages = pages;
+    scrub.pane = pane;
+    scrub.surfaceSize = surface.bounds.size;
+    UIView *fadeHost = [[UIView alloc] initWithFrame:surface.bounds];
+    fadeHost.userInteractionEnabled = NO;
+    [surface insertSubview:fadeHost belowSubview:host.listDismiss];
+    scrub.fadeHost = fadeHost;
+    if (thread) {
+        thread.frame = pane;
+        thread.userInteractionEnabled = NO;
+        [surface insertSubview:thread aboveSubview:fadeHost];
+        scrub.thread = thread;
+    }
+    for (CALayer *layer in @[feedView.layer, fadeHost.layer]) {
+        layer.speed = 0;
+        layer.timeOffset = kApolloDuoScrubBegin;
+    }
+    host.columnScrub = scrub;
+    if (!sDuoColumnScrubs) sDuoColumnScrubs = [NSHashTable weakObjectsHashTable];
+    [sDuoColumnScrubs addObject:scrub];
+    ApolloDuoGeometryTiming timing = {kApolloDuoScrubLength, YES, kApolloDuoScrubBegin};
+    NSMutableArray<ApolloDuoTextFade *> *pins = [NSMutableArray array];
+    // Recentered bar items slide with their column (no crossfade), and views the
+    // bar re-hosts (its title) move from where they were.
+    ApolloDuoAnimateGeometry(geometry, feedView, surface, timing, YES, NO, fadeHost, pins);
+    ApolloDuoFadeInNewBarItems(state.feed.navigationBar, geometry, timing);
+    [pins addObjectsFromArray:ApolloDuoCrossfadeTextLayout(@[feedView], text, timing)];
+    scrub.textFades = pins;
+    scrub.railLayers = ApolloDuoFeedRailScrubChange(host, railWasShown, backdropWasHidden, timing);
+    __weak ApolloDuoColumnScrub *weakScrub = scrub;
+    __weak ApolloDuoSplitHost *weakHost = host;
+    ApolloDuoScheduleRetarget(feedView, ^BOOL {
+        return weakScrub && weakHost.columnScrub == weakScrub;
+    });
+    ApolloDuoColumnScrubApply(scrub);
+    ApolloDuoUpdateDivider(host);
+    ApolloFullFrameRateBegin();
+    ApolloLog(@"[DuoDrag] column drag began opening=%d travel=%.0f pages=%lu", opening, travel, (unsigned long)pages.count);
+    return scrub;
+}
+
+// `offset` is how far the thread has moved: in when opening, out when closing.
+static void ApolloDuoColumnScrubMove(ApolloDuoColumnScrub *scrub, CGFloat offset) {
+    if (!scrub || scrub.link) return;
+    scrub.progress = ApolloDuoDragClamp(offset, scrub.travel) / scrub.travel;
+    ApolloDuoColumnScrubApply(scrub);
+}
+
+// `velocity` is toward completion, in points per second.
+static void ApolloDuoColumnScrubEnd(ApolloDuoColumnScrub *scrub, BOOL complete, CGFloat velocity) {
+    if (!scrub || scrub.link) return;
+    scrub.target = complete ? 1 : 0;
+    if (!scrub.host.view.window || UIAccessibilityIsReduceMotionEnabled()
+        || fabs(scrub.target - scrub.progress) * scrub.travel < 0.5) {
+        ApolloDuoColumnScrubComplete(scrub);
+        return;
+    }
+    scrub.settleFrom = scrub.progress;
+    scrub.settleVelocity = velocity / scrub.travel;
+    scrub.settleStart = CACurrentMediaTime();
+    CADisplayLink *link = [CADisplayLink displayLinkWithTarget:scrub selector:@selector(tick:)];
+    if (@available(iOS 15.0, *)) link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+    else link.preferredFramesPerSecond = 120;
+    [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+    scrub.link = link;
+    ApolloLog(@"[DuoDrag] column drag settling to %.0f from %.2f velocity=%.0f", scrub.target, scrub.progress, velocity);
+}
+
+// The forward swipe on the full-width Posts feed brings back the thread the
+// last close took from beside it, through the normal open: the same pages
+// (reading position, reply text and all), not a fresh load. A stale memory
+// that no event caught is forgotten here, the first time a swipe asks.
+BOOL ApolloDuoSplitCanRestoreClosedThread(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.closedThread || state.feed != nav || !state.split || state.changing || state.postsTogglingSplit
+        || state.host.columnScrub) return NO;
+    ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventCheck, 0.0);
+    return state.closedThread && !state.host.listVisible && !state.host.postsShowingDetail
+        && state.secondary.viewControllers.count == 1;
+}
+
+BOOL ApolloDuoSplitRestoreClosedThread(UINavigationController *nav) {
+    if (!ApolloDuoSplitCanRestoreClosedThread(nav)) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    NSArray<UIViewController *> *pages = state.closedThread.pages;
+    state.closedThread = nil;
+    if (sDuoPostsClosedThreadState == state) sDuoPostsClosedThreadState = nil;
+    ApolloLog(@"[DuoSplit] restored the closed thread (%lu page(s)) beside the feed", (unsigned long)pages.count);
+    ApolloDuoPostsSetDetailPages(state, pages, YES);
+    ApolloDuoPostsSyncColumns(state);
+    return YES;
+}
+
+#pragma mark - Forward drags
+
+// A forward drag on the full-width feed reopens the closed thread and slides
+// it in under the finger. With Reduce Motion, or after a resize, it restores
+// on release instead.
+static CGFloat ApolloDuoRestoreTravel(ApolloDuoSplitState *state) {
+    ApolloDuoPostsClosedThread *closed = state.closedThread;
+    if (!closed || CGRectIsNull(closed.paneFrame)
+        || !CGSizeEqualToSize(closed.surfaceSize, state.host.view.bounds.size)) return 0;
+    return MAX(0, CGRectGetMaxX(state.host.view.bounds) - CGRectGetMinX(closed.paneFrame));
+}
+
+CGFloat ApolloDuoSplitRestoreDragTravel(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    ApolloDuoColumnScrub *scrub = state.host.columnScrub;
+    return scrub.opening ? scrub.travel : ApolloDuoRestoreTravel(state);
+}
+
+BOOL ApolloDuoSplitBeginRestoreDrag(UINavigationController *nav) {
+    if (!ApolloDuoSplitCanRestoreClosedThread(nav)) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (ApolloDuoRestoreTravel(state) <= 0 || UIAccessibilityIsReduceMotionEnabled()
+        || !state.host.view.window || !state.feed.viewIfLoaded || !state.secondary.viewControllers.firstObject) return NO;
+    NSArray<UIViewController *> *pages = state.closedThread.pages;
+    state.closedThread = nil;
+    if (sDuoPostsClosedThreadState == state) sDuoPostsClosedThreadState = nil;
+    ApolloDuoColumnScrub *scrub = ApolloDuoColumnScrubBegin(state, YES, pages);
+    ApolloLog(@"[DuoDrag] forward drag began follows=%d", scrub != nil);
+    return scrub != nil;
+}
+
+// `shown` is how far the thread has come in, 0 to travel.
+void ApolloDuoSplitMoveRestoreDrag(UINavigationController *nav, CGFloat shown) {
+    ApolloDuoColumnScrub *scrub = ApolloDuoSplitStateForNavigation(nav, NO).host.columnScrub;
+    if (scrub.opening) ApolloDuoColumnScrubMove(scrub, shown);
+}
+
+void ApolloDuoSplitEndRestoreDrag(UINavigationController *nav, BOOL restore, CGFloat shown, CGFloat velocity) {
+    ApolloDuoColumnScrub *scrub = ApolloDuoSplitStateForNavigation(nav, NO).host.columnScrub;
+    ApolloLog(@"[DuoDrag] forward drag ended restore=%d shown=%.0f velocity=%.0f", restore, shown, velocity);
+    if (!scrub.opening) return;
+    ApolloDuoColumnScrubMove(scrub, shown);
+    ApolloDuoColumnScrubEnd(scrub, restore, -velocity);
+}
+
+// The feed's scroll expiry (Forget Forward Swipe After Scrolling) asks about
+// the closed thread as it does about Apollo's own forward page: a token for
+// "something to forget" (its first page, nil without one), then the forget.
+id ApolloDuoSplitClosedThreadToken(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    return state.feed == nav ? state.closedThread.pages.firstObject : nil;
+}
+
+void ApolloDuoSplitForgetClosedThreadAfterScrolling(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (state.feed == nav) ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventScrolledAway, 0.0);
+}
+
+#pragma mark - Pane Back drags
+
+// Whether a native pop in `nav` uncovers a real page of that same pane, so
+// Apollo's own interactive Back can own it and follow the finger, as it does
+// on a regular iPhone. With no split (folded, portrait) every pop does. In
+// the split only a visible pane qualifies: the feed with no thread beside it
+// (Apollo's pans stay off the feed while a thread shows), or the detail pane.
+// Not the thread right above the Posts backstop (closing it is a column
+// change), an empty detail's placeholder, or Account's Overview under the
+// shared header: only the split's own Back lays those out. Nor a sidebar
+// split's detail page with a kept picture of the page below: its view runs
+// under the sidebar, so Apollo's Back would slide its own background over the
+// page underneath; the split's cover drag slides the visible pane instead.
+static BOOL ApolloDuoSplitPaneBackHasPicture(UINavigationController *nav);
+BOOL ApolloDuoSplitPopRevealsContent(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    NSArray<UIViewController *> *pages = nav.viewControllers;
+    if (pages.count < 2) return NO;
+    if (!state.split) return YES;
+    if (state.changing || state.host.listVisible) return NO;
+    if (nav == state.feed) return !state.host.postsShowingDetail;
+    if (nav != state.secondary) return NO;
+    if (state.feed) return pages.count > 2;
+    UIViewController *below = pages[pages.count - 2];
+    BOOL placeholder = below.class == UIViewController.class;
+    BOOL overview = [state.kind isEqualToString:@"account"] && below == state.root;
+    return !placeholder && !overview && !ApolloDuoSplitPaneBackHasPicture(nav);
+}
+
+// The Posts thread pane shows a thread right above its backstop, so a Back
+// there closes the thread column (popViewControllerAnimated: below). Beside
+// the sidebar in landscape, a Back at the feed's root closes it too, as the
+// thread's Back button does, and the sidebar comes back; the List button
+// opens the drawer meanwhile.
+BOOL ApolloDuoSplitCanDragThreadClosed(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.split || !state.feed || state.changing || state.host.columnScrub || !state.host.postsShowingDetail
+        || state.secondary.viewControllers.count != 2 || !state.host.view.window) return NO;
+    if (nav == state.secondary) return YES;
+    return nav == state.feed && nav.viewControllers.count == 1 && state.host.postsColumnsPaired
+        && [state.host usesFeedRail];
+}
+
+// Starts a thread drag: its starting offset, or -1 if it can't close.
+CGFloat ApolloDuoSplitBeginThreadDrag(UINavigationController *nav) {
+    if (!ApolloDuoSplitCanDragThreadClosed(nav)) return -1;
+    return ApolloDuoColumnScrubBegin(ApolloDuoSplitStateForNavigation(nav, NO), NO, nil) ? 0 : -1;
+}
+
+void ApolloDuoSplitDragThread(UINavigationController *nav, CGFloat offset) {
+    ApolloDuoColumnScrub *scrub = ApolloDuoSplitStateForNavigation(nav, NO).host.columnScrub;
+    if (scrub && !scrub.opening) ApolloDuoColumnScrubMove(scrub, offset);
+}
+
+// The width a thread drag travels: the visible thread pane, rail included.
+CGFloat ApolloDuoSplitThreadDragTravel(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    ApolloDuoColumnScrub *scrub = state.host.columnScrub;
+    if (scrub && !scrub.opening) return scrub.travel;
+    CGRect pane = state.split ? ApolloDuoPostsDetailPane(state) : CGRectNull;
+    return CGRectIsNull(pane) ? 0 : CGRectGetWidth(pane);
+}
+
+// Ends a thread drag: a close settles out, anything else springs back.
+void ApolloDuoSplitEndThreadDrag(UINavigationController *nav, BOOL close, CGFloat offset, CGFloat velocity) {
+    ApolloDuoColumnScrub *scrub = ApolloDuoSplitStateForNavigation(nav, NO).host.columnScrub;
+    ApolloLog(@"[DuoDrag] thread drag ended close=%d offset=%.0f velocity=%.0f", close, offset, velocity);
+    if (!scrub || scrub.opening) return;
+    ApolloDuoColumnScrubMove(scrub, offset);
+    ApolloDuoColumnScrubEnd(scrub, close && offset > 0, velocity);
+}
+
+// Drawer drags started by a pane Back at the feed root.
+BOOL ApolloDuoSplitBeginListDrag(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.split || !state.feed || state.changing) return NO;
+    return [state.host beginListDrag:YES];
+}
+BOOL ApolloDuoSplitBeginListCloseDrag(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.split || !state.feed || state.changing || !state.host.listVisible) return NO;
+    return [state.host beginListDrag:NO];
+}
+CGFloat ApolloDuoSplitListDragTravel(UINavigationController *nav) {
+    return [ApolloDuoSplitStateForNavigation(nav, NO).host listTravel];
+}
+CGFloat ApolloDuoSplitListDragStart(UINavigationController *nav) {
+    return ApolloDuoSplitStateForNavigation(nav, NO).host.listDragStart;
+}
+void ApolloDuoSplitMoveListDrag(UINavigationController *nav, CGFloat shown) {
+    [ApolloDuoSplitStateForNavigation(nav, NO).host moveListDrag:shown];
+}
+void ApolloDuoSplitEndListDrag(UINavigationController *nav, BOOL show, CGFloat velocity) {
+    [ApolloDuoSplitStateForNavigation(nav, NO).host endListDrag:show velocity:velocity];
+}
+
+// Apollo's pan handler (behind screenEdgePanned: and navigationBarPanned:)
+// completes a held release at half its navigation view's width. A split
+// pane's view runs under the sidebar or the feed column, so a release at 70%
+// of the visible pane could spring back. Scale only the translation Apollo
+// reads on release, so half is measured on the visible pane; dragging stays
+// 1:1, and Apollo takes its own finish or cancel branch.
+static __thread void *sDuoSplitReleaseGesture;
+static __thread void *sDuoSplitReleaseView;
+static __thread CGFloat sDuoSplitReleaseScale = 1.0;
+// The rail's pan swaps its axes after this hook, so its scale goes on y.
+static __thread BOOL sDuoSplitReleaseAlongY;
+
+static __weak UINavigationController *sDuoTabBarNativeNav;
+static __weak UIGestureRecognizer *sDuoTabBarNativePan;
+void ApolloDuoSplitSetTabBarNativePan(UINavigationController *nav, UIGestureRecognizer *pan) {
+    sDuoTabBarNativeNav = nav;
+    sDuoTabBarNativePan = pan;
+}
+
+static CGFloat ApolloDuoSplitNativeReleaseScale(UINavigationController *nav, UIPanGestureRecognizer *gesture) {
+    if (gesture.state != UIGestureRecognizerStateEnded && gesture.state != UIGestureRecognizerStateCancelled) return 1.0;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    if (!state.split || state.changing || ApolloDuoSplitIsResizing()
+        || (nav != state.secondary && nav != state.feed)) return 1.0;
+    CGRect pane = ApolloDuoSplitContentFrame(nav, nav.view);
+    // The content frame keeps the strip under the rail (it centers content);
+    // a release is judged on the part you can see.
+    CGFloat viewWidth = CGRectGetWidth(nav.view.bounds);
+    CGFloat visibleRight = MIN(CGRectGetMaxX(pane), viewWidth - nav.view.safeAreaInsets.right);
+    CGFloat paneWidth = CGRectIsNull(pane) ? 0 : visibleRight - CGRectGetMinX(pane);
+    // Tab bar swipe: half the visible bar also completes (the rail is shorter than a wide pane).
+    if (gesture == sDuoTabBarNativePan) {
+        CGFloat barLength = ApolloDuoTabBarSwipeLength(gesture);
+        if (barLength > 0 && (paneWidth <= 0 || barLength < paneWidth)) paneWidth = barLength;
+    }
+    return paneWidth > 0 && paneWidth < viewWidth ? viewWidth / paneWidth : 1.0;
+}
+
+// A nil view scales the translation Apollo reads in any view.
+static void ApolloDuoSplitRunScaledRelease(UIGestureRecognizer *gesture, UIView *view, CGFloat scale,
+                                           BOOL alongY, void (^handler)(void)) {
+    void *previousGesture = sDuoSplitReleaseGesture, *previousView = sDuoSplitReleaseView;
+    CGFloat previousScale = sDuoSplitReleaseScale;
+    BOOL previousAlongY = sDuoSplitReleaseAlongY;
+    sDuoSplitReleaseGesture = (__bridge void *)gesture;
+    sDuoSplitReleaseView = (__bridge void *)view;
+    sDuoSplitReleaseScale = scale;
+    sDuoSplitReleaseAlongY = alongY;
+    handler();
+    sDuoSplitReleaseGesture = previousGesture;
+    sDuoSplitReleaseView = previousView;
+    sDuoSplitReleaseScale = previousScale;
+    sDuoSplitReleaseAlongY = previousAlongY;
+}
+
+static void ApolloDuoSplitRunNativePan(UINavigationController *nav, UIPanGestureRecognizer *gesture, void (^handler)(void)) {
+    CGFloat scale = ApolloDuoSplitNativeReleaseScale(nav, gesture);
+    if (scale == 1.0) {
+        handler();
+        return;
+    }
+    BOOL alongY = gesture == sDuoTabBarNativePan
+        && CGRectGetHeight(gesture.view.bounds) > CGRectGetWidth(gesture.view.bounds);
+    ApolloDuoSplitRunScaledRelease(gesture, nav.view, scale, alongY, handler);
+}
+
+// Without columns (the closed display) Apollo's handler runs the tab bar
+// swipe and finishes a held release at half its view's width, 233pt on the
+// cover, but the rail there is about 262pt long. Judge the release on the
+// rail instead, as the open display does.
+void ApolloDuoRunTabBarPanHandler(UINavigationController *nav, UIPanGestureRecognizer *pan, void (^handler)(void)) {
+    UIGestureRecognizerState state = pan.state;
+    CGFloat viewWidth = CGRectGetWidth(nav.viewIfLoaded.bounds);
+    CGFloat barLength = ApolloDuoTabBarSwipeLength(pan);
+    BOOL rail = CGRectGetHeight(pan.view.bounds) > CGRectGetWidth(pan.view.bounds);
+    if ((state != UIGestureRecognizerStateEnded && state != UIGestureRecognizerStateCancelled)
+        || !ApolloDeviceIsDuo() || !rail || barLength <= 0 || barLength >= viewWidth) {
+        handler();
+        return;
+    }
+    ApolloDuoSplitRunScaledRelease(pan, nil, viewWidth / barLength, YES, handler);
+}
+
+static BOOL ApolloDuoSplitGestureIsActive(UIGestureRecognizer *pan) {
+    UIGestureRecognizerState state = pan.state;
+    return state == UIGestureRecognizerStateBegan || state == UIGestureRecognizerStateChanged
+        || state == UIGestureRecognizerStateEnded;
+}
+
+// Apollo's own interactive Back is following the finger (or releasing) on
+// `nav`, from its edge pan or the tab bar's. A pop it drives is a page pop,
+// never one of the split's own.
+static BOOL ApolloDuoSplitNativeBackActive(UINavigationController *nav) {
+    UIGestureRecognizer *tabBarPan = sDuoTabBarNativePan;
+    if (tabBarPan && nav == sDuoTabBarNativeNav && ApolloDuoSplitGestureIsActive(tabBarPan)) return YES;
+    Ivar ivar = class_getInstanceVariable(nav.class, "leftScreenEdgePanGestureRecognizer");
+    UIGestureRecognizer *pan = ivar ? object_getIvar(nav, ivar) : nil;
+    return [pan isKindOfClass:UIGestureRecognizer.class] && ApolloDuoSplitGestureIsActive(pan);
 }
 
 static UITableView *ApolloDuoSplitFindTable(UIView *view) {
@@ -2148,6 +4724,43 @@ static UIViewController *ApolloDuoSplitForwardPage(UINavigationController *nav) 
     return [page isKindOfClass:UIViewController.class] ? page : nil;
 }
 
+BOOL ApolloDuoSplitHasForwardPage(UINavigationController *nav) {
+    return ApolloDuoSplitForwardPage(nav) != nil;
+}
+
+// Apollo records forward pages when its own pop override runs, and forgets
+// them in didShow only after its own push override (RE: the pushing/popping
+// flags in -navigationController:didShowViewController:animated:). The split
+// opens subreddits, threads and sidebar destinations with
+// setViewControllers:, which skips that push, so a page left by an earlier
+// Back stayed queued: a left swipe after picking r/X from the list re-pushed
+// the old one. When the split moves a stack forward (its new top is a page
+// the stack did not hold), forget the forward pages as a native push would.
+// A Back keeps them, as do the user's own Back gestures and buttons.
+static BOOL ApolloDuoSplitStackMovesForward(NSArray<UIViewController *> *before, NSArray<UIViewController *> *after) {
+    UIViewController *top = after.lastObject;
+    return top && [before indexOfObjectIdenticalTo:top] == NSNotFound;
+}
+
+static void ApolloDuoSplitForgetForward(UINavigationController *nav, NSArray<UIViewController *> *before) {
+    if (before && !ApolloDuoSplitStackMovesForward(before, nav.viewControllers)) return;
+    UIViewController *forward = ApolloDuoSplitForwardPage(nav);
+    if (!forward) return;
+    // The same native wipe as ForwardSwipeExpiry: Apollo's override of
+    // -didReceiveMemoryWarning only empties poppedViewControllers.
+    [nav didReceiveMemoryWarning];
+    ApolloLog(@"[DuoSplit] forgot forward page %@ after the split opened %@",
+              NSStringFromClass(forward.class), NSStringFromClass(nav.topViewController.class));
+}
+
+// "Default Reddit to Load: Lists" is stored as ["redditsList"] (Apollo's
+// DefaultRedditToLoad.redditsList; read from its settings comparison).
+static BOOL ApolloDuoSplitStartupShowsList(void) {
+    NSArray *choice = [NSUserDefaults.standardUserDefaults arrayForKey:@"DefaultRedditToLoad"];
+    id kind = choice.firstObject;
+    return [kind isKindOfClass:NSString.class] && [kind caseInsensitiveCompare:@"redditsList"] == NSOrderedSame;
+}
+
 static BOOL ApolloDuoSplitOpenStartupFeed(ApolloDuoSplitState *state) {
     // Native General stores ["subreddit", name], ["multireddit", user, name],
     // or a one-element built-in-feed choice (verified in Apollo's setter).
@@ -2192,6 +4805,24 @@ static BOOL ApolloDuoSplitOpenStartupFeed(ApolloDuoSplitState *state) {
     return ApolloRouteURLThroughApp(url.URL);
 }
 
+// The split's own pick for the Settings detail column, as opposed to pages the
+// reader opened: only that pick gives way to the list on the cover display.
+static void ApolloDuoSplitSetAutomaticDetail(ApolloDuoSplitState *state, NSArray<UIViewController *> *pages) {
+    NSPointerArray *automatic = pages.count ? [NSPointerArray weakObjectsPointerArray] : nil;
+    for (UIViewController *page in pages) [automatic addPointer:(__bridge void *)page];
+    state.automaticDetail = automatic;
+}
+
+static BOOL ApolloDuoSplitDetailIsAutomatic(ApolloDuoSplitState *state, NSArray<UIViewController *> *detail) {
+    NSPointerArray *automatic = state.automaticDetail;
+    if (!detail.count) return YES;
+    if (automatic.count != detail.count) return NO;
+    for (NSUInteger index = 0; index < detail.count; index++) {
+        if ([automatic pointerAtIndex:index] != (__bridge void *)detail[index]) return NO;
+    }
+    return YES;
+}
+
 static void ApolloDuoSplitOpenDefault(ApolloDuoSplitState *state) {
     if (!state.needsDefault || state.changing || !state.split || state.outer.presentedViewController) return;
     state.needsDefault = NO;
@@ -2202,6 +4833,7 @@ static void ApolloDuoSplitOpenDefault(ApolloDuoSplitState *state) {
         } else {
             [state.secondary setViewControllers:@[[[CustomAPIViewController alloc] initWithStyle:UITableViewStyleInsetGrouped]] animated:NO];
         }
+        ApolloDuoSplitSetAutomaticDetail(state, state.secondary.viewControllers);
     } else if ([state.kind isEqualToString:@"subreddits"]) {
         state.needsDefault = !ApolloDuoSplitOpenStartupFeed(state);
     } else if ([state.kind isEqualToString:@"account"]) {
@@ -2217,9 +4849,66 @@ static void ApolloDuoSplitOpenDefault(ApolloDuoSplitState *state) {
 
 extern void ApolloHiddenContentPresentFromProfile(UIViewController *profile);
 
-static void ApolloDuoAccountSetPages(ApolloDuoSplitState *state, NSArray<UIViewController *> *pages) {
+// A page's picture as it last showed (a rect of the split host), kept for a
+// later drag that slides it back in: Back onto it, or forward to it. Valid
+// only for the same rect of a host the same size.
+@interface ApolloDuoPagePicture : NSObject
+@property(nonatomic, strong) UIView *view;
+@property(nonatomic) CGRect rect;
+@property(nonatomic) CGSize hostSize;
+@end
+@implementation ApolloDuoPagePicture @end
+static char kApolloDuoPagePicture;
+
+static void ApolloDuoRememberPagePicture(UIViewController *page, UIView *host, CGRect rect) {
+    if (!page || !host.window || CGRectIsNull(rect) || CGRectIsEmpty(rect)) return;
+    UIView *view = [host resizableSnapshotViewFromRect:rect afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+    if (!view) return;
+    ApolloDuoPagePicture *picture = [ApolloDuoPagePicture new];
+    picture.view = view;
+    picture.rect = rect;
+    picture.hostSize = host.bounds.size;
+    objc_setAssociatedObject(page, &kApolloDuoPagePicture, picture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static void ApolloDuoSetPagePicture(UIViewController *page, UIView *view, UIView *host, CGRect rect) {
+    if (!page || !view) return;
+    ApolloDuoPagePicture *picture = [ApolloDuoPagePicture new];
+    picture.view = view;
+    picture.rect = rect;
+    picture.hostSize = host.bounds.size;
+    objc_setAssociatedObject(page, &kApolloDuoPagePicture, picture, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+static UIView *ApolloDuoPagePictureView(UIViewController *page, UIView *host, CGRect rect) {
+    ApolloDuoPagePicture *picture = page ? objc_getAssociatedObject(page, &kApolloDuoPagePicture) : nil;
+    return picture.view && CGSizeEqualToSize(picture.hostSize, host.bounds.size)
+        && CGRectEqualToRect(CGRectIntegral(picture.rect), CGRectIntegral(rect)) ? picture.view : nil;
+}
+
+// What a sidebar split's detail shows beside the sidebar, full height (on
+// Account's Overview the profile header runs across its top). The detail
+// column itself extends beneath the sidebar, so start at the sidebar's
+// trailing edge, as Account's header clip does.
+static CGRect ApolloDuoAccountDetailRect(ApolloDuoSplitState *state) {
+    UIView *host = state.host.viewIfLoaded;
+    UIView *primary = [state.kind isEqualToString:@"account"] ? state.host.accountPrimary.viewIfLoaded : state.primary.viewIfLoaded;
+    if (!host.window) return CGRectNull;
+    CGFloat left = 0;
+    if (primary.window && state.split.displayMode != UISplitViewControllerDisplayModeSecondaryOnly)
+        left = MAX(0, CGRectGetMaxX([primary convertRect:primary.bounds toView:host]));
+    if (left >= CGRectGetWidth(host.bounds)) return CGRectNull;
+    return CGRectMake(left, 0, CGRectGetWidth(host.bounds) - left, CGRectGetHeight(host.bounds));
+}
+
+static void ApolloDuoAccountSetPagesAnimated(ApolloDuoSplitState *state, NSArray<UIViewController *> *pages,
+                                             BOOL animate, BOOL forgetForward) {
     UIView *surface = state.host.view;
     if ([state.secondary.viewControllers isEqualToArray:pages]) return;
+    // The page leaving the top, as it shows now: Back onto it, or forward to
+    // it, can slide this picture in under the finger.
+    if (state.secondary.topViewController != pages.lastObject)
+        ApolloDuoRememberPagePicture(state.secondary.topViewController, surface, ApolloDuoAccountDetailRect(state));
     // Size the destination column before Apollo's navigation controller takes
     // its transition snapshots. Only the secondary stack slides; the shared
     // header and shortcuts keep their existing geometry.
@@ -2230,11 +4919,48 @@ static void ApolloDuoAccountSetPages(ApolloDuoSplitState *state, NSArray<UIViewC
     }];
     // UINavigationController selects a pop when the destination is already in
     // the stack and a push for a new shortcut. Keep Apollo's animator/delegate.
-    BOOL animated = surface.window && !UIAccessibilityIsReduceMotionEnabled();
+    BOOL animated = animate && surface.window && !UIAccessibilityIsReduceMotionEnabled();
+    NSArray *before = state.secondary.viewControllers;
     [state.secondary setViewControllers:pages animated:animated];
+    if (forgetForward) ApolloDuoSplitForgetForward(state.secondary, before);
     state.host.pendingAccountDetail = nil;
     [state.secondary setNavigationBarHidden:pages.count == 1 animated:animated];
+}
 
+static void ApolloDuoAccountSetPages(ApolloDuoSplitState *state, NSArray<UIViewController *> *pages) {
+    // Any Account navigation other than the split's own Back moves on from
+    // the page that Back left.
+    state.accountForwardPage = nil;
+    state.accountForwardStack = nil;
+    ApolloDuoAccountSetPagesAnimated(state, pages, YES, YES);
+}
+
+// Gallery View is a full-width grid. In a sidebar split (a profile, Saved, or
+// a Search result) the detail column extends beneath the sidebar, so the grid's
+// leading tiles sat behind it. Hide the sidebar while a gallery is the visible
+// detail page, then return it only if the gallery was what hid it: 1 hides,
+// -1 restores, 0 leaves the user's own sidebar choice alone.
+static NSInteger ApolloDuoGallerySidebarAction(BOOL galleryOnTop, BOOL sidebarVisible, BOOL hiddenForGallery) {
+    if (galleryOnTop) return sidebarVisible ? 1 : 0;
+    return hiddenForGallery ? -1 : 0;
+}
+
+static void ApolloDuoSplitSyncGallerySidebar(ApolloDuoSplitState *state) {
+    // Posts keeps galleries on its feed stack, which already spans the width.
+    // An interactive Back can still be cancelled; its didShow settles it.
+    if (!state.split || state.feed || state.changing || state.secondary.transitionCoordinator.isInteractive) return;
+    UISplitViewController *split = state.split;
+    BOOL gallery = [state.secondary.topViewController isKindOfClass:ApolloGalleryViewController.class];
+    NSInteger action = ApolloDuoGallerySidebarAction(gallery,
+        split.displayMode != UISplitViewControllerDisplayModeSecondaryOnly, state.sidebarHiddenForGallery);
+    if (!action) return;
+    // The same column calls as the sidebar button, so UIKit animates the
+    // divider and the header/controls follow its display-mode callback.
+    state.sidebarHiddenForGallery = action > 0;
+    if (action > 0) [split hideColumn:UISplitViewControllerColumnPrimary];
+    else [split showColumn:UISplitViewControllerColumnPrimary];
+    [state.host.viewIfLoaded setNeedsLayout];
+    ApolloLog(@"[DuoSplit] %@ sidebar %@ for Gallery View", state.kind, action > 0 ? @"hidden" : @"restored");
 }
 
 static void ApolloDuoAccountSelect(ApolloDuoSplitState *state, NSString *title) {
@@ -2449,6 +5175,14 @@ static void ApolloDuoSplitOpen(ApolloDuoSplitState *state) {
         [sDuoSplitDeferredPresentations removeObject:state];
         return;
     }
+    // Unfolding on the folded subreddit list keeps that list open as the
+    // drawer. Decided at the unfold, since the install below can be deferred.
+    // The settle time excludes a launch resize before Apollo's default feed.
+    if (sDuoSplitResizingTabs && [state.kind isEqualToString:@"subreddits"]
+        && outer.viewControllers.count == 1 && outer.tabBarController.selectedViewController == outer
+        && state.foldedListShownAt > 0 && CACurrentMediaTime() - state.foldedListShownAt >= 0.5) {
+        state.pinListOnOpen = YES;
+    }
     if (outer.presentedViewController) {
         // An over-fullscreen modal such as Pixel Pals can stay open through
         // unfolding without another appearance callback on its presenter.
@@ -2476,7 +5210,10 @@ static void ApolloDuoSplitOpen(ApolloDuoSplitState *state) {
         return;
     }
     state.changing = YES;
-    if ([state.kind isEqualToString:@"subreddits"] && outer.viewControllers.count == 1) {
+    BOOL pinList = state.pinListOnOpen && outer.viewControllers.count == 1;
+    state.pinListOnOpen = NO;
+    state.foldedListShownAt = 0;
+    if ([state.kind isEqualToString:@"subreddits"] && outer.viewControllers.count == 1 && !pinList) {
         UIViewController *forward = ApolloDuoSplitForwardPage(outer);
         if (forward) {
             // goForward calls Apollo's Swift push helper directly with
@@ -2524,8 +5261,17 @@ static void ApolloDuoSplitOpen(ApolloDuoSplitState *state) {
     }
     NSArray *detail = stack.count > rootIndex + 1
         ? [stack subarrayWithRange:NSMakeRange(rootIndex + 1, stack.count - rootIndex - 1)] : @[];
+    // With Lists as the default, an empty Posts split (a launch or unfold with
+    // no feed open) shows the list as the pinned drawer instead of Home.
+    if (!pinList && detail.count == 0 && [state.kind isEqualToString:@"subreddits"]
+        && ApolloDuoSplitStartupShowsList()) {
+        pinList = YES;
+        ApolloLog(@"[DuoSplit] Default Reddit to Load is Lists; pinning the subreddit list");
+    }
     state.navigationBarWasHidden = outer.navigationBarHidden;
     state.sidebarTitle = state.root.navigationItem.title;
+    // Pages carried in from the single-column stack were opened by the reader.
+    state.automaticDetail = nil;
     UISplitViewController *split = [[UISplitViewController alloc] initWithStyle:UISplitViewControllerStyleDoubleColumn];
     // An unfold starts while the outer controller still has the cover
     // display's compact traits. Pin the split itself before attaching either
@@ -2587,8 +5333,7 @@ static void ApolloDuoSplitOpen(ApolloDuoSplitState *state) {
         // Leading subreddit/feed pages stay on the left; only what follows
         // them (posts, comments) belongs in the thread pane.
         NSUInteger feedCount = detail.count ? 1 : 0;
-        while (feedCount < detail.count && ApolloClassPostsViewController
-               && [detail[feedCount] isKindOfClass:ApolloClassPostsViewController]) feedCount++;
+        while (feedCount < detail.count && ApolloDuoIsFeedPage(detail[feedCount])) feedCount++;
         NSArray *feedPages = feedCount ? [detail subarrayWithRange:NSMakeRange(0, feedCount)] : @[[UIViewController new]];
         [state.secondary setViewControllers:@[] animated:NO];
         [state.feed setViewControllers:feedPages animated:NO];
@@ -2605,6 +5350,7 @@ static void ApolloDuoSplitOpen(ApolloDuoSplitState *state) {
         postsHost.subredditList = state.primary;
         postsHost.postsNavigation = state.feed;
         postsHost.pendingFeedControlsReveal = revealFeedControls;
+        postsHost.listPinned = pinList;
         postsHost.postsSplitEnabled = ![NSUserDefaults.standardUserDefaults boolForKey:@"ApolloDuoPostsSplitDisabled"];
         split.displayModeButtonVisibility = UISplitViewControllerDisplayModeButtonVisibilityNever;
         split.presentsWithGesture = NO;
@@ -2659,10 +5405,11 @@ static void ApolloDuoSplitOpen(ApolloDuoSplitState *state) {
     // regular when unfolded, both pins can become trait observation instead.
     [outer setOverrideTraitCollection:[UITraitCollection traitCollectionWithHorizontalSizeClass:UIUserInterfaceSizeClassRegular]
               forChildViewController:host];
-    state.needsDefault = detail.count == 0;
+    state.needsDefault = detail.count == 0 && !pinList;
     state.changing = NO;
     ApolloDuoSearchUpdateBackItem(state);
-    ApolloLog(@"[DuoSplit] opened native %@ sidebar/detail", state.kind);
+    ApolloLog(@"[DuoSplit] opened native %@ sidebar/detail pinnedList=%d", state.kind, pinList);
+    if (pinList) [host setListVisible:YES animated:NO];
     dispatch_async(dispatch_get_main_queue(), ^{ ApolloDuoSplitOpenDefault(state); });
 }
 
@@ -2741,7 +5488,15 @@ static void ApolloDuoResumeVideosAfterMove(NSArray<UIViewController *> *controll
 
 static void ApolloDuoSplitClose(ApolloDuoSplitState *state, BOOL preserveDetail) {
     [sDuoSplitDeferredPresentations removeObject:state];
+    // Even a close that bails (mid column change, or no split left) lets the
+    // closed thread's pages go.
+    ApolloDuoPostsForgetClosedThread(state, @"the split closed");
     if (!state.split || state.changing) return;
+    if (state.host.columnScrub) ApolloDuoColumnScrubFinishNow(state.host);
+    if (state.feed) {
+        ApolloDuoAttachPaneGestures(state.feed, nil);
+        ApolloDuoAttachPaneGestures(state.secondary, nil);
+    }
     state.changing = YES;
     NSMutableArray<UIViewController *> *moving = [NSMutableArray array];
     for (UINavigationController *nav in @[state.primary ?: (id)NSNull.null, state.feed ?: (id)NSNull.null,
@@ -2753,7 +5508,7 @@ static void ApolloDuoSplitClose(ApolloDuoSplitState *state, BOOL preserveDetail)
     ApolloDuoSearchRestoreBackItem(state);
     NSArray *detail = [state.secondary.viewControllers copy];
     if (state.feed) {
-        ApolloNativeFeedSearchSetDuoControls(state.host.feedControlsOwner, nil, nil, nil);
+        ApolloNativeFeedSearchSetDuoControls(state.host.feedControlsOwner, nil, nil, nil, NO);
         state.host.feedControlsOwner = nil;
         ApolloDuoPostsStopGeometry(state.feed.viewIfLoaded);
         ApolloDuoPostsStopGeometry(state.secondary.viewIfLoaded);
@@ -2772,6 +5527,8 @@ static void ApolloDuoSplitClose(ApolloDuoSplitState *state, BOOL preserveDetail)
         state.feedBackHiddenItem.hidesBackButton = NO;
         state.feedBackHiddenItem = nil;
         NSArray *comments = detail.count > 1 ? [detail subarrayWithRange:NSMakeRange(1, detail.count - 1)] : @[];
+        ApolloDuoFeedTransitionStopTracking(state.host);
+        ApolloDuoFeedRailRelease(state.host);
         detail = [state.feed.viewControllers arrayByAddingObjectsFromArray:comments];
         [state.feed setViewControllers:@[] animated:NO];
     }
@@ -2787,11 +5544,15 @@ static void ApolloDuoSplitClose(ApolloDuoSplitState *state, BOOL preserveDetail)
     [state.primary setViewControllers:@[] animated:NO];
     [state.secondary setViewControllers:@[] animated:NO];
     [state.outer setOverrideTraitCollection:nil forChildViewController:state.host];
-    // Settings and Inbox have automatically selected detail pages. Account
-    // starts at Overview, so any remaining detail was opened by the user and
-    // must stay on top when the split collapses to the cover display.
+    // Settings and Inbox have automatically selected detail pages: the cover
+    // display goes back to their list. In Settings that only holds for the
+    // page the split picked itself; one the reader opened (another row, or
+    // anything pushed) stays on top when the split collapses, as Account's
+    // always do (it starts at Overview). Apollo opens the Inbox on a box by
+    // itself, which cannot be told from one the reader picked.
     BOOL overviewOnCover = !preserveDetail && !state.profilePrefix.count && !ApolloDuoSplitIsUnfolded()
-        && ([state.kind isEqualToString:@"settings"] || [state.kind isEqualToString:@"inbox"]);
+        && ([state.kind isEqualToString:@"inbox"]
+            || ([state.kind isEqualToString:@"settings"] && ApolloDuoSplitDetailIsAutomatic(state, detail)));
     NSArray *restored = overviewOnCover ? @[state.root] : [@[state.root] arrayByAddingObjectsFromArray:detail];
     if (state.profilePrefix.count) restored = [state.profilePrefix arrayByAddingObjectsFromArray:restored];
     [state.outer setViewControllers:restored animated:NO];
@@ -2800,6 +5561,7 @@ static void ApolloDuoSplitClose(ApolloDuoSplitState *state, BOOL preserveDetail)
     // Restoring its entry-time title would repoint the cover header at the old user.
     if (![state.kind isEqualToString:@"account"]) state.root.navigationItem.title = state.sidebarTitle;
     if (state.profilePrefix.count) {
+        state.profileBackPicture = nil;
         state.root = state.tabRoot;
         state.kind = state.tabKind;
         state.tabRoot = nil;
@@ -2811,19 +5573,31 @@ static void ApolloDuoSplitClose(ApolloDuoSplitState *state, BOOL preserveDetail)
     state.primary = nil;
     state.secondary = nil;
     state.feed = nil;
+    state.sidebarHiddenForGallery = NO;
     state.needsDefault = NO;
     state.changing = NO;
-    ApolloLog(@"[DuoSplit] restored single-column %@ stack", state.kind);
+    ApolloLog(@"[DuoSplit] restored single-column %@ stack pages=%lu listOnCover=%d", state.kind,
+              (unsigned long)restored.count, overviewOnCover);
 }
 
-// Reparent the live pages under one visual transition. A snapshot covers the
-// intermediate single-column stack, so UIKit cannot flash that layout first.
-static void ApolloDuoSplitNavigateProfile(ApolloDuoSplitState *state, UIViewController *profile, BOOL forward) {
-    if (!state.split || state.changing) return;
+static void ApolloDuoSplitForgetProfileForward(ApolloDuoSplitState *state) {
+    if (!state.profileForwardPage) return;
+    state.profileForwardPage = nil;
+    state.profileForwardPicture = nil;
+    state.profileForwardStack = nil;
+    state.profileForwardFeedTop = nil;
+    state.profileForwardDetailTop = nil;
+}
+
+// Close the split and reopen it on the other side of a profile visit, at
+// once. Keeps what the opposite swipe needs: a picture of the side left and,
+// after a Back, the profile itself with the Posts pages it returned to.
+static void ApolloDuoSplitSwapProfile(ApolloDuoSplitState *state, UIViewController *profile, BOOL forward) {
     UINavigationController *outer = state.outer;
     UIView *oldView = state.host.view;
-    UIView *snapshot = [oldView snapshotViewAfterScreenUpdates:NO];
-    CGRect frame = [oldView convertRect:oldView.bounds toView:outer.view];
+    CGSize size = oldView.bounds.size;
+    UIView *picture = oldView.window ? [oldView snapshotViewAfterScreenUpdates:NO] : nil;
+    UIViewController *leaving = state.root;
     NSArray *prefix = state.profilePrefix;
     [UIView performWithoutAnimation:^{
         ApolloDuoSplitClose(state, YES);
@@ -2832,6 +5606,29 @@ static void ApolloDuoSplitNavigateProfile(ApolloDuoSplitState *state, UIViewCont
         ApolloDuoSplitOpen(state);
         [outer.view layoutIfNeeded];
     }];
+    ApolloDuoSplitForgetProfileForward(state);
+    if (forward) {
+        state.profileBackPicture = picture;
+        state.profileBackPictureSize = size;
+    } else if (state.split && leaving) {
+        state.profileForwardPage = leaving;
+        state.profileForwardPicture = picture;
+        state.profileForwardPictureSize = size;
+        state.profileForwardStack = outer.viewControllers;
+        state.profileForwardFeedTop = state.feed.topViewController;
+        state.profileForwardDetailTop = state.secondary.topViewController;
+    }
+}
+
+// Reparent the live pages under one visual transition. A snapshot covers the
+// intermediate single-column stack, so UIKit cannot flash that layout first.
+static void ApolloDuoSplitNavigateProfile(ApolloDuoSplitState *state, UIViewController *profile, BOOL forward) {
+    if (!state.split || state.changing || state.coverDrag) return;
+    UINavigationController *outer = state.outer;
+    UIView *oldView = state.host.view;
+    UIView *snapshot = [oldView snapshotViewAfterScreenUpdates:NO];
+    CGRect frame = [oldView convertRect:oldView.bounds toView:outer.view];
+    ApolloDuoSplitSwapProfile(state, profile, forward);
     UIView *destination = state.host.view;
     if (!snapshot || !destination || UIAccessibilityIsReduceMotionEnabled()) return;
     snapshot.frame = frame;
@@ -2850,13 +5647,21 @@ static void ApolloDuoSplitNavigateProfile(ApolloDuoSplitState *state, UIViewCont
     }];
 }
 
+static BOOL ApolloDuoSplitStateCanReturnFromProfile(ApolloDuoSplitState *state) {
+    return state.split && !state.changing && !state.coverDrag && state.profilePrefix.count
+        && [state.kind isEqualToString:@"account"]
+        && [state.tabKind isEqualToString:@"subreddits"]
+        && state.secondary.viewControllers.count == 1
+        && state.secondary.topViewController == state.root;
+}
+
+BOOL ApolloDuoSplitCanReturnFromVisitedProfile(UINavigationController *navigation) {
+    return ApolloDuoSplitStateCanReturnFromProfile(ApolloDuoSplitStateForNavigation(navigation, NO));
+}
+
 BOOL ApolloDuoSplitReturnFromVisitedProfile(UINavigationController *navigation) {
+    if (!ApolloDuoSplitCanReturnFromVisitedProfile(navigation)) return NO;
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
-    if (!state.split || state.changing || !state.profilePrefix.count
-        || ![state.kind isEqualToString:@"account"]
-        || ![state.tabKind isEqualToString:@"subreddits"]
-        || state.secondary.viewControllers.count != 1
-        || state.secondary.topViewController != state.root) return NO;
     // An unfolded visited profile is the dashboard's detail root. Its native
     // Back pages are retained outside that one-page navigation stack, so use
     // the same transition as the profile's Back button. The Account tab has
@@ -2865,13 +5670,338 @@ BOOL ApolloDuoSplitReturnFromVisitedProfile(UINavigationController *navigation) 
     return YES;
 }
 
+// The profile a Back left, while the Posts pages it returned to still show
+// unchanged; anything else (another thread or feed, a pop, a reopened split)
+// forgets it, as a native push forgets Apollo's forward pages.
+static UIViewController *ApolloDuoSplitProfileForwardPage(ApolloDuoSplitState *state) {
+    if (!state.profileForwardPage) return nil;
+    BOOL current = state.split && !state.profilePrefix.count && [state.kind isEqualToString:@"subreddits"]
+        && [state.outer.viewControllers isEqualToArray:state.profileForwardStack]
+        && state.feed.topViewController == state.profileForwardFeedTop
+        && state.secondary.topViewController == state.profileForwardDetailTop;
+    if (!current) {
+        ApolloLog(@"[DuoSplit] forgot the visited profile's forward swipe");
+        ApolloDuoSplitForgetProfileForward(state);
+    }
+    return state.profileForwardPage;
+}
+
+static BOOL ApolloDuoSplitCanForwardToVisitedProfile(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (!state.split || state.changing || state.coverDrag) return NO;
+    // The visible Posts pane: the thread, or the feed when no thread shows.
+    if (navigation != state.secondary && !(navigation == state.feed && !state.host.postsShowingDetail)) return NO;
+    if (ApolloDuoSplitCanRestoreClosedThread(navigation)) return NO;
+    return ApolloDuoSplitProfileForwardPage(state) != nil;
+}
+
+static BOOL ApolloDuoSplitForwardToVisitedProfile(UINavigationController *navigation) {
+    if (!ApolloDuoSplitCanForwardToVisitedProfile(navigation)) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    ApolloDuoSplitNavigateProfile(state, state.profileForwardPage, YES);
+    return YES;
+}
+
+#pragma mark - Cover drags
+
+// A Back or forward the split lays out itself (leaving or returning to a
+// visited profile, Back to Account's Overview, forward in Account, Back from
+// a feed link beside a thread) follows the finger without moving any real
+// page: a cover over the surface that changes holds a picture of what shows
+// now and a kept picture of the destination, and slides both. A completed
+// drag runs its commit under the cover once it settles; an early release
+// slides it back. The pane the drag began in stays put underneath, so its
+// touch carries on. Without a destination picture (Reduce Motion, a resize
+// since, never shown) the caller navigates on release instead.
+static BOOL ApolloDuoSplitBeginCoverDrag(ApolloDuoSplitState *state, CGRect rect, UIView *incoming,
+                                         BOOL forward, BOOL parallax, void (^commit)(UIView *leftPicture)) {
+    UIView *host = state.host.viewIfLoaded;
+    if (state.coverDrag || !incoming || !host.window || CGRectIsNull(rect) || CGRectIsEmpty(rect)
+        || UIAccessibilityIsReduceMotionEnabled()) return NO;
+    UIView *leaving = [host resizableSnapshotViewFromRect:rect afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+    if (!leaving) return NO;
+    state.coverDragLeftPicture = [host resizableSnapshotViewFromRect:rect afterScreenUpdates:NO withCapInsets:UIEdgeInsetsZero];
+    CGRect bounds = CGRectMake(0, 0, CGRectGetWidth(rect), CGRectGetHeight(rect));
+    CGFloat width = CGRectGetWidth(bounds);
+    UIView *cover = [[UIView alloc] initWithFrame:rect];
+    cover.userInteractionEnabled = NO;
+    cover.clipsToBounds = YES;
+    cover.backgroundColor = UIColor.systemBackgroundColor;
+    leaving.frame = bounds;
+    [incoming.layer removeAllAnimations];
+    incoming.transform = CGAffineTransformIdentity;
+    incoming.frame = bounds;
+    incoming.transform = CGAffineTransformMakeTranslation(forward ? width : (parallax ? -0.3 * width : -width), 0);
+    // The page on top is the one sliding the full width: the leaving page on
+    // Back, the arriving page going forward.
+    [cover addSubview:forward ? leaving : incoming];
+    [cover addSubview:forward ? incoming : leaving];
+    [host addSubview:cover];
+    state.coverDrag = cover;
+    state.coverDragForward = forward;
+    state.coverDragParallax = parallax;
+    state.coverDragCommit = commit;
+    ApolloLog(@"[DuoDrag] cover %@ drag began travel=%.0f parallax=%d", forward ? @"forward" : @"Back", width, parallax);
+    return YES;
+}
+
+static UIView *ApolloDuoCoverLeaving(ApolloDuoSplitState *state) {
+    NSArray *views = state.coverDrag.subviews;
+    if (views.count < 2) return nil;
+    return state.coverDragForward ? views.firstObject : views.lastObject;
+}
+
+static UIView *ApolloDuoCoverIncoming(ApolloDuoSplitState *state) {
+    NSArray *views = state.coverDrag.subviews;
+    if (views.count < 2) return nil;
+    return state.coverDragForward ? views.lastObject : views.firstObject;
+}
+
+// Where each picture sits `shown` points into the drag (0 to the width).
+static void ApolloDuoCoverOffsets(BOOL forward, BOOL parallax, CGFloat width, CGFloat shown,
+                                  CGFloat *leaving, CGFloat *incoming) {
+    CGFloat d = ApolloDuoDragClamp(shown, width);
+    if (forward) {
+        *incoming = width - d;
+        *leaving = parallax ? -0.3 * d : -d;
+    } else {
+        *leaving = d;
+        *incoming = parallax ? -0.3 * (width - d) : d - width;
+    }
+}
+
+// A release is judged on the part of the cover you can see: it runs under
+// the rail strip, which the drag never reaches.
+CGFloat ApolloDuoSplitCoverDragTravel(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    UIView *cover = state.coverDrag, *host = state.host.viewIfLoaded;
+    if (!cover) return 0;
+    CGFloat visibleRight = MIN(CGRectGetMaxX(cover.frame), CGRectGetWidth(host.bounds) - host.safeAreaInsets.right);
+    CGFloat visible = visibleRight - CGRectGetMinX(cover.frame);
+    return visible > 0 ? visible : CGRectGetWidth(cover.bounds);
+}
+
+// `shown` is how far the drag has gone, 0 to the surface's width.
+void ApolloDuoSplitMoveCoverDrag(UINavigationController *navigation, CGFloat shown) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    UIView *leaving = ApolloDuoCoverLeaving(state), *incoming = ApolloDuoCoverIncoming(state);
+    if (!leaving || !incoming) return;
+    CGFloat leavingX = 0, incomingX = 0;
+    ApolloDuoCoverOffsets(state.coverDragForward, state.coverDragParallax, CGRectGetWidth(state.coverDrag.bounds),
+                          shown, &leavingX, &incomingX);
+    leaving.transform = CGAffineTransformMakeTranslation(leavingX, 0);
+    incoming.transform = CGAffineTransformMakeTranslation(incomingX, 0);
+}
+
+void ApolloDuoSplitEndCoverDrag(UINavigationController *navigation, BOOL commit, CGFloat shown, CGFloat velocity) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    UIView *cover = state.coverDrag;
+    if (!cover) return;
+    BOOL forward = state.coverDragForward, parallax = state.coverDragParallax;
+    void (^action)(UIView *) = state.coverDragCommit;
+    UIView *leftPicture = state.coverDragLeftPicture;
+    state.coverDragCommit = nil;
+    state.coverDragLeftPicture = nil;
+    ApolloLog(@"[DuoDrag] cover %@ drag ended commit=%d shown=%.0f velocity=%.0f",
+              forward ? @"forward" : @"Back", commit, shown, velocity);
+    UIView *leaving = ApolloDuoCoverLeaving(state), *incoming = ApolloDuoCoverIncoming(state);
+    if (!leaving || !incoming) {
+        state.coverDrag = nil;
+        [cover removeFromSuperview];
+        return;
+    }
+    CGFloat width = CGRectGetWidth(cover.bounds);
+    CGFloat leavingTo = 0, incomingTo = 0;
+    ApolloDuoCoverOffsets(forward, parallax, width, commit ? width : 0, &leavingTo, &incomingTo);
+    // The picture riding under the finger sets the pace; a parallax partner
+    // covers less ground in the same time.
+    UIView *lead = forward ? incoming : leaving;
+    UIView *partner = forward ? leaving : incoming;
+    CGFloat leadTo = forward ? incomingTo : leavingTo, partnerTo = forward ? leavingTo : incomingTo;
+    CGFloat leadFrom = (lead.layer.presentationLayer ?: lead.layer).transform.m41;
+    CGFloat partnerFrom = (partner.layer.presentationLayer ?: partner.layer).transform.m41;
+    CGFloat partnerScale = parallax ? 0.3 : 1.0;
+    BOOL animated = cover.window != nil;
+    __weak ApolloDuoSplitState *weakState = state;
+    // A transaction completion also runs when a fold or the app leaving
+    // removes the springs early; the slide's own completion runs only for
+    // a finished one, which left coverDrag set and refused every later drag.
+    [CATransaction begin];
+    [CATransaction setCompletionBlock:^{
+        ApolloDuoSplitState *current = weakState;
+        if (current.coverDrag == cover) current.coverDrag = nil;
+        // The commit re-checks that what it changes is still in place (a
+        // fold or rotation mid-drag may have rebuilt the split meanwhile).
+        if (commit && action) action(leftPicture);
+        [cover removeFromSuperview];
+    }];
+    ApolloDuoSlideDrawer(partner, partnerFrom, partnerTo, velocity * partnerScale, animated, nil);
+    ApolloDuoSlideDrawer(lead, leadFrom, leadTo, velocity, animated, nil);
+    [CATransaction commit];
+}
+
+// Leaving a visited profile, and a forward swipe back into it, slide across
+// the whole split. Their destination pictures are kept by the swap.
+static UIView *ApolloDuoSplitProfilePicture(ApolloDuoSplitState *state, BOOL forward) {
+    UIView *picture = forward ? state.profileForwardPicture : state.profileBackPicture;
+    CGSize size = forward ? state.profileForwardPictureSize : state.profileBackPictureSize;
+    return picture && CGSizeEqualToSize(size, state.host.view.bounds.size) ? picture : nil;
+}
+
+static BOOL ApolloDuoSplitBeginProfileDrag(UINavigationController *navigation, BOOL forward) {
+    if (forward ? !ApolloDuoSplitCanForwardToVisitedProfile(navigation)
+                : !ApolloDuoSplitCanReturnFromVisitedProfile(navigation)) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    UIViewController *profile = forward ? state.profileForwardPage : nil;
+    __weak ApolloDuoSplitState *weakState = state;
+    return ApolloDuoSplitBeginCoverDrag(state, state.host.view.bounds, ApolloDuoSplitProfilePicture(state, forward), forward, NO,
+                                        ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        BOOL still = forward ? current.split && !current.changing && ApolloDuoSplitProfileForwardPage(current) == profile
+                             : ApolloDuoSplitStateCanReturnFromProfile(current);
+        if (!still) return;
+        ApolloDuoSplitSwapProfile(current, profile, forward);
+        // The swap's own picture of the side it left would show the cover.
+        if (leftPicture && forward && current.profileBackPicture) current.profileBackPicture = leftPicture;
+        if (leftPicture && !forward && current.profileForwardPicture) current.profileForwardPicture = leftPicture;
+        ApolloLog(@"[DuoSplit] profile %@ completed under the drag", forward ? @"forward" : @"Back");
+    });
+}
+
+#pragma mark - Account detail drags
+
+// Account's detail pages are laid out by the split (ApolloDuoAccountSetPages),
+// so neither the Back onto Overview nor Apollo's forward push can follow the
+// finger natively. Both slide pictures across the detail pane instead: the
+// page below (or the forward page) as it last showed, kept by SetPages.
+static BOOL ApolloDuoAccountDetailReady(ApolloDuoSplitState *state, UINavigationController *navigation) {
+    return state.split && !state.changing && !state.coverDrag && [state.kind isEqualToString:@"account"]
+        && navigation == state.secondary && state.secondary.viewIfLoaded.window;
+}
+
+// The split's own Back of one Account page; it keeps the page it left for a
+// forward swipe, as Apollo's native pop would.
+static void ApolloDuoAccountPop(ApolloDuoSplitState *state, BOOL animated) {
+    NSArray<UIViewController *> *pages = state.secondary.viewControllers;
+    if (pages.count < 2) return;
+    UIViewController *page = pages.lastObject;
+    NSArray *remaining = [pages subarrayWithRange:NSMakeRange(0, pages.count - 1)];
+    ApolloDuoAccountSetPagesAnimated(state, remaining, animated, NO);
+    state.accountForwardPage = page;
+    state.accountForwardStack = state.secondary.viewControllers;
+    ApolloDuoSplitSyncGallerySidebar(state);
+}
+
+static BOOL ApolloDuoAccountBeginBackDrag(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (!ApolloDuoAccountDetailReady(state, navigation)) return NO;
+    NSArray<UIViewController *> *pages = state.secondary.viewControllers;
+    // Pops onto a real page of the pane are Apollo's own interactive Back.
+    if (pages.count < 2 || ApolloDuoSplitPopRevealsContent(navigation)) return NO;
+    CGRect rect = ApolloDuoAccountDetailRect(state);
+    UIView *below = ApolloDuoPagePictureView(pages[pages.count - 2], state.host.view, rect);
+    __weak ApolloDuoSplitState *weakState = state;
+    return ApolloDuoSplitBeginCoverDrag(state, rect, below, NO, YES, ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        if (!current.split || current.changing || ![current.secondary.viewControllers isEqualToArray:pages]) return;
+        ApolloDuoAccountPop(current, NO);
+        ApolloDuoSetPagePicture(pages.lastObject, leftPicture, current.host.view, rect);
+        ApolloLog(@"[DuoSplit] Account Back completed under the drag");
+    });
+}
+
+// The page a forward swipe in Account's detail brings back: the one the
+// split's own Back left while its pages still show, else Apollo's own.
+static UIViewController *ApolloDuoAccountForwardPage(ApolloDuoSplitState *state, BOOL *split) {
+    if (state.accountForwardPage && ![state.secondary.viewControllers isEqualToArray:state.accountForwardStack]) {
+        state.accountForwardPage = nil;
+        state.accountForwardStack = nil;
+    }
+    if (split) *split = state.accountForwardPage != nil;
+    return state.accountForwardPage ?: ApolloDuoSplitForwardPage(state.secondary);
+}
+
+static BOOL ApolloDuoAccountCanForward(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    return ApolloDuoAccountDetailReady(state, navigation) && ApolloDuoAccountForwardPage(state, NULL) != nil;
+}
+
+// Forward onto `page`: an Apollo forward page is consumed with the rest of
+// its forward history, as the split's own pushes do; the split's own keeps
+// Apollo's history behind it.
+static void ApolloDuoAccountForward(ApolloDuoSplitState *state, UIViewController *page, BOOL splitPage, BOOL animated) {
+    NSArray<UIViewController *> *pages = [state.secondary.viewControllers arrayByAddingObject:page];
+    state.accountForwardPage = nil;
+    state.accountForwardStack = nil;
+    ApolloDuoAccountSetPagesAnimated(state, pages, animated, !splitPage);
+    ApolloDuoSplitSyncGallerySidebar(state);
+}
+
+static BOOL ApolloDuoAccountBeginForwardDrag(UINavigationController *navigation) {
+    if (!ApolloDuoAccountCanForward(navigation)) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    BOOL splitPage = NO;
+    UIViewController *page = ApolloDuoAccountForwardPage(state, &splitPage);
+    NSArray<UIViewController *> *pages = state.secondary.viewControllers;
+    CGRect rect = ApolloDuoAccountDetailRect(state);
+    __weak ApolloDuoSplitState *weakState = state;
+    return ApolloDuoSplitBeginCoverDrag(state, rect, ApolloDuoPagePictureView(page, state.host.view, rect), YES, YES,
+                                        ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        if (!current.split || current.changing || ![current.secondary.viewControllers isEqualToArray:pages]) return;
+        ApolloDuoAccountForward(current, page, splitPage, NO);
+        ApolloDuoSetPagePicture(pages.lastObject, leftPicture, current.host.view, rect);
+        ApolloLog(@"[DuoSplit] Account forward completed under the drag");
+    });
+}
+
+// A fold or rotation while a pane's own push or pop is still running (Apollo's
+// interactive Back held under the finger): moving the stacks under it left
+// the pop to settle on a stack that no longer held its pages, a blank Home
+// with the thread gone. End the swipe (the page springs back) and close the
+// split once that transition has settled, as Open waits for one.
+static BOOL ApolloDuoSplitDeferCloseForPaneTransition(ApolloDuoSplitState *state) {
+    if (!state.split || state.changing) return NO;
+    for (UINavigationController *nav in @[state.primary ?: (id)NSNull.null, state.feed ?: (id)NSNull.null,
+                                          state.secondary ?: (id)NSNull.null]) {
+        if (![nav isKindOfClass:UINavigationController.class]) continue;
+        id<UIViewControllerTransitionCoordinator> transition = nav.transitionCoordinator;
+        if (!transition || transition == sDuoSplitSizeCoordinator) continue;
+        if (transition.isInteractive) {
+            NSMutableArray<UIGestureRecognizer *> *recognizers = [NSMutableArray array];
+            if (nav.viewIfLoaded.gestureRecognizers) [recognizers addObjectsFromArray:nav.view.gestureRecognizers];
+            if (nav.navigationBar.gestureRecognizers) [recognizers addObjectsFromArray:nav.navigationBar.gestureRecognizers];
+            for (UIGestureRecognizer *recognizer in recognizers) {
+                if (![recognizer isKindOfClass:UIPanGestureRecognizer.class]) continue;
+                if (recognizer.state != UIGestureRecognizerStateBegan && recognizer.state != UIGestureRecognizerStateChanged) continue;
+                recognizer.enabled = NO;
+                recognizer.enabled = YES;
+            }
+        }
+        if (state.pendingNavigationTransition != transition) {
+            state.pendingNavigationTransition = transition;
+            __weak ApolloDuoSplitState *weakState = state;
+            [transition animateAlongsideTransition:nil
+                                       completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                weakState.pendingNavigationTransition = nil;
+                ApolloDuoSplitScheduleUpdate();
+            }];
+        }
+        ApolloLog(@"[DuoSplit] %@ columns stay until a pane's %@ transition settles",
+                  state.kind, transition.isInteractive ? @"interactive" : @"animated");
+        return YES;
+    }
+    return NO;
+}
+
 static void ApolloDuoSplitUpdate(void) {
     UITabBarController *tabs = (id)ApolloMainTabBarController();
     if (sDuoSplitUpdating || ![tabs isKindOfClass:UITabBarController.class] || !tabs.isViewLoaded) return;
     if (tabs != sDuoSplitKnownTabs && ApolloDuoCurrentMode() == ApolloDuoModePhone
         && !ApolloDuoRailHasVisibleSideBar()) return;
     sDuoSplitUpdating = YES;
-    ApolloDuoSplitObserveHinge(tabs);
+    // Its fold notifications re-run this update.
+    ApolloDuoTrackFold(tabs.view.window);
     BOOL open = ApolloDuoSplitShouldOpen(tabs);
     for (UIViewController *child in tabs.viewControllers) {
         if (![child isKindOfClass:UINavigationController.class]) continue;
@@ -2879,8 +6009,11 @@ static void ApolloDuoSplitUpdate(void) {
         ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, open || child == tabs.selectedViewController);
         if (!state) continue;
         BOOL postsOpen = [state.kind isEqualToString:@"subreddits"] && ApolloDuoSplitIsUnfolded();
-        if (!open && !postsOpen) ApolloDuoSplitClose(state, NO);
-        else {
+        if (!open && !postsOpen) {
+            // Closing only: a pane's push or pop still running keeps its
+            // columns until it settles (ApolloDuoSplitDeferCloseForPaneTransition).
+            if (!ApolloDuoSplitDeferCloseForPaneTransition(state)) ApolloDuoSplitClose(state, NO);
+        } else {
             // Native Swift pushes can bypass the ObjC push hook. On rotation
             // into landscape, a profile may also still be on the portrait feed
             // stack. Normalize either path before installing its dashboard.
@@ -2889,7 +6022,7 @@ static void ApolloDuoSplitUpdate(void) {
                     arrayByAddingObjectsFromArray:state.secondary.viewControllers ?: @[]];
                 for (UIViewController *page in pages) {
                     if (page != state.root && [ApolloDuoSplitKind(page) isEqualToString:@"account"]) {
-                        ApolloDuoSplitClose(state, YES);
+                        if (!ApolloDuoSplitDeferCloseForPaneTransition(state)) ApolloDuoSplitClose(state, YES);
                         break;
                     }
                 }
@@ -2902,13 +6035,16 @@ static void ApolloDuoSplitUpdate(void) {
             if (state.split && state.halfWidthSidebar != halfWidth) {
                 // UIKit animates the same column containers; content and
                 // navigation chrome move with the divider in both directions.
-                [UIView animateWithDuration:0.25 animations:^{
+                // The fold region can publish a beat after the posture
+                // change, so keep both panes scrollable while it moves.
+                [UIView animateWithDuration:0.25 delay:0 options:UIViewAnimationOptionAllowUserInteraction animations:^{
                     ApolloDuoSplitApplySidebarWidth(state, halfWidth);
                     [state.split.view layoutIfNeeded];
-                }];
+                } completion:nil];
             }
             ApolloDuoSplitOpenDefault(state);
             ApolloDuoPostsSyncColumns(state);
+            ApolloDuoSplitSyncGallerySidebar(state);
             ApolloDuoSearchUpdateBackItem(state);
             if ([state.kind isEqualToString:@"account"] && state.split) {
                 BOOL overview = state.secondary.topViewController == state.root;
@@ -2928,6 +6064,23 @@ static void ApolloDuoSplitUpdate(void) {
         if (host.pendingFeedControlsReveal) {
             __weak ApolloDuoSplitHost *weakHost = host;
             dispatch_async(dispatch_get_main_queue(), ^{ [weakHost revealRestoredFeedControls]; });
+        }
+    }
+}
+
+// The Feed Sidebar or Sidebar Style setting changed: each Posts host applies
+// it on its next layout, including one in a tab not on screen.
+void ApolloDuoSplitFeedSidebarChanged(void) {
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    if (![tabs isKindOfClass:UITabBarController.class]) return;
+    for (UIViewController *child in tabs.viewControllers) {
+        if (![child isKindOfClass:UINavigationController.class]) continue;
+        ApolloDuoSplitHost *host = ApolloDuoSplitStateForNavigation((UINavigationController *)child, NO).host;
+        if (!host.subredditList) continue;
+        [host.viewIfLoaded setNeedsLayout];
+        // The drawer leaves out what the sidebar lists, which Show in Sidebar picks.
+        if (host.listOmitsRailRows) {
+            [ApolloDuoSplitFindTable(host.subredditList.viewControllers.firstObject.viewIfLoaded) reloadData];
         }
     }
 }
@@ -2996,7 +6149,10 @@ static BOOL ApolloDuoPostsRouteFeedLink(ApolloDuoSplitState *state, UINavigation
     // Drawer selections arrive through the primary/outer stacks and keep their
     // root-replacing path.
     if ((nav != state.secondary && nav != state.feed) || !state.split || !ApolloDuoPostsUsesSplit(state)
-        || !ApolloClassPostsViewController || ![page isKindOfClass:ApolloClassPostsViewController]) return NO;
+        || !ApolloDuoIsFeedPage(page)) return NO;
+    // Without a thread to cover, Gallery View is an ordinary full-width push.
+    BOOL gallery = [page isKindOfClass:ApolloGalleryViewController.class];
+    if (gallery && state.secondary.viewControllers.count < 2) return NO;
     UIViewController *visibleFeed = state.feed.topViewController;
     NSString *target = ApolloNamedSubredditForPostsController(page);
     NSString *current = ApolloNamedSubredditForPostsController(visibleFeed);
@@ -3004,6 +6160,11 @@ static BOOL ApolloDuoPostsRouteFeedLink(ApolloDuoSplitState *state, UINavigation
         ApolloLog(@"[DuoSplit] feed link to the subreddit already on the left; ignored");
         return YES;
     }
+    ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventFeedOpened, 0.0);
+    // The split as the link leaves it (the feed and its thread), kept on the
+    // feed it leaves: a Back drag from the linked feed, with a thread open
+    // beside it, slides this back in.
+    ApolloDuoRememberPagePicture(visibleFeed, state.host.viewIfLoaded, state.host.viewIfLoaded.bounds);
     NSArray *detail = state.secondary.viewControllers.count > 1
         ? [state.secondary.viewControllers subarrayWithRange:NSMakeRange(1, state.secondary.viewControllers.count - 1)] : @[];
     BOOL animate = animated && !UIAccessibilityIsReduceMotionEnabled();
@@ -3069,7 +6230,7 @@ static BOOL ApolloDuoPostsRouteFeedLink(ApolloDuoSplitState *state, UINavigation
     }
     [state.host setListVisible:NO animated:animate];
     ApolloLog(@"[DuoSplit] feed link %@ opened full width; Back restores %lu thread page(s)",
-              target ?: @"(multireddit/feed)", (unsigned long)detail.count);
+              gallery ? @"(gallery)" : target ?: @"(multireddit/feed)", (unsigned long)detail.count);
     return YES;
 }
 
@@ -3109,16 +6270,16 @@ static void ApolloDuoPostsRestoreFeedLinkDetail(ApolloDuoSplitState *state,
 // Back from a feed a link opened: return to the previous feed with its thread
 // in one animation (the mirror of the forward one) instead of a native pop
 // followed by the thread sliding back in. Returns the popped page, or nil to
-// leave the pop to UIKit (interactive swipes, or a thread is open).
+// leave the pop to UIKit (Apollo's own interactive Back, or a thread is open).
 static UIViewController *ApolloDuoPostsPopFeedLink(ApolloDuoSplitState *state, BOOL animated) {
     NSArray<UIViewController *> *pages = state.feed.viewControllers;
     if (!state.split || state.changing || pages.count < 2 || !ApolloDuoPostsUsesSplit(state)
         || state.secondary.viewControllers.count > 1) return nil;
-    UIGestureRecognizerState swipe = state.feed.interactivePopGestureRecognizer.state;
-    if (swipe == UIGestureRecognizerStateBegan || swipe == UIGestureRecognizerStateChanged) return nil;
+    if (ApolloDuoSplitNativeBackActive(state.feed)) return nil;
     UIViewController *top = pages.lastObject, *previous = pages[pages.count - 2];
     ApolloDuoFeedLinkReturn *ret = objc_getAssociatedObject(previous, &kDuoFeedLinkReturnDetail);
     if (![objc_getAssociatedObject(top, &kDuoFeedLinkPage) boolValue] || !ret.detail.count) return nil;
+    ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventFeedOpened, 0.0);
 
     UIView *surface = state.host.view;
     BOOL animate = animated && surface.window && !UIAccessibilityIsReduceMotionEnabled();
@@ -3165,6 +6326,213 @@ static UIViewController *ApolloDuoPostsPopFeedLink(ApolloDuoSplitState *state, B
     return top;
 }
 
+// Back from a linked feed while a thread from it shows beside it: the split
+// returns to the feed the link left with that feed's own thread. The kept
+// picture of that split (taken when the link opened) slides in under the
+// finger; the real stacks change once the drag completes.
+static BOOL ApolloDuoPostsBeginFeedLinkBackDrag(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    NSArray<UIViewController *> *pages = state.feed.viewControllers;
+    if (!state.split || state.changing || state.coverDrag || navigation != state.feed || pages.count < 2
+        || !state.host.postsShowingDetail || !ApolloDuoPostsUsesSplit(state)) return NO;
+    UIViewController *top = pages.lastObject, *previous = pages[pages.count - 2];
+    ApolloDuoFeedLinkReturn *ret = objc_getAssociatedObject(previous, &kDuoFeedLinkReturnDetail);
+    if (![objc_getAssociatedObject(top, &kDuoFeedLinkPage) boolValue] || !ret.detail.count) return NO;
+    UIView *surface = state.host.view;
+    NSArray<UIViewController *> *thread = state.secondary.viewControllers;
+    __weak ApolloDuoSplitState *weakState = state;
+    return ApolloDuoSplitBeginCoverDrag(state, surface.bounds, ApolloDuoPagePictureView(previous, surface, surface.bounds), NO, NO,
+                                        ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        if (!current.split || current.changing || ![current.feed.viewControllers isEqualToArray:pages]
+            || ![current.secondary.viewControllers isEqualToArray:thread]) return;
+        ApolloDuoFeedLinkReturn *restore = objc_getAssociatedObject(previous, &kDuoFeedLinkReturnDetail);
+        if (!restore.detail.count) return;
+        ApolloDuoPostsReviewClosedThread(current, ApolloDuoClosedThreadEventFeedOpened, 0.0);
+        objc_setAssociatedObject(previous, &kDuoFeedLinkReturnDetail, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // Apollo's own pop (its thread still shows, so the split leaves it to
+        // Apollo): it keeps the linked feed as a forward page, as its Back does.
+        [current.feed popViewControllerAnimated:NO];
+        UIViewController *backstop = current.secondary.viewControllers.firstObject;
+        [current.secondary setViewControllers:[(backstop ? @[backstop] : @[]) arrayByAddingObjectsFromArray:restore.detail]
+                                     animated:NO];
+        ApolloDuoPostsSyncColumns(current);
+        [current.host.view layoutIfNeeded];
+        // The linked feed as it showed, for a forward swipe back to it.
+        ApolloDuoSetPagePicture(top, leftPicture, current.host.view, current.host.view.bounds);
+        ApolloLog(@"[DuoSplit] Back from a feed link completed under the drag; restored %lu thread page(s)",
+                  (unsigned long)restore.detail.count);
+    });
+}
+
+// Settings and Inbox detail pages (Account's are above): a pane whose view
+// runs under the sidebar, with a kept picture of the page below.
+static BOOL ApolloDuoSplitPaneRunsUnderSidebar(ApolloDuoSplitState *state, UINavigationController *nav) {
+    if (!state.split || state.feed || nav != state.secondary || !nav.viewIfLoaded.window) return NO;
+    CGRect pane = ApolloDuoSplitContentFrame(nav, nav.view);
+    return !CGRectIsNull(pane) && CGRectGetMinX(pane) > 0.5;
+}
+
+static BOOL ApolloDuoSplitPaneBackHasPicture(UINavigationController *nav) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, NO);
+    NSArray<UIViewController *> *pages = nav.viewControllers;
+    if (pages.count < 2 || !ApolloDuoSplitPaneRunsUnderSidebar(state, nav) || UIAccessibilityIsReduceMotionEnabled()) return NO;
+    return ApolloDuoPagePictureView(pages[pages.count - 2], state.host.view, ApolloDuoAccountDetailRect(state)) != nil;
+}
+
+static BOOL ApolloDuoSidebarBeginBackDrag(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (state.changing || state.coverDrag || [state.kind isEqualToString:@"account"]
+        || !ApolloDuoSplitPaneBackHasPicture(navigation)) return NO;
+    NSArray<UIViewController *> *pages = navigation.viewControllers;
+    CGRect rect = ApolloDuoAccountDetailRect(state);
+    UIView *below = ApolloDuoPagePictureView(pages[pages.count - 2], state.host.view, rect);
+    __weak ApolloDuoSplitState *weakState = state;
+    __weak UINavigationController *weakNavigation = navigation;
+    return ApolloDuoSplitBeginCoverDrag(state, rect, below, NO, YES, ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        UINavigationController *pane = weakNavigation;
+        if (!current.split || current.changing || pane != current.secondary || ![pane.viewControllers isEqualToArray:pages]) return;
+        // Apollo's own pop (not interactive now): it keeps the page as a
+        // forward page, as its Back always does.
+        [pane popViewControllerAnimated:NO];
+        ApolloDuoSetPagePicture(pages.lastObject, leftPicture, current.host.view, rect);
+        ApolloLog(@"[DuoSplit] %@ Back completed under the drag", current.kind);
+    });
+}
+
+// Forward in a sidebar pane: the page Apollo's Back left. Apollo's own
+// forward pan begins only at the screen's right edge, which the rail covers
+// in the split, and its push would slide the page in under the sidebar, so
+// the split owns this forward as it owns the Back.
+static UIViewController *ApolloDuoSidebarForwardPage(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (state.changing || [state.kind isEqualToString:@"account"] || !ApolloDuoSplitPaneRunsUnderSidebar(state, navigation))
+        return nil;
+    return ApolloDuoSplitForwardPage(navigation);
+}
+
+static void ApolloDuoSidebarForward(UINavigationController *navigation, UIViewController *page, BOOL animated) {
+    // Apollo's push of its own forward page.
+    [navigation pushViewController:page animated:animated];
+    ApolloLog(@"[DuoSplit] sidebar forward to %@", NSStringFromClass(page.class));
+}
+
+static BOOL ApolloDuoSidebarBeginForwardDrag(UINavigationController *navigation) {
+    UIViewController *page = ApolloDuoSidebarForwardPage(navigation);
+    if (!page) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    NSArray<UIViewController *> *pages = navigation.viewControllers;
+    CGRect rect = ApolloDuoAccountDetailRect(state);
+    __weak ApolloDuoSplitState *weakState = state;
+    __weak UINavigationController *weakNavigation = navigation;
+    return ApolloDuoSplitBeginCoverDrag(state, rect, ApolloDuoPagePictureView(page, state.host.view, rect), YES, YES,
+                                        ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        UINavigationController *pane = weakNavigation;
+        if (!current.split || current.changing || pane != current.secondary || ![pane.viewControllers isEqualToArray:pages]
+            || ApolloDuoSplitForwardPage(pane) != page) return;
+        ApolloDuoSidebarForward(pane, page, NO);
+        ApolloDuoSetPagePicture(pages.lastObject, leftPicture, current.host.view, rect);
+        ApolloLog(@"[DuoSplit] %@ forward completed under the drag", current.kind);
+    });
+}
+
+// A full-width feed page about to leave (a Back button, or Apollo's own
+// Back pan as it begins) keeps its picture, for the feed's forward swipe once
+// a thread shows beside the feed it returns to.
+static void ApolloDuoPostsRememberLeavingFeed(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (!state.split || state.changing || navigation != state.feed || state.host.postsShowingDetail
+        || navigation.viewControllers.count < 2) return;
+    ApolloDuoRememberPagePicture(navigation.topViewController, state.host.viewIfLoaded, state.host.viewIfLoaded.bounds);
+}
+
+// Forward in the feed while a thread shows beside it: the feed page Apollo's
+// Back left (a feed link, or any feed popped with the thread open). It opens
+// as a feed link does, full width with Back restoring the thread, and slides
+// in over the whole split under the finger. Apollo's own forward pan stands
+// down here: it would push into the half-width feed.
+static UIViewController *ApolloDuoPostsFeedForwardPage(UINavigationController *navigation) {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (!state.split || state.changing || navigation != state.feed || !state.host.postsShowingDetail
+        || !ApolloDuoPostsUsesSplit(state)) return nil;
+    UIViewController *page = ApolloDuoSplitForwardPage(navigation);
+    if (!ApolloDuoIsFeedPage(page) || [page isKindOfClass:ApolloGalleryViewController.class]) return nil;
+    NSString *target = ApolloNamedSubredditForPostsController(page);
+    NSString *current = ApolloNamedSubredditForPostsController(navigation.topViewController);
+    // The feed link route ignores a link to the feed already shown.
+    if (target.length && current.length && [target caseInsensitiveCompare:current] == NSOrderedSame) return nil;
+    return page;
+}
+
+static void ApolloDuoPostsFeedForward(ApolloDuoSplitState *state, UIViewController *page, BOOL animated) {
+    if (!ApolloDuoPostsRouteFeedLink(state, state.feed, page, animated)) [state.feed pushViewController:page animated:animated];
+    ApolloLog(@"[DuoSplit] feed forward to %@", NSStringFromClass(page.class));
+}
+
+static BOOL ApolloDuoPostsBeginFeedForwardDrag(UINavigationController *navigation) {
+    UIViewController *page = ApolloDuoPostsFeedForwardPage(navigation);
+    if (!page) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    UIView *surface = state.host.view;
+    NSArray<UIViewController *> *pages = navigation.viewControllers;
+    __weak ApolloDuoSplitState *weakState = state;
+    return ApolloDuoSplitBeginCoverDrag(state, surface.bounds, ApolloDuoPagePictureView(page, surface, surface.bounds), YES, NO,
+                                        ^(UIView *leftPicture) {
+        ApolloDuoSplitState *current = weakState;
+        if (!current.split || current.changing || ![current.feed.viewControllers isEqualToArray:pages]
+            || ApolloDuoSplitForwardPage(current.feed) != page) return;
+        ApolloDuoPostsFeedForward(current, page, NO);
+        // The route kept a picture taken under the cover; keep the real one.
+        ApolloDuoSetPagePicture(pages.lastObject, leftPicture, current.host.view, current.host.view.bounds);
+        ApolloLog(@"[DuoSplit] feed forward completed under the drag");
+    });
+}
+
+#pragma mark - Split drag entry points
+
+// The pane drag's Pop route: a Back the split lays out itself, following the
+// finger when there is a picture of where it goes. NO: run it on release.
+BOOL ApolloDuoSplitBeginBackDrag(UINavigationController *navigation) {
+    return ApolloDuoSplitBeginProfileDrag(navigation, NO) || ApolloDuoAccountBeginBackDrag(navigation)
+        || ApolloDuoSidebarBeginBackDrag(navigation) || ApolloDuoPostsBeginFeedLinkBackDrag(navigation);
+}
+
+// Forward swipes the split owns: back into a visited profile, Account's
+// detail pages (whose pushes the split lays out, so Apollo's can't follow),
+// Settings and Inbox detail pages, and the feed beside a thread.
+BOOL ApolloDuoSplitCanForwardInSplit(UINavigationController *navigation) {
+    return ApolloDuoSplitCanForwardToVisitedProfile(navigation) || ApolloDuoAccountCanForward(navigation)
+        || ApolloDuoSidebarForwardPage(navigation) != nil || ApolloDuoPostsFeedForwardPage(navigation) != nil;
+}
+
+BOOL ApolloDuoSplitBeginForwardDrag(UINavigationController *navigation) {
+    return ApolloDuoSplitBeginProfileDrag(navigation, YES) || ApolloDuoAccountBeginForwardDrag(navigation)
+        || ApolloDuoSidebarBeginForwardDrag(navigation) || ApolloDuoPostsBeginFeedForwardDrag(navigation);
+}
+
+// Without a picture to follow, a completed forward swipe navigates at once.
+BOOL ApolloDuoSplitForwardInSplit(UINavigationController *navigation) {
+    if (ApolloDuoSplitForwardToVisitedProfile(navigation)) return YES;
+    UIViewController *sidebarPage = ApolloDuoSidebarForwardPage(navigation);
+    if (sidebarPage) {
+        ApolloDuoSidebarForward(navigation, sidebarPage, YES);
+        return YES;
+    }
+    UIViewController *feedPage = ApolloDuoPostsFeedForwardPage(navigation);
+    if (feedPage) {
+        ApolloDuoPostsFeedForward(ApolloDuoSplitStateForNavigation(navigation, NO), feedPage, YES);
+        return YES;
+    }
+    if (!ApolloDuoAccountCanForward(navigation)) return NO;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    BOOL splitPage = NO;
+    UIViewController *page = ApolloDuoAccountForwardPage(state, &splitPage);
+    ApolloDuoAccountForward(state, page, splitPage, YES);
+    return YES;
+}
+
 // Apollo opens a Reddit link in whichever tab is showing. On Duo Settings is
 // a split, so a subreddit or post opened from Safari there landed in the
 // Settings detail column and stayed. Open it from the Posts tab instead.
@@ -3197,6 +6565,12 @@ static BOOL ApolloDuoSplitRoutePush(UINavigationController *nav, UIViewControlle
         [page isKindOfClass:UISplitViewController.class]) return NO;
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(nav, YES);
     if (ApolloDuoSplitRouteSettingsRedditContent(state, page, animated)) return YES;
+    if (state.feed && !state.changing && state.host.listPinned) {
+        // Any navigation (a list pick, a shortcut, an opened link) ends the
+        // pinned drawer; the paths below place the page in its column.
+        state.host.listPinned = NO;
+        [state.host setListVisible:NO animated:animated && !UIAccessibilityIsReduceMotionEnabled()];
+    }
     if (state.split && !state.changing && [ApolloDuoSplitKind(page) isEqualToString:@"account"]) {
         if (ApolloDuoSplitShouldOpen((id)state.outer.tabBarController)) {
             ApolloDuoSplitNavigateProfile(state, page, YES);
@@ -3229,29 +6603,52 @@ static BOOL ApolloDuoSplitRoutePush(UINavigationController *nav, UIViewControlle
             // has already dismissed by then, so its visibility is not an
             // animation gate; preserve the originating navigation request.
             BOOL animate = animated && !UIAccessibilityIsReduceMotionEnabled();
+            // Beside the rail a pick, there or in the drawer, swaps the feed
+            // in place (a paired thread closes first, bringing the rail back).
+            BOOL railPick = state.host.feedRailSwitchDeadline > CACurrentMediaTime();
+            state.host.feedRailSwitchDeadline = 0;
+            BOOL beside = railPick || state.host.usesFeedRail;
+            if (beside) {
+                animate = NO;
+                ApolloDuoFeedRailRefreshSoon(state.host);
+            }
+            ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventFeedOpened, 0.0);
             [state.secondary setViewControllers:@[state.secondary.viewControllers.firstObject] animated:NO];
             ApolloDuoPostsSyncColumns(state);
             [state.host.view layoutIfNeeded];
             // Let Apollo's navigation controller/delegate perform its normal
             // forward transition. Replacing the root with animation avoids
             // accumulating old subreddit pages in the comments Back stack.
+            NSArray *feedBefore = state.feed.viewControllers;
             [state.feed setViewControllers:@[page] animated:animate];
-            ApolloLog(@"[DuoSplit] subreddit forward transition animated=%d", animate);
+            ApolloDuoSplitForgetForward(state.feed, feedBefore);
+            ApolloLog(@"[DuoSplit] subreddit forward transition animated=%d rail=%d beside=%d", animate, railPick, beside);
             [state.host setListVisible:NO animated:YES];
         } else if (nav == state.feed || nav == state.outer) {
-            if (!ApolloDuoPostsUsesSplit(state)) {
+            if (!ApolloDuoPostsUsesSplit(state) || ApolloDuoIsFeedPage(page)) {
                 // A single page needs no column replacement or custom slide.
                 // Apollo's native animator keeps the outgoing Focused feed
-                // visible underneath the arriving thread (and on Back).
+                // visible underneath the arriving thread (and on Back). A
+                // feed page (Gallery View over an unpaired feed) is pushed
+                // the same way, full width, never into the comments pane.
                 if (nav == state.feed) return NO;
                 [state.feed pushViewController:page animated:animated];
                 return YES;
             }
+            NSArray *threadBefore = state.secondary.viewControllers;
             ApolloDuoPostsSetDetail(state, page, animated);
+            // A thread is a new page for the whole Posts tab, as a native
+            // push onto one stack would be: neither pane keeps a forward page.
+            ApolloDuoSplitForgetForward(state.feed, nil);
+            ApolloDuoSplitForgetForward(state.secondary, threadBefore);
         } else return NO;
         ApolloDuoPostsSyncColumns(state);
         return YES;
     }
+    // A feed pushed mid column change bypasses the routes above; it still
+    // replaces what a closed thread was closed from.
+    if (state.feed && ApolloClassPostsViewController && [page isKindOfClass:ApolloClassPostsViewController])
+        ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventFeedOpened, 0.0);
     NSArray<ApolloDuoPostsGeometry *> *searchGeometry = nil;
     CGRect searchViewport = CGRectZero;
     if ([state.kind isEqualToString:@"search"] && nav == state.outer && !state.split
@@ -3287,6 +6684,9 @@ static BOOL ApolloDuoSplitRoutePush(UINavigationController *nav, UIViewControlle
         // remains Apollo's normal push path.
         if (state.secondary.viewControllers.count > 1) {
             [state.secondary popToRootViewControllerAnimated:animated && !UIAccessibilityIsReduceMotionEnabled()];
+            // Apollo's popToRoot override queues the popped pages as forward
+            // pages. This reselection is not a Back, so drop them.
+            ApolloDuoSplitForgetForward(state.secondary, nil);
         }
         ApolloLog(@"[DuoSplit] current Settings destination reselected; keeping root page");
         return YES;
@@ -3301,7 +6701,9 @@ static BOOL ApolloDuoSplitRoutePush(UINavigationController *nav, UIViewControlle
         // root replacement. Animate its entire live navigation pane, including
         // chrome, rather than a blank page whose content appears afterward.
         // This mirrors the explicit rightward Back across the split boundary.
+        NSArray *before = state.secondary.viewControllers;
         [state.secondary setViewControllers:@[page] animated:NO];
+        ApolloDuoSplitForgetForward(state.secondary, before);
         if (searchSubreddit) {
             ApolloDuoSearchUpdateBackItem(state);
             // The host was just installed as the outer navigation root.
@@ -3445,7 +6847,13 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     %orig(tableView, indexPath);
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(((UIViewController *)self).navigationController, NO);
+    // A picked row is a feed switch, which can reuse the visible feed page.
+    if (state.feed && !((UIViewController *)self).isEditing)
+        ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventFeedOpened, 0.0);
     if (!state.feed || state.changing || ((UIViewController *)self).isEditing) return;
+    // Apollo can fetch before it pushes the picked feed; the pick itself ends
+    // the pinned drawer.
+    state.host.listPinned = NO;
     __weak ApolloDuoSplitHost *host = state.host;
     __weak UITableView *table = tableView;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -3466,16 +6874,56 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
     %orig;
     ApolloDuoInstallBackSwipe((id)self);
 }
+// Every push and Back on the feed, including Apollo's interactive Back, which
+// pops through UINavigationController's own implementation and never reaches
+// the pop hooks below. The transition coordinator exists here, so the feed
+// rail moves with the finger.
+%new
+- (void)navigationController:(UINavigationController *)navigation willShowViewController:(UIViewController *)controller animated:(BOOL)animated {
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (navigation == state.feed) ApolloDuoFeedRailFollowNavigation(state.host);
+}
 - (void)navigationController:(UINavigationController *)navigation didShowViewController:(UIViewController *)controller animated:(BOOL)animated {
     %orig(navigation, controller, animated);
     ApolloDuoInstallBackSwipe(navigation);
-    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    BOOL postsTab = [ApolloDuoSplitKind(navigation.viewControllers.firstObject) isEqualToString:@"subreddits"];
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, postsTab);
+    // A fold restores the bare list while the split is still closing.
+    if (postsTab && navigation == state.outer && (!state.split || state.changing)) {
+        BOOL bareList = controller == state.root && navigation.viewControllers.count == 1;
+        state.foldedListShownAt = bareList ? CACurrentMediaTime() : 0;
+    }
     // Native didShow finalizes the bar after push/pop and column migration.
     // Relayout the host then so it does not keep the outgoing Back reservation.
     if (navigation == state.feed) {
         [state.host.viewIfLoaded setNeedsLayout];
+        // A push, a pop or a new root on the feed (a subreddit switch, a
+        // feed link, Search) leaves a closed thread behind.
+        if (!state.changing) ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventCheck, 0.0);
     }
     ApolloDuoPostsRestoreFeedLinkDetail(state, navigation, controller);
+    if (navigation == state.secondary) ApolloDuoSplitSyncGallerySidebar(state);
+}
+// Apollo's override empties its forward pages; the feed forgets its closed
+// thread with them (a real memory warning, or ApolloForwardSwipeExpiry).
+- (void)didReceiveMemoryWarning {
+    %orig;
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
+    if (self == state.feed) ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventMemoryWarning, 0.0);
+    // The visited profile a Back left is a forward page like Apollo's own.
+    if (self == state.feed || self == state.secondary || self == state.outer) ApolloDuoSplitForgetProfileForward(state);
+    // So is the Account page the split's own Back left. The kept pictures go
+    // too: drags without one navigate on release instead.
+    if (self == state.secondary) {
+        state.accountForwardPage = nil;
+        state.accountForwardStack = nil;
+    }
+    if (self == state.feed || self == state.secondary || self == state.primary) {
+        for (UIViewController *page in ((UINavigationController *)self).viewControllers)
+            objc_setAssociatedObject(page, &kApolloDuoPagePicture, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        state.profileBackPicture = nil;
+        state.profileForwardPicture = nil;
+    }
 }
 - (void)setNavigationBarHidden:(BOOL)hidden animated:(BOOL)animated {
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
@@ -3490,30 +6938,58 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
     UINavigationController *nav = (id)self;
     Ivar leftIvar = class_getInstanceVariable(nav.class, "leftScreenEdgePanGestureRecognizer");
     BOOL back = leftIvar && object_getIvar(self, leftIvar) == gesture;
-    // One owner for backward navigation, including when folded. Apollo's old
-    // edge pan otherwise competes with the pane-aware swipe and can pop twice.
-    if (back && ApolloDuoHasBackSwipe(nav)) return NO;
+    // One owner for each Back, folded included. Apollo's own pan owns a pop
+    // onto a real page of the same pane and follows the finger, as on a
+    // regular iPhone; the pane drag owns the rest (thread close, drawer, the
+    // pops only the split lays out) and stands down for this one.
+    if (back && ApolloDuoHasBackSwipe(nav) && !ApolloDuoPaneBackIsNative(nav)) return NO;
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
     if (!state.split || state.changing) return %orig(gesture);
+    // Apollo's navigation-bar pan drives Back and forward too. A forward the
+    // split owns (Settings, Account, the feed beside a thread) is the pane's
+    // forward swipe; Apollo's push would land under the sidebar or in the
+    // half-width feed.
+    Ivar barIvar = class_getInstanceVariable(nav.class, "navigationBarPanGestureRecognizer");
+    if (barIvar && object_getIvar(self, barIvar) == gesture && [gesture isKindOfClass:UIPanGestureRecognizer.class]
+        && [(UIPanGestureRecognizer *)gesture velocityInView:nil].x < 0 && ApolloDuoSplitCanForwardInSplit(nav)) return NO;
     Ivar rightIvar = class_getInstanceVariable(nav.class, "rightScreenEdgePanGestureRecognizer");
     BOOL forward = rightIvar && object_getIvar(self, rightIvar) == gesture;
     if (!back && !forward) return %orig(gesture);
     // The outer controller now contains a host, not a browsable page. Its
     // recognizers must not compete with the detail controller's native pans.
+    // A feed with a closed thread to bring back leaves forward to the pane's
+    // forward swipe, so one swipe never both reopens the thread and pushes.
     if ((self != state.secondary && !(self == state.feed && !state.host.postsShowingDetail)) || (back && nav.viewControllers.count < 2) ||
-        (forward && !ApolloDuoSplitForwardPage(self))) return NO;
+        (forward && (!ApolloDuoSplitForwardPage(self) || ApolloDuoSplitCanRestoreClosedThread(nav)
+                     || ApolloDuoSplitCanForwardInSplit(nav)))) return NO;
     UIView *view = nav.view;
-    CGRect pane = UIEdgeInsetsInsetRect(view.bounds, view.safeAreaInsets);
+    UIEdgeInsets insets = view.safeAreaInsets;
+    // Forward also starts under a trailing side rail, between its buttons.
+    // A finger there is still over the rail when the pan decides to begin.
+    if (forward) insets.right = 0.0;
+    CGRect pane = UIEdgeInsetsInsetRect(view.bounds, insets);
     CGPoint point = [gesture locationInView:view];
     if (!CGRectContainsPoint(pane, point)) return NO;
     sDuoSplitGesture = (__bridge void *)gesture;
     sDuoSplitGestureView = (__bridge void *)view;
-    sDuoSplitGestureOffset = back ? -view.safeAreaInsets.left : view.safeAreaInsets.right;
+    // Apollo checks its edge band against the visible pane: shift by the
+    // rail's inset, but never past the screen edge for a start under the rail.
+    sDuoSplitGestureOffset = back ? -view.safeAreaInsets.left
+        : MIN(view.safeAreaInsets.right, MAX(0.0, CGRectGetMaxX(view.bounds) - 1.0 - point.x));
     BOOL result = %orig(gesture);
     sDuoSplitGesture = NULL;
     sDuoSplitGestureView = NULL;
     sDuoSplitGestureOffset = 0.0;
     return result;
+}
+- (void)screenEdgePanned:(UIPanGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan && [gesture velocityInView:nil].x > 0) ApolloDuoPostsRememberLeavingFeed(self);
+    ApolloDuoSplitRunNativePan(self, gesture, ^{ %orig(gesture); });
+}
+// Apollo's navigation-bar pan drives the same handler, Back or Forward.
+- (void)navigationBarPanned:(UIPanGestureRecognizer *)gesture {
+    if (gesture.state == UIGestureRecognizerStateBegan && [gesture velocityInView:nil].x > 0) ApolloDuoPostsRememberLeavingFeed(self);
+    ApolloDuoSplitRunNativePan(self, gesture, ^{ %orig(gesture); });
 }
 - (void)pushViewController:(UIViewController *)controller animated:(BOOL)animated {
     // Record the completed navigation request using its synchronous PostsType
@@ -3523,6 +6999,7 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
         ? ApolloNamedSubredditForPostsController(controller) : nil;
     if (ApolloDuoSplitRoutePush(self, controller, animated)) {
         if (visited.length) ApolloSearchRecordVisit(visited);
+        ApolloDuoSplitSyncGallerySidebar(ApolloDuoSplitStateForNavigation(self, NO));
         return;
     }
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
@@ -3532,9 +7009,16 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
     if (state.split && [state.kind isEqualToString:@"account"] && self == state.secondary) {
         [state.secondary setNavigationBarHidden:NO animated:NO];
     }
+    // A sidebar pane's page about to be covered: keep its picture, so a Back
+    // onto it can slide it in under the finger (ApolloDuoSidebarBeginBackDrag).
+    UINavigationController *pane = (id)self;
+    if (!state.changing && pane.topViewController && ApolloDuoSplitPaneRunsUnderSidebar(state, pane))
+        ApolloDuoRememberPagePicture(pane.topViewController, state.host.viewIfLoaded, ApolloDuoAccountDetailRect(state));
     %orig(controller, state.changing ? NO : animated);
     [state.host.viewIfLoaded setNeedsLayout];
+    if (self == state.feed) ApolloDuoFeedRailFollowNavigation(state.host);
     ApolloDuoSplitRememberSettings(self);
+    if (self == state.secondary) ApolloDuoSplitSyncGallerySidebar(state);
 }
 - (void)setViewControllers:(NSArray<UIViewController *> *)controllers animated:(BOOL)animated {
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
@@ -3549,31 +7033,42 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
     }
     %orig(controllers, animated);
     [state.host.viewIfLoaded setNeedsLayout];
+    if (self == state.feed) ApolloDuoFeedRailFollowNavigation(state.host);
 }
 - (UIViewController *)popViewControllerAnimated:(BOOL)animated {
     ApolloDuoSplitRememberSettings(self);
     UINavigationController *detail = ApolloDuoSplitDetailNavigation(self);
     if (detail != self) return [detail popViewControllerAnimated:animated];
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
-    if (state.feed && !state.changing && self == state.secondary && state.secondary.viewControllers.count == 2) {
+    // A pop Apollo's own interactive Back drives is a plain page pop, never
+    // one of the split's own (thread close, Account pages, feed-link Back).
+    BOOL native = ApolloDuoSplitNativeBackActive(self);
+    if (native) ApolloLog(@"[DuoDrag] native Back pop pages=%lu", (unsigned long)((UINavigationController *)self).viewControllers.count);
+    if (!native && state.feed && !state.changing && self == state.secondary && state.secondary.viewControllers.count == 2) {
         UIViewController *page = state.secondary.topViewController;
         ApolloDuoPostsSetDetail(state, nil, animated);
         return page;
     }
-    if (state.split && !state.changing && [state.kind isEqualToString:@"account"]
-        && self == state.secondary && detail.viewControllers.count > 1
-        && detail.interactivePopGestureRecognizer.state != UIGestureRecognizerStateBegan
-        && detail.interactivePopGestureRecognizer.state != UIGestureRecognizerStateChanged) {
+    if (!native && state.split && !state.changing && [state.kind isEqualToString:@"account"]
+        && self == state.secondary && detail.viewControllers.count > 1) {
         UIViewController *page = detail.topViewController;
-        ApolloDuoAccountSetPages(state, [detail.viewControllers subarrayWithRange:NSMakeRange(0, detail.viewControllers.count - 1)]);
+        ApolloDuoAccountPop(state, animated);
         return page;
     }
-    if (state.feed && self == state.feed) {
+    // Apollo's own Back is about to slide this page off: keep its picture so
+    // the split's forward swipe in Account can slide it back in.
+    if (native && state.split && self == state.secondary && [state.kind isEqualToString:@"account"])
+        ApolloDuoRememberPagePicture(((UINavigationController *)self).topViewController, state.host.viewIfLoaded,
+                                     ApolloDuoAccountDetailRect(state));
+    ApolloDuoPostsRememberLeavingFeed(self);
+    if (!native && state.feed && self == state.feed) {
         UIViewController *popped = ApolloDuoPostsPopFeedLink(state, animated);
         if (popped) return popped;
     }
     UIViewController *page = %orig(animated);
     [state.host.viewIfLoaded setNeedsLayout];
+    if (self == state.feed) ApolloDuoFeedRailFollowNavigation(state.host);
+    if (self == state.secondary) ApolloDuoSplitSyncGallerySidebar(state);
     ApolloDuoSplitScheduleUpdate();
     return page;
 }
@@ -3582,6 +7077,9 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
     UINavigationController *detail = ApolloDuoSplitDetailNavigation(self);
     if (detail != self) return [detail popToRootViewControllerAnimated:animated];
     NSArray *pages = %orig(animated);
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(self, NO);
+    if (self == state.feed) ApolloDuoFeedRailFollowNavigation(state.host);
+    if (self == state.secondary) ApolloDuoSplitSyncGallerySidebar(state);
     ApolloDuoSplitScheduleUpdate();
     return pages;
 }
@@ -3593,8 +7091,65 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
 %end
 %end
 
+// The Settings list and the page open beside (or over) it. A fold moves them
+// to a column of another width, or drops the page for the list and brings it
+// back at the next unfold. UIKit re-measures their rows either way, which left
+// the page a row or two away from where it was read. The feed's fold anchor
+// (ApolloDuoRail) keeps the same row at the top instead; it stays on a dropped
+// page's table until that page is shown again.
+static NSArray<UITableView *> *ApolloDuoSettingsFoldTables(UITabBarController *tabs) {
+    UINavigationController *navigation = (id)tabs.selectedViewController;
+    if (![navigation isKindOfClass:UINavigationController.class]) return @[];
+    ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(navigation, NO);
+    if (![state.kind isEqualToString:@"settings"]) return @[];
+    NSMutableArray<UITableView *> *tables = [NSMutableArray array];
+    UIViewController *top = ApolloDuoSplitDetailNavigation(navigation).topViewController;
+    for (UIViewController *page in [NSArray arrayWithObjects:state.root ?: top, top, nil]) {
+        UITableView *table = page.isViewLoaded ? ApolloDuoSplitFindTable(page.view) : nil;
+        if (table && ![tables containsObject:table]) [tables addObject:table];
+    }
+    return tables;
+}
+
+static void ApolloDuoSettingsRestoreFoldAnchors(UITabBarController *tabs, BOOL finalPass) {
+    for (UITableView *table in ApolloDuoSettingsFoldTables(tabs)) ApolloDuoRailRestoreFoldAnchor(table, finalPass);
+}
+
+// A fold while another tab is up re-hosts the Settings pages unseen, so the
+// passes above never reach them: leaving the tab takes the anchors, coming back
+// to it puts the rows back (nothing moves if no fold came in between).
+static void ApolloDuoSettingsTabWillChange(UITabBarController *tabs, UIViewController *next) {
+    if (!ApolloDeviceIsDuo() || next == tabs.selectedViewController) return;
+    for (UITableView *table in ApolloDuoSettingsFoldTables(tabs)) ApolloDuoRailCaptureFoldAnchor(table, NO);
+}
+
+static void ApolloDuoSettingsTabDidChange(UITabBarController *tabs, UIViewController *previous) {
+    if (!ApolloDeviceIsDuo() || previous == tabs.selectedViewController
+        || !ApolloDuoSettingsFoldTables(tabs).count) return;
+    ApolloDuoSettingsRestoreFoldAnchors(tabs, NO);
+    __weak UITabBarController *weakTabs = tabs;
+    dispatch_async(dispatch_get_main_queue(), ^{ ApolloDuoSettingsRestoreFoldAnchors(weakTabs, NO); });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // A fold in flight by now kept the anchors: its own last pass ends them.
+        if (!sDuoSplitSizeCoordinator) ApolloDuoSettingsRestoreFoldAnchors(weakTabs, YES);
+    });
+}
+
+// An unfold's first step can be a safe-area change, a layout pass ahead of the
+// size change below (it is in the Duo simulator). UITableView drops its
+// measured row heights on it, so by viewWillTransitionToSize: the rows have
+// already moved under the same contentOffset. The hinge reports first: the
+// Settings anchors are taken when it changes state (ApolloDuoRail).
+static void ApolloDuoSettingsHingeChanged(void) {
+    UITabBarController *tabs = (id)ApolloMainTabBarController();
+    if (![tabs isKindOfClass:UITabBarController.class]) return;
+    for (UITableView *table in ApolloDuoSettingsFoldTables(tabs)) ApolloDuoRailCaptureFoldAnchor(table, YES);
+}
+
 %hook UITabBarController
 - (void)viewWillTransitionToSize:(CGSize)size withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    // Fold, rotation or hinge: no drag survives a resize.
+    if (ApolloDeviceIsDuo()) ApolloDuoCancelPaneDrags();
     if (self != (id)ApolloMainTabBarController() ||
         (self != sDuoSplitKnownTabs && !ApolloDuoRailHasVisibleSideBar() && ApolloDuoCurrentMode() == ApolloDuoModePhone)) {
         %orig(size, coordinator);
@@ -3630,7 +7185,13 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
     sDuoSplitResizingTabs = self;
     sDuoSplitTargetSize = size;
     sDuoSplitSizeCoordinator = coordinator;
+    if (sDuoSplitInputHold && fabs(size.width - sDuoSplitInputHeldSize.width) >= 0.5) sDuoSplitInputHeldSize = size;
+    if (sDuoSplitInputHold && !CGSizeEqualToSize(size, sDuoSplitInputHeldSize)) {
+        ApolloLog(@"[DuoSplit] %.0fx%.0f while editing: keeping the %.0fx%.0f layout",
+                  size.width, size.height, sDuoSplitInputHeldSize.width, sDuoSplitInputHeldSize.height);
+    }
     ApolloLog(@"[DuoSplit] preparing all tabs for %.0fx%.0f", size.width, size.height);
+    for (UITableView *table in ApolloDuoSettingsFoldTables(self)) ApolloDuoRailCaptureFoldAnchor(table, NO);
     [UIView performWithoutAnimation:^{ ApolloDuoSplitUpdate(); }];
     %orig(size, coordinator);
     [coordinator animateAlongsideTransition:^(id<UIViewControllerTransitionCoordinatorContext> context) {
@@ -3655,9 +7216,17 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
             }
         }
         restoreSectionPosition();
+        ApolloDuoSettingsRestoreFoldAnchors(self, NO);
     } completion:^(id<UIViewControllerTransitionCoordinatorContext> context) {
         if (sDuoSplitSizeCoordinator != coordinator) return;
         restoreSectionPosition();
+        ApolloDuoSettingsRestoreFoldAnchors(self, NO);
+        // A restored page can settle its row heights a beat after the columns.
+        // A fold that started in the meantime kept these anchors for itself.
+        __weak UITabBarController *weakTabs = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (!sDuoSplitSizeCoordinator) ApolloDuoSettingsRestoreFoldAnchors(weakTabs, YES);
+        });
         sDuoSplitResizingTabs = nil;
         sDuoSplitSizeCoordinator = nil;
         ApolloDuoSplitRepairSafeAreas(self);
@@ -3671,15 +7240,29 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
 }
 - (void)setSelectedViewController:(UIViewController *)controller {
     BOOL mainTabs = self == (id)ApolloMainTabBarController();
-    if (mainTabs) ApolloDuoSplitUpdate();
+    UIViewController *previous = self.selectedViewController;
+    if (mainTabs) {
+        ApolloDuoSettingsTabWillChange(self, controller);
+        ApolloDuoSplitUpdate();
+    }
     %orig(controller);
-    if (mainTabs) ApolloDuoSplitScheduleUpdate();
+    if (mainTabs) {
+        ApolloDuoSettingsTabDidChange(self, previous);
+        ApolloDuoSplitScheduleUpdate();
+    }
 }
 - (void)setSelectedIndex:(NSUInteger)index {
     BOOL mainTabs = self == (id)ApolloMainTabBarController();
-    if (mainTabs) ApolloDuoSplitUpdate();
+    UIViewController *previous = self.selectedViewController;
+    if (mainTabs) {
+        ApolloDuoSettingsTabWillChange(self, index < self.viewControllers.count ? self.viewControllers[index] : nil);
+        ApolloDuoSplitUpdate();
+    }
     %orig(index);
-    if (mainTabs) ApolloDuoSplitScheduleUpdate();
+    if (mainTabs) {
+        ApolloDuoSettingsTabDidChange(self, previous);
+        ApolloDuoSplitScheduleUpdate();
+    }
 }
 %end
 
@@ -3690,6 +7273,15 @@ static void ApolloDuoInstallListReselectionGuard(Class listClass) {
         point.x += sDuoSplitGestureOffset;
     }
     return point;
+}
+- (CGPoint)translationInView:(UIView *)view {
+    CGPoint translation = %orig(view);
+    if ((__bridge void *)self == sDuoSplitReleaseGesture
+        && (!sDuoSplitReleaseView || (__bridge void *)view == sDuoSplitReleaseView)) {
+        if (sDuoSplitReleaseAlongY) translation.y *= sDuoSplitReleaseScale;
+        else translation.x *= sDuoSplitReleaseScale;
+    }
+    return translation;
 }
 %end
 
@@ -3796,23 +7388,48 @@ static CGFloat ApolloDuoEmptyStateCenterX(UILabel *label, CGFloat nativeX) {
 %end
 %end
 
+// Apollo's segment strips (Friends, Traffic Stats) are a UIToolbar holding a
+// UISegmentedControl, both framed against the whole view width. Fit them to
+// pane's width, keeping Apollo's vertical placement and its equal segment
+// inset on each side.
+static void ApolloDuoFitSegmentStrip(UIView *toolbar, UIView *segments, CGRect pane) {
+    if (toolbar) {
+        CGRect frame = toolbar.frame;
+        frame.origin.x = CGRectGetMinX(pane);
+        frame.size.width = CGRectGetWidth(pane);
+        if (!CGRectEqualToRect(toolbar.frame, frame)) toolbar.frame = frame;
+    }
+    if (segments) {
+        CGRect frame = segments.frame;
+        frame.size.width = MAX(0, CGRectGetWidth(pane) - 2 * CGRectGetMinX(frame));
+        if (!CGRectEqualToRect(segments.frame, frame)) segments.frame = frame;
+    }
+}
+
 // Friends uses manually positioned tables and a toolbar, rather than a native
-// table-controller header. Its original layout assumes the whole window width.
+// table-controller header. Its original layout assumes the whole window width,
+// which the split's detail column and the folded cover's rail both cut into.
 %hook _TtC6Apollo21FriendsViewController
 - (void)viewDidLayoutSubviews {
     %orig;
     UIViewController *controller = (id)self;
     ApolloDuoSplitState *state = ApolloDuoSplitStateForNavigation(controller.navigationController, NO);
-    if (!state.split || controller.navigationController != state.secondary) return;
+    BOOL column = state.split && controller.navigationController == state.secondary;
+    if (!column && !ApolloDuoUsesCoverContentInsets()) return;
     UIView *view = controller.view;
     CGRect pane = UIEdgeInsetsInsetRect(view.bounds, view.safeAreaInsets);
     if (pane.size.width <= 0 || pane.size.height <= 44) return;
     Ivar toolbarIvar = class_getInstanceVariable([controller class], "segmentedControlToolbar");
     UIToolbar *toolbar = toolbarIvar ? object_getIvar(self, toolbarIvar) : nil;
-    CGRect toolbarFrame = CGRectMake(pane.origin.x, pane.origin.y, pane.size.width, 44);
-    if (toolbar && !CGRectEqualToRect(toolbar.frame, toolbarFrame)) toolbar.frame = toolbarFrame;
     Ivar segmentIvar = class_getInstanceVariable([controller class], "typeSegmentedControl");
     UISegmentedControl *segments = segmentIvar ? object_getIvar(self, segmentIvar) : nil;
+    if (!column) {
+        // Folded cover: the safe area stops short of the trailing rail.
+        ApolloDuoFitSegmentStrip(toolbar, segments, pane);
+        return;
+    }
+    CGRect toolbarFrame = CGRectMake(pane.origin.x, pane.origin.y, pane.size.width, 44);
+    if (toolbar && !CGRectEqualToRect(toolbar.frame, toolbarFrame)) toolbar.frame = toolbarFrame;
     if (segments) {
         CGRect frame = segments.frame;
         frame.size.width = MAX(0, pane.size.width - 32);
@@ -3847,22 +7464,178 @@ static CGFloat ApolloDuoEmptyStateCenterX(UILabel *label, CGFloat nativeX) {
 
 %end
 
+// Traffic Stats frames everything against the whole view width on every
+// layout: square charts at x 0 with titles centered above them, in two chart
+// scroll views, plus the Subs chart, the tables web view and the spinner. The
+// Duo's rail (and a split's leading column) cover part of that width.
+static BOOL ApolloDuoTrafficSpansWidth(UIView *view, CGFloat width) {
+    return fabs(CGRectGetMinX(view.frame)) < 0.5 && fabs(CGRectGetWidth(view.frame) - width) < 0.5;
+}
+
+static void ApolloDuoFitTrafficChildren(UIView *container, CGFloat fullWidth, CGFloat minX, CGFloat width) {
+    for (UIView *child in container.subviews) {
+        if ([child isKindOfClass:UILabel.class]) {
+            // Chart titles: recenter only what Apollo centered on the full width.
+            CGPoint center = child.center;
+            if (fabs(center.x - fullWidth / 2.0) >= 1.0) continue;
+            center.x = minX + width / 2.0;
+            child.center = center;
+        } else if (ApolloDuoTrafficSpansWidth(child, fullWidth)) {
+            // Charts keep Apollo's height so nothing below them moves.
+            CGRect frame = child.frame;
+            frame.origin.x = minX;
+            frame.size.width = width;
+            child.frame = frame;
+        }
+    }
+}
+
+%hook _TtC6Apollo30SubredditTrafficViewController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    UIView *view = ((UIViewController *)self).view;
+    CGFloat fullWidth = CGRectGetWidth(view.bounds);
+    CGRect pane = UIEdgeInsetsInsetRect(view.bounds, view.safeAreaInsets);
+    if (CGRectGetWidth(pane) <= 0 || CGRectGetWidth(pane) >= fullWidth - 0.5) return;
+    ApolloDuoFitTrafficChildren(view, fullWidth, CGRectGetMinX(pane), CGRectGetWidth(pane));
+    ApolloDuoFitSegmentStrip(ApolloObjectIvar(self, "segmentedControlToolbar"),
+                             ApolloObjectIvar(self, "trafficTypeSegmentedControl"), pane);
+    for (UIView *child in view.subviews) {
+        if (![child isKindOfClass:UIScrollView.class]) continue;
+        UIScrollView *charts = (UIScrollView *)child;
+        CGFloat width = CGRectGetWidth(charts.bounds);
+        ApolloDuoFitTrafficChildren(charts, fullWidth, 0, width);
+        // A full-width content size would let the narrower page scroll sideways.
+        CGSize size = charts.contentSize;
+        if (fabs(size.width - fullWidth) < 0.5) {
+            size.width = width;
+            charts.contentSize = size;
+        }
+    }
+}
+%end
+
 @interface ApolloDuoCommentsPage : UIViewController @end
+@interface ApolloDuoFeedPage : UIViewController @end
 %group ApolloDuoCommentsLayoutHooks
 %hook ApolloDuoCommentsPage
 - (void)viewWillAppear:(BOOL)animated {
     %orig(animated);
-    ApolloDuoCommentsUpdateLayoutControl((UIViewController *)self);
+    ApolloDuoPageUpdateLayoutControl((UIViewController *)self);
 }
 - (void)viewDidLayoutSubviews {
     %orig;
-    ApolloDuoCommentsScheduleLayoutControl((UIViewController *)self);
+    ApolloDuoPageScheduleLayoutControl((UIViewController *)self);
 }
 - (void)viewWillDisappear:(BOOL)animated {
-    if (objc_getAssociatedObject(self, &kApolloDuoCommentsLayoutKey)
+    if (objc_getAssociatedObject(self, &kApolloDuoPageLayoutKey)
         || ApolloDuoSplitStateForNavigation(((UIViewController *)self).navigationController, NO).feed)
         ApolloDuoPostsStopGeometry(((UIViewController *)self).viewIfLoaded);
     %orig(animated);
+}
+%end
+%end
+
+%group ApolloDuoFeedLayoutHooks
+%hook ApolloDuoFeedPage
+- (void)viewWillAppear:(BOOL)animated {
+    %orig(animated);
+    ApolloDuoPageUpdateLayoutControl((UIViewController *)self);
+}
+- (void)viewDidLayoutSubviews {
+    %orig;
+    ApolloDuoPageScheduleLayoutControl((UIViewController *)self);
+}
+- (void)viewWillDisappear:(BOOL)animated {
+    // Posts-tab feeds keep the host's geometry handling; only a standalone
+    // feed stops its own layout animation here.
+    if (objc_getAssociatedObject(self, &kApolloDuoPageLayoutKey))
+        ApolloDuoPostsStopGeometry(((UIViewController *)self).viewIfLoaded);
+    %orig(animated);
+}
+%end
+%end
+
+// A YouTube video loads in YouTubeLoadingView (thumbnail, spinner, Cancel),
+// not in the media viewer: Apollo adds it to the window, pins its four edges
+// to the opener's navigation view and slides it up by that view's height.
+// Playback then moves to WebKit's fullscreen player over the whole window. In
+// the split the opener's navigation view is a column, so loading showed in
+// that column and jumped to full screen once the video played. Re-pin those
+// edges to the whole split before the first layout; the slide, Cancel and
+// playback stay Apollo's own.
+static void ApolloDuoSplitCoverYouTubeLoading(UIView *loading) {
+    UIView *column = nil;
+    NSMutableArray<NSLayoutConstraint *> *edges = [NSMutableArray array];
+    for (NSLayoutConstraint *constraint in loading.superview.constraints) {
+        if (constraint.firstItem != loading || ![constraint.secondItem isKindOfClass:UIView.class]) continue;
+        if (column && constraint.secondItem != column) return;
+        column = constraint.secondItem;
+        [edges addObject:constraint];
+    }
+    UINavigationController *nav = (id)column.nextResponder;
+    if (edges.count != 4 || ![nav isKindOfClass:UINavigationController.class]) return;
+    UIView *surface = ApolloDuoSplitMediaSurface(ApolloDuoSplitStateForNavigation(nav, NO), nav);
+    if (!surface || surface == column || surface.window != loading.window) return;
+    [NSLayoutConstraint deactivateConstraints:edges];
+    [NSLayoutConstraint activateConstraints:@[
+        [loading.topAnchor constraintEqualToAnchor:surface.topAnchor],
+        [loading.leadingAnchor constraintEqualToAnchor:surface.leadingAnchor],
+        [loading.trailingAnchor constraintEqualToAnchor:surface.trailingAnchor],
+        [loading.bottomAnchor constraintEqualToAnchor:surface.bottomAnchor],
+    ]];
+    ApolloLog(@"[DuoSplit] YouTube loading covers the split, not its %.0fpt column",
+              CGRectGetWidth(column.bounds));
+}
+
+@interface ApolloDuoYouTubeLoading : UIView @end
+%group ApolloDuoYouTubeLoadingHooks
+%hook ApolloDuoYouTubeLoading
+- (void)didMoveToWindow {
+    %orig;
+    // Apollo activates the column edges right after adding the view. The
+    // constraint pass that precedes the first layout re-pins them.
+    if (((UIView *)self).window) [(UIView *)self setNeedsUpdateConstraints];
+}
+- (void)updateConstraints {
+    ApolloDuoSplitCoverYouTubeLoading((UIView *)self);
+    %orig;
+}
+%end
+%end
+
+// Apollo's SlideGestureBuilder (comment and post swipe actions) creates its
+// colored gestureDisplayView with the sliding cell view's superview FRAME and
+// inserts it into that same superview, then lays out gestureDisplayIcon from
+// the sliding view's frame. That only works while the cell's content view sits
+// at x = 0. In the split the comments table spans the whole window and its
+// cells place their content view at the pane's offset (e.g. 476pt into a 951pt
+// cell), so the color and icon were drawn that far to the right, outside the
+// cell: swipes still fired with no visual prompt. Give the display view the
+// sliding view's frame, which is where Apollo meant it to be.
+static void ApolloDuoSlideFitDisplay(id builder) {
+    UIView *display = ApolloObjectIvar(builder, "gestureDisplayView");
+    if (![display isKindOfClass:UIView.class]) return;
+    // Apollo inserts the display view directly below the sliding view.
+    NSArray<UIView *> *siblings = display.superview.subviews;
+    NSUInteger index = [siblings indexOfObjectIdenticalTo:display];
+    if (index == NSNotFound || index + 1 >= siblings.count) return;
+    UIView *sliding = siblings[index + 1];
+    // The sliding view moves horizontally; its resting frame starts at 0 and
+    // shares the display's height.
+    CGRect rest = CGRectMake(0.0, CGRectGetMinY(sliding.frame), CGRectGetWidth(sliding.bounds), CGRectGetHeight(sliding.bounds));
+    if (CGRectEqualToRect(display.frame, rest)) return;
+    ApolloLog(@"[DuoSplit] Swipe reveal moved from %@ to the cell's %@",
+              NSStringFromCGRect(display.frame), NSStringFromCGRect(rest));
+    display.frame = rest;
+}
+
+@interface ApolloDuoSlideGestureBuilder : NSObject @end
+%group ApolloDuoSlideGestureHooks
+%hook ApolloDuoSlideGestureBuilder
+- (void)slidingViewPannedWithGestureRecognizer:(UIPanGestureRecognizer *)gesture {
+    %orig(gesture);
+    if (gesture.state == UIGestureRecognizerStateBegan) ApolloDuoSlideFitDisplay(self);
 }
 %end
 %end
@@ -3874,10 +7647,98 @@ static CGFloat ApolloDuoEmptyStateCenterX(UILabel *label, CGFloat nativeX) {
     }
     Class comments = NSClassFromString(@"Apollo.CommentsViewController");
     if (comments) %init(ApolloDuoCommentsLayoutHooks, ApolloDuoCommentsPage = comments);
+    Class feed = NSClassFromString(@"Apollo.PostsViewController");
+    if (feed) %init(ApolloDuoFeedLayoutHooks, ApolloDuoFeedPage = feed);
     [NSNotificationCenter.defaultCenter addObserverForName:@"ApolloDuoFeedLayoutDidChange"
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
             ApolloDuoRefreshLayoutControls();
         }];
+    [NSNotificationCenter.defaultCenter addObserverForName:ApolloDuoFoldDidChangeNotification
+        object:nil queue:NSOperationQueue.mainQueue usingBlock:^(__unused NSNotification *note) {
+            ApolloDuoSplitScheduleUpdate();
+        }];
+    // Delivered in place (no queue): the anchors have to be read before the
+    // hinge update returns and the display change starts.
+    [NSNotificationCenter.defaultCenter addObserverForName:ApolloDuoHingeStatusDidChangeNotification
+        object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            ApolloDuoSettingsHingeChanged();
+        }];
+    // Editing, or a keyboard with a frame (web inputs post no editing
+    // notices), starts a hold; iOS sends a zero-height keyboard notice on
+    // return to the foreground, which holds nothing. The hold ends once
+    // editing has ended and the keyboard has hidden.
+    for (NSNotificationName name in @[UITextFieldTextDidBeginEditingNotification, UITextViewTextDidBeginEditingNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name
+            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+                sDuoSplitEditing = YES;
+                ApolloDuoSplitHoldForInput(@"editing began");
+            }];
+    }
+    for (NSNotificationName name in @[UITextFieldTextDidEndEditingNotification, UITextViewTextDidEndEditingNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name
+            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+                sDuoSplitEditing = NO;
+                if (!sDuoSplitKeyboardShown) {
+                    ApolloDuoSplitReleaseInputHold();
+                    return;
+                }
+                // The fallback covers a hide notice that never comes.
+                NSUInteger generation = ++sDuoSplitInputReleaseGeneration;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (generation == sDuoSplitInputReleaseGeneration && !sDuoSplitEditing) ApolloDuoSplitReleaseInputHold();
+                });
+            }];
+    }
+    [NSNotificationCenter.defaultCenter addObserverForName:UIKeyboardWillShowNotification
+        object:nil queue:nil usingBlock:^(NSNotification *note) {
+            CGRect end = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+            if (![note.userInfo[UIKeyboardIsLocalUserInfoKey] boolValue] || CGRectIsEmpty(end)) return;
+            sDuoSplitKeyboardShown = YES;
+            ApolloDuoSplitHoldForInput(@"keyboard showing");
+        }];
+    for (NSNotificationName name in @[UIKeyboardDidHideNotification, UIApplicationDidEnterBackgroundNotification]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name
+            object:nil queue:nil usingBlock:^(NSNotification *note) {
+                if ([note.name isEqualToString:UIKeyboardDidHideNotification]
+                    && ![note.userInfo[UIKeyboardIsLocalUserInfoKey] boolValue]) return;
+                sDuoSplitKeyboardShown = NO;
+                sDuoSplitInputReleaseGeneration++;
+                if (!sDuoSplitEditing) ApolloDuoSplitReleaseInputHold();
+            }];
+    }
+    // A closed thread outlives only a short trip to the background.
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidEnterBackgroundNotification
+        object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            sDuoPostsBackgroundedAt = CFAbsoluteTimeGetCurrent();
+        }];
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillEnterForegroundNotification
+        object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+            NSTimeInterval away = sDuoPostsBackgroundedAt > 0 ? CFAbsoluteTimeGetCurrent() - sDuoPostsBackgroundedAt : 0.0;
+            sDuoPostsBackgroundedAt = 0;
+            ApolloDuoSplitState *state = sDuoPostsClosedThreadState;
+            if (state) ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventForeground, away);
+        }];
+    // The feed page reloads in place for another account, so its identity
+    // alone would let the first account's thread come back (Apollo posts these
+    // once its selection is coherent; see ApolloTagFilters.xm).
+    for (NSNotificationName name in @[@"com.christianselig.RedditCurrentAccountChanged",
+                                      @"com.christianselig.RedditAccountChanged"]) {
+        [NSNotificationCenter.defaultCenter addObserverForName:name
+            object:nil queue:nil usingBlock:^(__unused NSNotification *note) {
+                ApolloDuoSplitState *state = sDuoPostsClosedThreadState;
+                if (state) ApolloDuoPostsReviewClosedThread(state, ApolloDuoClosedThreadEventAccountChanged, 0.0);
+                // Account's profile reloads in place for the other account, so
+                // the page its Back left would otherwise come back under it.
+                UITabBarController *tabs = (id)ApolloMainTabBarController();
+                if (![tabs isKindOfClass:UITabBarController.class]) return;
+                for (UIViewController *child in tabs.viewControllers) {
+                    if (![child isKindOfClass:UINavigationController.class]) continue;
+                    ApolloDuoSplitState *tab = ApolloDuoSplitStateForNavigation((id)child, NO);
+                    tab.accountForwardPage = nil;
+                    tab.accountForwardStack = nil;
+                }
+            }];
+    }
     Class subredditList = NSClassFromString(@"Apollo.RedditListViewController");
     if (subredditList) {
         %init(ApolloDuoSubredditListHooks, ApolloDuoSubredditList = subredditList);
@@ -3890,5 +7751,9 @@ static CGFloat ApolloDuoEmptyStateCenterX(UILabel *label, CGFloat nativeX) {
     Class emptyLabel = NSClassFromString(@"Apollo.EmptyStateLabel");
     if (emptyLabel) %init(ApolloDuoEmptyStateHooks, ApolloDuoEmptyStateLabel = emptyLabel,
                          ApolloDuoEmptyStateTable = NSClassFromString(@"ASTableView"));
+    Class youTubeLoading = NSClassFromString(@"Apollo.YouTubeLoadingView");
+    if (youTubeLoading) %init(ApolloDuoYouTubeLoadingHooks, ApolloDuoYouTubeLoading = youTubeLoading);
+    Class slideGesture = NSClassFromString(@"Apollo.SlideGestureBuilder");
+    if (slideGesture) %init(ApolloDuoSlideGestureHooks, ApolloDuoSlideGestureBuilder = slideGesture);
     %init;
 }

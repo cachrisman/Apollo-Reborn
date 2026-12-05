@@ -72,8 +72,11 @@ id ApolloWebJSONFixupModeratorsResponseObject(NSURLResponse *response, id respon
 // error is already present (native completions inspect the object first).
 // A listing that comes back with no object and no error, or with an HTTP status
 // of 400 or more and no error, also becomes nil + an error: RedditKit reports
-// neither, and a feed would take it as its last page (#1420). Valid dictionary
-// responses, existing errors, writes and array-rooted endpoints pass through.
+// neither, and a feed would take it as its last page (#1420). A post-and-comments
+// read (/comments/<id>) whose result isn't an array also becomes nil + an error:
+// RedditKit indexes a dictionary there as the array and crashes (#1531).
+// Valid dictionary responses, existing errors, writes and other array-rooted
+// endpoints pass through.
 id ApolloWebJSONGuardListingTaskResponse(NSString *method, NSString *path,
                                         NSHTTPURLResponse *response, id responseObject,
                                         NSError **error);
@@ -119,9 +122,11 @@ NSArray *ApolloWebJSONRescueFlairList(NSHTTPURLResponse *response);
 // web-session account's, not Apollo's own OAuth credential.
 BOOL ApolloWebJSONRequestIsInternal(NSURL *url);
 
-// A token_v2-derived OAuth bearer for `username` (or the active web-session
-// account when nil/empty), minting a fresh token when the stored one is stale
-// (see ApolloWebJSONRescueFlairList above for why token_v2 works there).
+// The website client's OAuth bearer for `username` (or the active web-session
+// account when nil/empty): the session's token_v2 while it's fresh and not
+// refused, else one minted for the same client (ApolloRedditTokenClientWeb),
+// which oauth.reddit.com takes where it answers the Android app client's with
+// its block page.
 // Returns nil when the account has no stored web session — i.e. for API-key
 // accounts, which authenticate with Apollo's own bearer instead. Synchronous,
 // bounded by short timeouts — background queues only. Callers must mark their
@@ -129,10 +134,11 @@ BOOL ApolloWebJSONRequestIsInternal(NSURL *url);
 NSString *ApolloWebJSONKeylessOAuthBearer(NSString *username);
 
 // Fetch-outcome feedback for ApolloWebJSONKeylessOAuthBearer callers: report a
-// 401/403 so a minted bearer proven dead (an anonymous token from a signed-out
-// session) is dropped and its account backs off instead of re-minting a doomed
-// token every attempt. No-op for a token_v2 bearer. Pass the SAME username you
-// gave ApolloWebJSONKeylessOAuthBearer (the mint cache keys on it).
+// bearer Reddit refused (a 401, or its 403 block page; a 403 with a JSON body
+// is an answer about the thing asked for, not about the bearer). A minted one
+// is dropped, so the next call mints another; a token_v2 is no longer offered.
+// No-op for a bearer that's already been replaced. nil/empty `username` means
+// the active account.
 void ApolloWebJSONInvalidateOAuthBearerForAccount(NSString *username, NSString *bearer);
 
 // YES for the moderator endpoints Reddit serves to OAuth bearers only (a
@@ -149,9 +155,20 @@ BOOL ApolloWebJSONPathNeedsWebBearer(NSString *path);
 NSString *ApolloWebJSONWebSessionUsernameForBearer(NSString *bearer);
 
 // The account's web bearer if one is on hand without a network round trip
-// (fresh token_v2, or a minted one still cached), else nil — also nil for a
-// minute after oauth.reddit.com refused it with a 401.
+// (fresh token_v2, or one minted for the same website client and still
+// cached: what ApolloWebJSONKeylessOAuthBearer returns, without its mint), else
+// nil — also nil for a minute after oauth.reddit.com refused it with a 401.
 NSString *ApolloWebJSONReadyWebBearer(NSString *username);
+
+// The bearer for routes with bearer auth (ApolloWebJSONRoutes.h): a bearer
+// minted for Reddit's mobile client that's already on hand, never token_v2;
+// nil when there's none.
+NSString *ApolloWebJSONReadyRouteBearer(NSString *username);
+
+// Mints `username`'s route bearer (the active web-session account when nil) in
+// the background, while an entry in effect lists a bearer route and none is on
+// hand. Returns at once; any thread.
+void ApolloWebJSONPrepareRouteBearer(NSString *username);
 
 // YES when a web-session account has no web bearer on hand and a mint is worth
 // trying now (none held off, no recent mint failure). The RedditKit request
@@ -284,6 +301,12 @@ extern NSString * const ApolloWebJSONEnabledDidChangeNotification;
 // to be harvested under its username. Implemented in ApolloWebJSONIdentity.xm.
 BOOL ApolloWebJSONDiskAccountHasRealCredential(NSString *username);
 
+// The refresh token of `username`'s saved API-key (OAuth) sign-in, read from
+// the same persisted blobs, or nil when it has none. Lets switching an account
+// back to that sign-in check it still works first
+// (ApolloPresentSwitchToAPIKeyFlow). Implemented in ApolloWebJSONIdentity.xm.
+NSString *ApolloWebJSONDiskAccountRefreshToken(NSString *username);
+
 // Returns a copy of `url` with the internal probe fragment applied. The
 // fragment is stripped by NSURLSession before transmission so it never reaches
 // Reddit's servers; the rewrite and block-page counter hooks read it from the
@@ -312,6 +335,21 @@ NSInteger ApolloWebJSONRouteFromURL(NSURL *url);
 // Sim debug bridge: send these ApolloWebJSONRoutes' requests (a bit per route)
 // where Reddit blocks them, to exercise the fallback; 0 turns it off.
 void ApolloWebJSONSimSetBlockedRoutes(NSUInteger routeMask);
+// Same, but send them with a cookie Reddit doesn't know, so old.reddit.com
+// answers with its real sign-in gate, as it does an account it won't serve.
+void ApolloWebJSONSimSetGatedRoutes(NSUInteger routeMask);
+// "oauthblock on|off": send an API-key account's /api/info and /api/morechildren
+// at their usual path without its token, so the /.json retry runs against
+// oauth.reddit.com's real block page. Applied by the request
+// chokepoint (Tweak.xm) through ApolloWebJSONSimBlockOAuthRead.
+void ApolloWebJSONSimSetOAuthBlockedReads(BOOL on);
+void ApolloWebJSONSimBlockOAuthRead(NSMutableURLRequest *request);
+// Debug bridge ("ratelimit <seconds>" / "ratelimit off"): holds `username` as a
+// refused request (HTTP 429) does, for `seconds`, and announces it the same
+// way; 0 ends the hold now. Nothing is sent or refused for real, so this shows
+// what the tweak does during a limit (notices, held lookups, lists waiting for
+// the reset), not Apollo's own handling of a failed request.
+void ApolloWebJSONSimSetRateLimit(NSString *username, NSTimeInterval seconds);
 #endif
 
 // Seconds the tweak's optional reads (author avatars, subreddit header info)
@@ -325,6 +363,18 @@ void ApolloWebJSONSimSetBlockedRoutes(NSUInteger routeMask);
 // API-key accounts, when Web JSON is off, or when no 429 has been seen. Any
 // thread.
 NSTimeInterval ApolloWebJSONOptionalReadBackoff(NSString *username);
+
+// Whether a finished task is one of the requests Reddit refused as a rate limit
+// began: its own response is an HTTP 429 to a request sent on an API-Key-Free
+// account's cookie (the rewrite's account marker), and the hold that account
+// is under now (above) began at or after `sentAt` (epoch seconds, when the
+// caller created the task). So the request was already on its way when Reddit
+// started refusing: the one whose 429 started the hold, or one sent alongside
+// it and refused with it. NO for a request sent during a hold (its 429 answers
+// something asked while limited), for a failure of any other kind, and for an
+// API-key account's requests. `outUsername` receives the account, lowercased.
+// Any thread.
+BOOL ApolloWebJSONTaskHitRateLimitStart(NSURLSessionTask *task, NSTimeInterval sentAt, NSString **outUsername);
 
 // Duplicate account reads for API-Key-Free accounts. Apollo asks for the same
 // account data twice in quick succession (at launch its account refresh repeats
@@ -348,6 +398,11 @@ ApolloWebJSONTaskCompletion ApolloWebJSONShareAccountRead(NSString *username, NS
 // The task handed back to a caller whose read was shared (see above). Never
 // resumed, so cancelling it can't cancel the request another caller waits on.
 NSURLSessionDataTask *ApolloWebJSONSharedReadPlaceholderTask(void);
+
+// How many times a write from this web-session account has been sent or
+// answered this launch (the count the sharing above starts over on). An answer
+// kept for longer elsewhere is stale once it moves. Any thread.
+NSUInteger ApolloWebJSONAccountWriteCount(NSString *username);
 
 // Verify the requesting web account independently of public HTTP successes.
 void ApolloWebJSONCheckAccountSession(NSString *username);

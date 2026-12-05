@@ -1,10 +1,12 @@
 #import "ApolloWebJSON.h"
+#import "ApolloAccountSuspension.h"
 #import "ApolloCommon.h"
 #import "ApolloState.h"
 #import "UserDefaultConstants.h"
 #import "Defaults.h"
 #import "ApolloAccountCredentials.h" // ApolloActiveAccountUsername() — write-fixup author for API-key actives
 #import "ApolloWebSessionStore.h"
+#import "ApolloRedditTokenMint.h"
 #import "ApolloWebJSONRoutes.h"
 #import "ApolloWebSessionLoginViewController.h" // silent re-harvest before the expiry prompt
 #import <objc/message.h>
@@ -95,7 +97,7 @@ static NSString *const kApolloWebJSONProbeMarker = @"apollo-webjson-probe";
 // its per-account block-page streak correctly even if the active account has
 // since changed (e.g. the user switched accounts while the request was
 // in-flight).
-static NSString *const kApolloWebJSONAccountMarkerPrefix = @"apollo-webjson-account=";
+static NSString *const kApolloWebJSONAccountMarkerPrefix = APOLLO_WEBJSON_ACCOUNT_MARKER_PREFIX;
 
 // Returns a copy of `url` with its fragment replaced (any existing fragment —
 // there shouldn't be one on a Reddit API URL — is overwritten).
@@ -229,6 +231,11 @@ static NSSet<NSString *> *ApolloWebJSONUserWheres(void) {
     return wheres;
 }
 
+// /r/<sub>/api/<name> flair-template lists (subreddit-scoped GETs).
+static NSDictionary<NSString *, NSNumber *> *ApolloWebJSONFlairListNames(void) {
+    return @{ @"link_flair": @YES, @"link_flair_v2": @YES, @"user_flair": @YES, @"user_flair_v2": @YES };
+}
+
 // Classify a GET path. Listing pages need a ".json" suffix appended; /api/*
 // endpoints serve JSON without one. Anything unrecognized returns Unsupported
 // so it stays on the oauth path rather than silently degrading.
@@ -273,7 +280,12 @@ static ApolloWebJSONPathKind ApolloWebJSONClassifyReadPath(NSString *path) {
         // 401→refresh→retry loop (~8 req/s, observed live hanging the Submit
         // drawer on /r/<sub>/api/link_flair). A definitive www response —
         // even a 404 — ends the cycle.
-        if ([what isEqualToString:@"api"]) return ApolloWebJSONPathAPI;
+        if ([what isEqualToString:@"api"]) {
+            // The flair-template lists 404 on www at their bare path but answer
+            // the cookie with a ".json" suffix, like a listing page.
+            if (seg.count == 4 && ApolloWebJSONFlairListNames()[seg[3]]) return ApolloWebJSONPathListing;
+            return ApolloWebJSONPathAPI;
+        }
         return ApolloWebJSONPathUnsupported;
     }
 
@@ -390,10 +402,11 @@ static NSData *ApolloWebJSONFormBodyAddingSubreddit(NSURLRequest *request, NSStr
 // the legacy /r/<sub>/about/moderators.json endpoint, whose response shape is
 // completely different (old-reddit {kind, data:{children:[...]}} vs the modern
 // {moderators:{<fullname>:{...}}, moderatorIds:[...], ...}) — see
-// ApolloWebJSONFixupModeratorsResponseObject for the translation back. It's
-// now the fallback: with a web bearer on hand the request goes to
-// oauth.reddit.com instead (ApolloWebJSONPathNeedsWebBearer), which keeps the
-// fields the mirror can't supply, notably invitePending.
+// ApolloWebJSONFixupModeratorsResponseObject for the translation back. The
+// moderator list always goes there: it used to go to oauth.reddit.com with a
+// web bearer when one was on hand (keeping fields the mirror can't supply,
+// notably invitePending), but oauth.reddit.com answers that bearer with its
+// HTML block page as of 2026-11-16, which left View Moderators empty.
 // Returns the subreddit name, or nil if `path` doesn't match.
 static NSString *ApolloWebJSONModeratorsPathSubreddit(NSString *path) {
     static NSRegularExpression *re;
@@ -415,7 +428,9 @@ static NSString *ApolloWebJSONModeratorsPathSubreddit(NSString *path) {
 //     www answers each with its 403 HTML page for ANY cookie request (#1292);
 //   • the user lists behind Approved Submitters, Ban Users, Mute Users and
 //     Moderators (/api/v1/<sub>/contributors, /banned, /muted, /moderators,
-//     /moderators_invited, including their single-user lookups) and declining
+//     /moderators_invited, including their single-user lookups; /moderators
+//     itself now always uses its cookie mirror, see
+//     ApolloWebJSONModeratorsPathSubreddit) and declining
 //     a mod invite (/api/v1/<sub>/decline_mod_invite); www answers these with
 //     a 403 JSON "Forbidden" / USER_REQUIRED;
 //   • banning and inviting a moderator (POST /r/<sub>/api/friend) and
@@ -454,7 +469,7 @@ BOOL ApolloWebJSONPathNeedsWebBearer(NSString *path) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         re = [NSRegularExpression regularExpressionWithPattern:
-              @"^/?(api/v1/(modactions/[^/?]+|[^/?]+/(removal_reasons(/[^/?]+)?|contributors|banned|muted|moderators|moderators_invited|decline_mod_invite))"
+              @"^/?(api/v1/(modactions/[^/?]+|[^/?]+/(removal_reasons(/[^/?]+)?|contributors|banned|muted|moderators_invited|decline_mod_invite))"
                "|r/[^/?]+/api/(friend|accept_moderator_invite))/?(\\?|$)"
                                                          options:NSRegularExpressionCaseInsensitive error:NULL];
     });
@@ -488,6 +503,19 @@ static NSUInteger ApolloWebJSONTriedRoutesFromURL(NSURL *url) {
 // block, so the fallback can be exercised against a real block page. A bit per
 // ApolloWebJSONRoute; 0 when off.
 static _Atomic NSUInteger sApolloWebJSONSimBlockedRoutes = 0;
+// "routegate <route>[,<route>]": those routes' requests carry a cookie Reddit
+// doesn't know instead of the session's, so old.reddit.com answers with its
+// sign-in gate (ApolloWebJSONRouteResponseIsSignInGate).
+static _Atomic NSUInteger sApolloWebJSONSimGatedRoutes = 0;
+
+void ApolloWebJSONSimSetGatedRoutes(NSUInteger routeMask) {
+    atomic_store(&sApolloWebJSONSimGatedRoutes, routeMask);
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSInteger r = ApolloWebJSONRouteWww; r <= ApolloWebJSONRouteLast; r++) {
+        if (routeMask & (1u << r)) [names addObject:ApolloWebJSONRouteName((ApolloWebJSONRoute)r)];
+    }
+    ApolloLog(@"[WebJSON] (sim) Routes sent signed out: %@", names.count ? [names componentsJoinedByString:@", "] : @"none");
+}
 
 void ApolloWebJSONSimSetBlockedRoutes(NSUInteger routeMask) {
     atomic_store(&sApolloWebJSONSimBlockedRoutes, routeMask);
@@ -497,6 +525,28 @@ void ApolloWebJSONSimSetBlockedRoutes(NSUInteger routeMask) {
     }
     ApolloLog(@"[WebJSON] (sim) Routes forced to get the block page: %@",
               names.count ? [names componentsJoinedByString:@", "] : @"none");
+}
+
+// "oauthblock on|off": an API-key account's /api/info and /api/morechildren
+// reads at their usual path go to oauth.reddit.com without its token, which
+// oauth answers with its real block page (checked 2026-10-30), as it does some
+// API keys' tokens (ApolloOAuthReadPathAfterResponse). The /.json resend keeps
+// the account's own token.
+static _Atomic BOOL sApolloWebJSONSimOAuthBlock = NO;
+
+void ApolloWebJSONSimSetOAuthBlockedReads(BOOL on) {
+    atomic_store(&sApolloWebJSONSimOAuthBlock, on);
+    ApolloLog(@"[WebJSON] (sim) API-key /api/info and /api/morechildren sent to get oauth's block page: %@", on ? @"on" : @"off");
+}
+
+void ApolloWebJSONSimBlockOAuthRead(NSMutableURLRequest *request) {
+    if (!atomic_load(&sApolloWebJSONSimOAuthBlock)) return;
+    NSURL *url = request.URL;
+    if (![url.host.lowercaseString isEqualToString:@"oauth.reddit.com"]) return;
+    NSString *method = request.HTTPMethod ?: @"GET";
+    if (!ApolloOAuthReadIsRetryable(method, url.path ?: @"/")) return;
+    [request setValue:nil forHTTPHeaderField:@"Authorization"];
+    ApolloLog(@"[WebJSON] (sim) oauthblock: %@ %@ sent without its token", method, url.path);
 }
 #endif
 
@@ -627,8 +677,8 @@ NSURLRequest *ApolloWebJSONRewriteRequest(NSURLRequest *request) {
     // 401) the request falls through to the handling below, as before. Reddit
     // refuses most of these there: the /api/ ones go to www with the cookie,
     // and the /r/<sub>/api/ writes stay on oauth with the placeholder bearer.
-    // /moderators keeps its legacy mirror and /moderators_invited its empty
-    // stub.
+    // /moderators_invited keeps its empty stub. (/moderators isn't one of
+    // these: it always goes to its legacy mirror below.)
     if (ApolloWebJSONPathNeedsWebBearer(path)) {
         NSString *webBearer = ApolloWebJSONReadyWebBearer(sessionUsername);
         NSURLRequest *oauthRequest = webBearer.length > 0
@@ -707,10 +757,29 @@ NSURLRequest *ApolloWebJSONRewriteRequest(NSURLRequest *request) {
     // Most requests have only the www route. The few www refuses at their usual
     // path (ApolloWebJSONRoutes.m) take the first route that isn't on cooldown
     // for this account, and a resend after a block page skips the ones tried.
-    NSInteger chosenRoute = ApolloWebJSONRouteChoose(sessionUsername, method, path, ApolloWebJSONTriedRoutesFromURL(url),
-                                                     [NSDate timeIntervalSinceReferenceDate]);
-    ApolloWebJSONRoute route = chosenRoute >= 0 ? (ApolloWebJSONRoute)chosenRoute
-                                                : (ApolloWebJSONRoute)ApolloWebJSONRoutesForRequest(method, path).firstObject.integerValue;
+    NSUInteger triedMask = ApolloWebJSONTriedRoutesFromURL(url);
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    NSInteger chosenRoute = ApolloWebJSONRouteChoose(sessionUsername, method, path, triedMask, now);
+    // A bearer route is only chosen while its bearer is on hand; one that
+    // expired since passes to the next route.
+    NSString *routeBearer = nil;
+    while (chosenRoute >= 0 && ApolloWebJSONRouteGetAuth((ApolloWebJSONRoute)chosenRoute) == ApolloWebJSONRouteAuthBearer) {
+        routeBearer = ApolloWebJSONReadyRouteBearer(sessionUsername);
+        if (routeBearer.length > 0) break;
+        triedMask |= 1u << chosenRoute;
+        chosenRoute = ApolloWebJSONRouteChoose(sessionUsername, method, path, triedMask, now);
+    }
+    // Nothing left to choose (only a resend can get here, or a bearer route
+    // with no bearer): the first cookie route listed, else www.
+    if (chosenRoute < 0) {
+        chosenRoute = ApolloWebJSONRouteWww;
+        for (NSNumber *listed in ApolloWebJSONRoutesForRequest(method, path)) {
+            if (ApolloWebJSONRouteGetAuth((ApolloWebJSONRoute)listed.integerValue) != ApolloWebJSONRouteAuthCookie) continue;
+            chosenRoute = listed.integerValue;
+            break;
+        }
+    }
+    ApolloWebJSONRoute route = (ApolloWebJSONRoute)chosenRoute;
     components.host = ApolloWebJSONRouteHost(route);
     if (route != ApolloWebJSONRouteWww) {
         components.path = ApolloWebJSONRoutePath(route, path);
@@ -718,6 +787,7 @@ NSURLRequest *ApolloWebJSONRewriteRequest(NSURLRequest *request) {
         if (atomic_load(&sApolloWebJSONSimBlockedRoutes) & (1u << route)) {
             components.host = @"www.reddit.com";
             components.path = path;
+            routeBearer = nil;
         }
 #endif
         ApolloWebJSONNoteRoute(method, path, route, components.path);
@@ -758,13 +828,28 @@ NSURLRequest *ApolloWebJSONRewriteRequest(NSURLRequest *request) {
                   method, url.path, subredditWritePath, writeSubreddit);
     }
 
-    // Cookie auth replaces the bearer token outright.
-    [mutable setValue:nil forHTTPHeaderField:@"Authorization"];
-    // Set the Cookie header explicitly rather than relying on a cookie jar —
-    // RDKClient's AFHTTPSessionManager session config may use a non-shared jar,
-    // and HTTPShouldHandleCookies=NO stops the session from overriding our
-    // header with (or storing) jar cookies.
-    [mutable setValue:session.cookieHeader forHTTPHeaderField:@"Cookie"];
+    if (routeBearer.length > 0) {
+        // A bearer route (ApolloWebJSONRouteAuthBearer): the account's minted
+        // mobile-client bearer and no cookie. The URL already carries the
+        // account marker, which keeps the bearer-capture hook on
+        // -[NSMutableURLRequest setValue:forHTTPHeaderField:] from taking it
+        // for Apollo's own token (ApolloWebJSONRequestIsInternal).
+        [mutable setValue:[@"Bearer " stringByAppendingString:routeBearer] forHTTPHeaderField:@"Authorization"];
+        [mutable setValue:nil forHTTPHeaderField:@"Cookie"];
+    } else {
+        // Cookie auth replaces the bearer token outright.
+        [mutable setValue:nil forHTTPHeaderField:@"Authorization"];
+        // Set the Cookie header explicitly rather than relying on a cookie jar —
+        // RDKClient's AFHTTPSessionManager session config may use a non-shared jar,
+        // and HTTPShouldHandleCookies=NO stops the session from overriding our
+        // header with (or storing) jar cookies.
+        [mutable setValue:session.cookieHeader forHTTPHeaderField:@"Cookie"];
+#if APOLLO_SIM_BUILD
+        if (atomic_load(&sApolloWebJSONSimGatedRoutes) & (1u << route)) {
+            [mutable setValue:@"apollo_sim_signed_out=1" forHTTPHeaderField:@"Cookie"];
+        }
+#endif
+    }
     mutable.HTTPShouldHandleCookies = NO;
 
     // Writes need the modhash. Reddit's web API accepts it either as the
@@ -773,14 +858,22 @@ NSURLRequest *ApolloWebJSONRewriteRequest(NSURLRequest *request) {
     if (isWrite && session.modhash.length > 0) {
         [mutable setValue:session.modhash forHTTPHeaderField:@"X-Modhash"];
     }
+    NSString *origin = [@"https://" stringByAppendingString:rewrittenURL.host ?: @"www.reddit.com"];
+    // Every cookie request carries a same-origin Referer, as a browser's would.
+    // www.reddit.com/api/me.json answers the 403 HTML block page without one
+    // (the same request with only the Referer added returns 200); other reads
+    // don't need it yet.
+    if (routeBearer.length == 0) {
+        [mutable setValue:[origin stringByAppendingString:@"/"] forHTTPHeaderField:@"Referer"];
+    }
     // Shape cookie-authed writes like the browser requests Reddit's anti-bot
     // expects: a same-origin fetch from www.reddit.com carries these on every
     // real browser write, and a bare non-browser-shaped POST is the likely
     // trigger for the "breaks right after I change a setting / edit my
-    // subscriptions" block-page reports. Reads pass without them today, so
-    // they're added on the write path only (smallest change that can help).
+    // subscriptions" block-page reports. Reads pass without Origin and the
+    // Sec-Fetch headers today, so those go on the write path only (smallest
+    // change that can help).
     if (isWrite) {
-        NSString *origin = [@"https://" stringByAppendingString:rewrittenURL.host ?: @"www.reddit.com"];
         [mutable setValue:origin forHTTPHeaderField:@"Origin"];
         [mutable setValue:[origin stringByAppendingString:@"/"] forHTTPHeaderField:@"Referer"];
         [mutable setValue:@"same-origin" forHTTPHeaderField:@"Sec-Fetch-Site"];
@@ -917,6 +1010,9 @@ static void ApolloWebJSONVerifySessionThenAnnounce(NSString *username) {
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:probeURL];
     [req setValue:cookie forHTTPHeaderField:@"Cookie"];
     [req setValue:ApolloWebJSONBrowserUserAgent() forHTTPHeaderField:@"User-Agent"];
+    // Without a Referer, /api/me.json returns the 403 HTML block page, which
+    // ApolloWebJSONIdentityVerdict reads as a dead session even when it's fine.
+    [req setValue:@"https://www.reddit.com/" forHTTPHeaderField:@"Referer"];
     req.HTTPShouldHandleCookies = NO;
     req.timeoutInterval = 15.0;
 
@@ -956,6 +1052,12 @@ static void ApolloWebJSONVerifySessionThenAnnounce(NSString *username) {
                 [sMalformedAccountResponseUsers removeObject:username];
                 [sProbeBackoffAttemptsByUser removeObjectForKey:username];
             }
+            // The answer that proves the session is this account's also says
+            // whether Reddit has suspended it (ApolloAccountSuspension.h), so
+            // that check costs no request of its own.
+            id probed = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+            id probedUser = [probed isKindOfClass:[NSDictionary class]] ? probed[@"data"] : nil;
+            if ([probedUser isKindOfClass:[NSDictionary class]]) ApolloAccountSuspensionNoteUserData(username, probedUser);
             // Persist rotations only after verifying the account identity.
             ApolloWebJSONMergeSetCookiesFromResponse(username, http);
             ApolloLog(@"[WebJSON] Session probe for u/%@ still authenticates — suppressing false expiry prompt", username);
@@ -1154,6 +1256,9 @@ static void ApolloWebJSONMergeSetCookiesFromResponse(NSString *username, NSHTTPU
 // on. Lowercased username -> epoch seconds the hold lasts until, guarded by the
 // expiry lock like the rest of the per-account state.
 static NSMutableDictionary<NSString *, NSNumber *> *sRateLimitedUntilByUser;
+// Lowercased username -> epoch seconds its current hold began at (the refusal
+// that started it; later refusals only move the end). Same lock.
+static NSMutableDictionary<NSString *, NSNumber *> *sRateLimitedSinceByUser;
 
 // Seconds from a header Reddit sends as a decimal string ("412", "412.0").
 // NAN when absent or not a number (an HTTP-date Retry-After, say).
@@ -1185,6 +1290,10 @@ static void ApolloWebJSONRecordRateLimit(NSString *username, NSURLRequest *reque
         NSTimeInterval until = sRateLimitedUntilByUser[key].doubleValue;
         newlyLimited = until <= now;
         sRateLimitedUntilByUser[key] = @(MAX(until, now + wait));
+        if (newlyLimited) {
+            if (!sRateLimitedSinceByUser) sRateLimitedSinceByUser = [NSMutableDictionary dictionary];
+            sRateLimitedSinceByUser[key] = @(now);
+        }
     }
     if (!newlyLimited) return;
     ApolloLog(@"[WebJSON] Reddit rate-limited u/%@ (HTTP 429 on %@ %@); pausing optional lookups for %.0fs",
@@ -1209,6 +1318,59 @@ NSTimeInterval ApolloWebJSONOptionalReadBackoff(NSString *username) {
     }
     return MAX(0.0, until - [[NSDate date] timeIntervalSince1970]);
 }
+
+BOOL ApolloWebJSONTaskHitRateLimitStart(NSURLSessionTask *task, NSTimeInterval sentAt, NSString **outUsername) {
+    if (outUsername) *outUsername = nil;
+    if (!sWebJSONEnabled || !task) return NO;
+    NSHTTPURLResponse *http = (NSHTTPURLResponse *)task.response;
+    if (![http isKindOfClass:[NSHTTPURLResponse class]] || http.statusCode != 429) return NO;
+    // The request as sent and the account it was sent as, read the way
+    // ApolloWebJSONNoteResponse reads them to start the hold. A bearer route's
+    // 429 isn't the cookie session's and starts no hold there either.
+    NSURLRequest *sent = task.originalRequest ?: task.currentRequest;
+    NSInteger route = ApolloWebJSONRouteFromURL(sent.URL);
+    if (route >= 0 && ApolloWebJSONRouteGetAuth((ApolloWebJSONRoute)route) == ApolloWebJSONRouteAuthBearer) return NO;
+    if ([sent valueForHTTPHeaderField:@"Cookie"].length == 0) return NO;
+    NSString *key = ApolloWebJSONAccountFromURL(sent.URL).lowercaseString;
+    if (key.length == 0) return NO;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSTimeInterval until, since;
+    @synchronized (ApolloWebJSONExpiryLock()) {
+        until = sRateLimitedUntilByUser[key].doubleValue;
+        since = sRateLimitedSinceByUser[key].doubleValue;
+    }
+    // Held now, by a hold that began after this request went out.
+    if (until <= now || since <= 0 || since < sentAt) return NO;
+    if (outUsername) *outUsername = key;
+    return YES;
+}
+
+#if APOLLO_SIM_BUILD
+void ApolloWebJSONSimSetRateLimit(NSString *username, NSTimeInterval seconds) {
+    NSString *key = username.lowercaseString;
+    if (key.length == 0) return;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    BOOL newlyLimited;
+    @synchronized (ApolloWebJSONExpiryLock()) {
+        if (!sRateLimitedUntilByUser) sRateLimitedUntilByUser = [NSMutableDictionary dictionary];
+        newlyLimited = seconds > 0 && sRateLimitedUntilByUser[key].doubleValue <= now;
+        if (seconds > 0) sRateLimitedUntilByUser[key] = @(now + seconds);
+        else [sRateLimitedUntilByUser removeObjectForKey:key];
+        if (newlyLimited) {
+            if (!sRateLimitedSinceByUser) sRateLimitedSinceByUser = [NSMutableDictionary dictionary];
+            sRateLimitedSinceByUser[key] = @(now);
+        }
+    }
+    if (!newlyLimited) return;
+    // As ApolloWebJSONRecordRateLimit announces a real one.
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (![ApolloActiveWebSessionUsername().lowercaseString isEqualToString:key]) return;
+        [[NSNotificationCenter defaultCenter] postNotificationName:ApolloWebJSONSessionRateLimitedNotification
+                                                            object:nil
+                                                          userInfo:@{@"username": key, @"seconds": @(seconds)}];
+    });
+}
+#endif
 
 #pragma mark - Duplicate account reads
 
@@ -1299,6 +1461,14 @@ static void ApolloWebJSONNoteAccountWrite(NSString *user) {
     }
 }
 
+NSUInteger ApolloWebJSONAccountWriteCount(NSString *username) {
+    NSString *user = username.lowercaseString;
+    if (user.length == 0) return 0;
+    @synchronized (ApolloWebJSONSharedReadLock()) {
+        return sAccountWriteCounts[user].unsignedIntegerValue;
+    }
+}
+
 ApolloWebJSONTaskCompletion ApolloWebJSONShareAccountRead(NSString *username, NSString *method, NSString *path,
                                                          id parameters, ApolloWebJSONTaskCompletion completion) {
     NSString *user = username.lowercaseString;
@@ -1384,22 +1554,28 @@ void ApolloWebJSONNoteResponse(NSURLRequest *request, NSURLResponse *response) {
     if (ApolloWebJSONURLIsProbe(url)) return;
 
     // Moderator requests sent to oauth.reddit.com with a web-session bearer
-    // (ApolloWebJSONWebBearerRequest) have their own failure handling.
-    if ([url.host.lowercaseString isEqualToString:@"oauth.reddit.com"]) {
+    // (ApolloWebJSONWebBearerRequest) have their own failure handling. The
+    // oauth route goes there with the cookie, so it carries a Cookie header and
+    // is handled like any other cookie read below; a bearer route carries its
+    // route in the URL and is counted below too.
+    NSString *noteHost = url.host.lowercaseString;
+    BOOL hasCookie = [request valueForHTTPHeaderField:@"Cookie"].length > 0;
+    NSInteger route = ApolloWebJSONRouteFromURL(url);
+    BOOL bearerRoute = route >= 0 && ApolloWebJSONRouteGetAuth((ApolloWebJSONRoute)route) == ApolloWebJSONRouteAuthBearer;
+    if ([noteHost isEqualToString:@"oauth.reddit.com"] && !hasCookie && !bearerRoute) {
         ApolloWebJSONNoteWebBearerResponse(request, (NSHTTPURLResponse *)response);
         return;
     }
 
     // old.reddit.com and api.reddit.com carry the cookie for fallback routes
-    // (ApolloWebJSONRoutes.m).
-    NSString *noteHost = url.host.lowercaseString;
+    // (ApolloWebJSONRoutes.m), and oauth.reddit.com for the oauth route.
     if (![noteHost isEqualToString:@"www.reddit.com"] && ![noteHost isEqualToString:@"old.reddit.com"] &&
-        ![noteHost isEqualToString:@"api.reddit.com"]) return;
+        ![noteHost isEqualToString:@"api.reddit.com"] && ![noteHost isEqualToString:@"oauth.reddit.com"]) return;
     // Only react to requests we authenticated with the cookie — those carry the
     // Cookie header we set in ApolloWebJSONRewriteRequest. This skips unrelated
     // www.reddit.com traffic (e.g. the trending-subreddits fetch) that could
     // legitimately 403 with HTML without meaning our session died.
-    if ([request valueForHTTPHeaderField:@"Cookie"].length == 0) return;
+    if (!hasCookie && !bearerRoute) return;
 
     // The account marker was stamped (as a URL fragment — never sent to Reddit,
     // see kApolloWebJSONAccountMarkerPrefix) by the rewrite that authenticated
@@ -1410,19 +1586,38 @@ void ApolloWebJSONNoteResponse(NSURLRequest *request, NSURLResponse *response) {
 
     // Route health (ApolloWebJSONRoutes.h), for every keyless path: a block page
     // counts toward the route's cooldown, a success clears it. The path a route
-    // sent ("/api/info/.json") groups with the one asked for ("/api/info.json").
+    // sent ("/api/info/.json", "/r/all/api/info.json") groups with the one
+    // asked for ("/api/info.json"), under the entry it matched.
     NSHTTPURLResponse *http = (NSHTTPURLResponse *)response;
-    NSInteger route = ApolloWebJSONRouteFromURL(url);
-    NSString *requestedPath = url.path ?: @"/";
+    NSString *requestMethod = request.HTTPMethod.uppercaseString ?: @"GET";
+    NSString *requestedPath = route >= 0 ? ApolloWebJSONRouteRequestedPath((ApolloWebJSONRoute)route, url.path ?: @"/") : (url.path ?: @"/");
     NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
-    if (route >= 0 && ApolloWebJSONRouteResponseIsBlockPage(http)) {
-        if (ApolloWebJSONRouteHealthNoteBlockPage(username, requestedPath, (ApolloWebJSONRoute)route, now)) {
-            ApolloLog(@"[WebJSON] Route %@ for %@ keeps getting the block page for u/%@; skipping it for %.0f min",
-                      ApolloWebJSONRouteName((ApolloWebJSONRoute)route), ApolloWebJSONRoutePathPattern(requestedPath), username,
-                      ceil(ApolloWebJSONRouteCooldownRemaining(username, requestedPath, (ApolloWebJSONRoute)route, now) / 60.0));
+    if (route >= 0 && ApolloWebJSONRouteResponseIsRefusal(http)) {
+        if (ApolloWebJSONRouteHealthNoteBlockPage(username, requestMethod, requestedPath, (ApolloWebJSONRoute)route, now)) {
+            ApolloLog(@"[WebJSON] Route %@ for %@ keeps refusing u/%@ (block page or sign-in gate); skipping it for %.0f min",
+                      ApolloWebJSONRouteName((ApolloWebJSONRoute)route), ApolloWebJSONRouteHealthGroup(requestMethod, requestedPath), username,
+                      ceil(ApolloWebJSONRouteCooldownRemaining(username, requestMethod, requestedPath, (ApolloWebJSONRoute)route, now) / 60.0));
         }
     } else if (route >= 0 && http.statusCode >= 200 && http.statusCode < 300) {
-        ApolloWebJSONRouteHealthNoteSuccess(username, requestedPath, (ApolloWebJSONRoute)route, now);
+        ApolloWebJSONRouteHealthNoteSuccess(username, requestMethod, requestedPath, (ApolloWebJSONRoute)route, now);
+    }
+
+    // A bearer route sent no cookie, so its answer says nothing about the
+    // session. A 401 says the minted bearer is no good: drop it, so requests
+    // skip the route until a new one is minted (with the mint's own back-off).
+    if (bearerRoute) {
+        if (http.statusCode == 401) {
+            NSString *authorization = [request valueForHTTPHeaderField:@"Authorization"];
+            NSRange bearerRange = [authorization rangeOfString:@"Bearer " options:NSCaseInsensitiveSearch | NSAnchoredSearch];
+            NSString *bearer = bearerRange.location != NSNotFound ? [authorization substringFromIndex:NSMaxRange(bearerRange)] : nil;
+            // The bearer routes' own token (ApolloWebJSONReadyRouteBearer), not
+            // the website client's that ApolloWebJSONInvalidateOAuthBearerForAccount
+            // answers for.
+            ApolloRedditTokenRejected(username, ApolloRedditTokenClientAndroidApp, bearer, YES);
+            ApolloLog(@"[WebJSON] Route %@ refused u/%@'s minted bearer (HTTP 401) on %@",
+                      ApolloWebJSONRouteName((ApolloWebJSONRoute)route), username, url.path);
+        }
+        return;
     }
 
     // Ahead of the expiry bookkeeping's early returns: a 429 limits the session
@@ -1447,13 +1642,24 @@ void ApolloWebJSONNoteResponse(NSURLRequest *request, NSURLResponse *response) {
     if ([url.path hasPrefix:@"/api/mod/"]) return;
     // Same for the other OAuth-only moderator endpoints. They normally go out
     // with a web bearer instead; one only reaches www with the cookie when no
-    // bearer could be minted, and then its refusal is guaranteed.
-    if (ApolloWebJSONPathNeedsWebBearer(url.path)) return;
+    // bearer could be minted, and then its refusal is guaranteed. Search is
+    // left out too: Reddit already refuses post search for the cookie on www
+    // and for desktop-client tokens on oauth, so a block page there may be
+    // Reddit closing oauth search to the cookie as well, not the session
+    // expiring. Its old route is limited to accounts with
+    // recent Old Reddit use, so a block page there says nothing either. The
+    // same goes for every read with more than one route (/r/all, and anything
+    // keyless-routes.json adds): its block page is route health's business.
+    if (ApolloWebJSONPathNeedsWebBearer(url.path) || ApolloWebJSONRequestIsSearchRead(request.HTTPMethod, url.path) ||
+        ApolloWebJSONRouteRequestMayRetry(requestMethod, requestedPath)) return;
 
     // Reddit's anonymous block page is HTTP 403 with a ~190 KB text/html body.
     // A 403 with a JSON body (e.g. a private/quarantined subreddit) is a normal
     // per-content error — and proves the cookie still authenticates — so it must
     // NOT count toward expiry. Hence the text/html gate.
+    // Old Reddit's sign-in gate on a fallback route says nothing about the
+    // cookie on www either way, so it holds the streak like a 429.
+    if (ApolloWebJSONRouteResponseIsSignInGate(http)) return;
     NSString *contentType = [http.allHeaderFields[@"Content-Type"] lowercaseString] ?: @"";
     BOOL isBlockPage = (http.statusCode == 403) && [contentType containsString:@"text/html"];
 
@@ -1704,7 +1910,12 @@ NSData *ApolloWebJSONFixupListingMediaResponseData(NSURLResponse *response, NSDa
     if (![response isKindOfClass:[NSHTTPURLResponse class]]) return data;
 
     NSURL *responseURL = ((NSHTTPURLResponse *)response).URL;
-    if (![responseURL.host.lowercaseString isEqualToString:@"www.reddit.com"]) return data;
+    // Listings a route sends elsewhere (search on oauth.reddit.com or
+    // old.reddit.com) are cookie listings too. Their URL carries the route
+    // marker; an API-key account's oauth listings, and the moderator requests
+    // sent with a web bearer, carry none and are left alone.
+    BOOL otherRoute = ApolloWebJSONRouteFromURL(responseURL) > ApolloWebJSONRouteWww;
+    if (![responseURL.host.lowercaseString isEqualToString:@"www.reddit.com"] && !otherRoute) return data;
     if ([responseURL.path.lowercaseString hasPrefix:@"/api/"]) return data;
 
     id root = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:NULL];
@@ -1799,9 +2010,16 @@ void ApolloWebJSONPrefetchModernThingData(NSString *fullname, void (^completion)
     NSString *bearer = cookie.length == 0 ? [sLatestRedditBearerToken copy] : nil;
     if (cookie.length == 0 && bearer.length == 0) { completion(nil); return; }
 
-    NSString *base = @"https://oauth.reddit.com/api/info.json";
+    // An API key's bearer: the /.json form once oauth refused /api/info (ApolloOAuthReadPathToSend).
+    NSString *base = [@"https://oauth.reddit.com" stringByAppendingString:ApolloOAuthReadPathToSend(@"GET", @"/api/info.json")];
     if (cookie.length > 0) {
-        ApolloWebJSONRoute route = (ApolloWebJSONRoute)ApolloWebJSONRoutesForRequest(@"GET", @"/api/info.json").firstObject.integerValue;
+        // The first route that takes the cookie: this probe has no bearer.
+        ApolloWebJSONRoute route = ApolloWebJSONRouteWww;
+        for (NSNumber *listed in ApolloWebJSONRoutesForRequest(@"GET", @"/api/info.json")) {
+            if (ApolloWebJSONRouteGetAuth((ApolloWebJSONRoute)listed.integerValue) != ApolloWebJSONRouteAuthCookie) continue;
+            route = (ApolloWebJSONRoute)listed.integerValue;
+            break;
+        }
         base = [NSString stringWithFormat:@"https://%@%@", ApolloWebJSONRouteHost(route),
                 ApolloWebJSONRoutePath(route, @"/api/info.json")];
     }
@@ -1957,13 +2175,31 @@ static BOOL ApolloWebJSONPathExpectsListingDictionary(NSString *path) {
     }
     if ([head isEqualToString:@"r"] && seg.count >= 3 &&
         ([seg[2] isEqualToString:@"comments"] || [seg[2] isEqualToString:@"duplicates"])) return NO;
+    // The flair-template lists (/r/<sub>/api/link_flair etc.) are arrays.
+    if ([head isEqualToString:@"r"] && seg.count >= 3 && [seg[2] isEqualToString:@"api"]) return NO;
     return YES;
+}
+
+// A post with its comments: /comments/<id>[/...] or /r/<sub>/comments/<id>[/...]
+// (RedditKit's linkAndComments and linkAndContext reads). Reddit answers these
+// with an array of two listings. /comments and /r/<sub>/comments with no id are
+// recent-comment listings (dictionaries), so they don't count.
+static BOOL ApolloWebJSONPathIsCommentThread(NSString *path) {
+    NSString *p = path;
+    if ([p hasSuffix:@".json"]) p = [p substringToIndex:p.length - 5];
+    if (![p hasPrefix:@"/"]) return NO;
+    NSArray<NSString *> *seg = [[p substringFromIndex:1] componentsSeparatedByString:@"/"];
+    if (seg.count >= 2 && [seg[0] isEqualToString:@"comments"]) return seg[1].length > 0;
+    if (seg.count >= 4 && [seg[0] isEqualToString:@"r"] && [seg[2] isEqualToString:@"comments"]) return seg[3].length > 0;
+    return NO;
 }
 
 id ApolloWebJSONGuardListingTaskResponse(NSString *method, NSString *path,
                                         NSHTTPURLResponse *response, id responseObject,
                                         NSError **error) {
     BOOL nonDictionary = responseObject && ![responseObject isKindOfClass:[NSDictionary class]];
+    // A dictionary is still the wrong shape for a comment thread (#1531).
+    BOOL nonArray = responseObject && ![responseObject isKindOfClass:[NSArray class]];
     // A refusal RedditKit doesn't report (#1420). RDKResponseSerializer answers
     // anything that isn't application/json with no object AND no error (Reddit's
     // HTML 429 and 403 block pages, an empty 429, an HTML 5xx), and RedditKit
@@ -1973,12 +2209,35 @@ id ApolloWebJSONGuardListingTaskResponse(NSString *method, NSString *path,
     // www.reddit.com all the time; oauth.reddit.com answers in JSON.
     NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? response.statusCode : 0;
     BOOL unreportedFailure = !(error && *error) && (responseObject == nil || status >= 400);
-    if (!nonDictionary && !unreportedFailure) return responseObject;
+    if (!nonDictionary && !nonArray && !unreportedFailure) return responseObject;
     if (!method || [method caseInsensitiveCompare:@"GET"] != NSOrderedSame) return responseObject;
     // RDKClient supplies relative paths (with or without a leading slash).
     if (![path isKindOfClass:[NSString class]] || path.length == 0) return responseObject;
     NSString *requestPath = [[path componentsSeparatedByString:@"?"] firstObject];
     if (![requestPath hasPrefix:@"/"]) requestPath = [@"/" stringByAppendingString:requestPath];
+
+    if (ApolloWebJSONPathIsCommentThread(requestPath)) {
+        if (!nonArray) return responseObject;
+        // RedditKit's post-and-comments completion checks only `count >= 2`
+        // before reading root[0] and root[1] on a background queue, so any JSON
+        // dictionary with two keys that RedditKit doesn't map to an error
+        // crashes the app there (-[__NSDictionaryI objectAtIndexedSubscript:]).
+        // A 429's {"message", "error"} is one: RedditKit maps no error for 429
+        // (#1531). Report a failed load instead; Apollo shows its usual
+        // comments error and the next pull to refresh asks again.
+        ApolloLog(@"[WebJSON] Rejected non-array comments response (class=%@, HTTP=%ld)",
+                  NSStringFromClass([responseObject class]), (long)status);
+        if (error && !*error) {
+            *error = [NSError errorWithDomain:@"ApolloReborn.WebJSON.Response"
+                                         code:1531
+                                     userInfo:@{ NSLocalizedDescriptionKey: status == 429
+                                                 ? @"Reddit is limiting requests right now. Try again in a minute."
+                                                 : @"Reddit sent an unexpected response. Pull to refresh to try again." }];
+        }
+        return nil;
+    }
+
+    if (!nonDictionary && !unreportedFailure) return responseObject;
     if (!ApolloWebJSONPathExpectsListingDictionary(requestPath)) return responseObject;
 
     if (!nonDictionary) {
@@ -2049,15 +2308,15 @@ BOOL ApolloWebJSONShouldStubInvitedModerators(NSURLResponse *response) {
 }
 
 // GET /r/<sub>/api/link_flair(_v2) — the post composer's flair-template list —
-// rejects cookie auth: the www mirror 404s for it (verified live; old reddit
-// picks flair via a different POST flow the app can't use). The rewrite still
-// routes it to www so it draws a definitive 404 instead of the oauth
-// 401→refresh→retry loop (see the classifier note), and the serializer then
-// recovers the real list from oauth.reddit.com with a web-session bearer
-// (ApolloWebJSONRescueFlairList below), stubbing an empty list only
-// when no usable bearer exists — no flair choices, but the Submit drawer
-// still loads instead of hanging. user_flair(_v2) gets the same treatment
-// for symmetry. OAuth accounts untouched (session gate).
+// 404s on www at its bare path, but www answers the cookie at the ".json" path
+// (checked live 2026-11-16), so the classifier sends it there like a listing.
+// Should www still fail, the serializer tries oauth.reddit.com with a
+// web-session bearer (ApolloWebJSONRescueFlairList below: the website
+// client's, since oauth answers one minted for the Android app client with its
+// HTML block page, seen 2026-11-16 and again 2026-11-25) and stubs an empty
+// list when that fails too — no flair choices, but the Submit drawer still
+// loads instead of hanging. user_flair(_v2) gets the same treatment. OAuth
+// accounts untouched (session gate).
 BOOL ApolloWebJSONShouldStubFlairList(NSURLResponse *response) {
     if (!ApolloWebJSONHasUsableSession()) return NO;
     if (![response isKindOfClass:[NSHTTPURLResponse class]]) return NO;
@@ -2067,7 +2326,7 @@ BOOL ApolloWebJSONShouldStubFlairList(NSURLResponse *response) {
     static NSRegularExpression *re;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        re = [NSRegularExpression regularExpressionWithPattern:@"^/r/[^/]+/api/(link_flair|user_flair)(_v2)?/?$"
+        re = [NSRegularExpression regularExpressionWithPattern:@"^/r/[^/]+/api/(link_flair|user_flair)(_v2)?(\\.json)?/?$"
                                                          options:0 error:NULL];
     });
     return [re firstMatchInString:path options:0 range:NSMakeRange(0, path.length)] != nil;
@@ -2090,27 +2349,6 @@ BOOL ApolloWebJSONRequestIsInternal(NSURL *url) {
     return ApolloWebJSONURLIsProbe(url) || ApolloWebJSONAccountFromURL(url).length > 0;
 }
 
-// The claims of a JWT (token_v2 and minted bearers are standard three-segment
-// JWTs), or nil when unparseable.
-static NSDictionary *ApolloWebJSONJWTClaims(NSString *jwt) {
-    NSArray<NSString *> *parts = [jwt componentsSeparatedByString:@"."];
-    if (parts.count < 2) return nil;
-    NSString *payload = [[parts[1] stringByReplacingOccurrencesOfString:@"-" withString:@"+"]
-                         stringByReplacingOccurrencesOfString:@"_" withString:@"/"];
-    while (payload.length % 4 != 0) payload = [payload stringByAppendingString:@"="];
-    NSData *data = [[NSData alloc] initWithBase64EncodedString:payload options:0];
-    if (!data) return nil;
-    NSDictionary *claims = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
-    return [claims isKindOfClass:[NSDictionary class]] ? claims : nil;
-}
-
-// Unix expiry of a JWT's `exp` claim, or 0 when unparseable (treated as
-// expired).
-static NSTimeInterval ApolloWebJSONJWTExpiry(NSString *jwt) {
-    id exp = ApolloWebJSONJWTClaims(jwt)[@"exp"];
-    return [exp respondsToSelector:@selector(doubleValue)] ? [exp doubleValue] : 0;
-}
-
 static NSString *ApolloWebJSONCookieValueFromHeader(NSString *header, NSString *name) {
     for (NSString *pair in [header componentsSeparatedByString:@";"]) {
         NSString *trimmed = [pair stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
@@ -2128,17 +2366,12 @@ static NSString *ApolloWebJSONCookieValueFromHeader(NSString *header, NSString *
 static NSString *ApolloWebJSONUsableTokenV2ForSession(ApolloWebSessionEntry *session) {
     NSString *token = ApolloWebJSONCookieValueFromHeader(session.cookieHeader ?: @"", @"token_v2");
     if (token.length == 0) return nil;
-    if (ApolloWebJSONJWTExpiry(token) <= [[NSDate date] timeIntervalSince1970] + 300) return nil;
+    if (ApolloRedditJWTExpiry(token) <= [[NSDate date] timeIntervalSince1970] + 300) return nil;
     return token;
 }
 
-// Recent failed mint attempts, keyed by username → unix time of the failure.
-// A dead web session fails the mint on every composer open, and each attempt
-// costs the full mint round-trip — remember the failure briefly and go
-// straight to the empty-stub fallback instead of repaying it every tap.
-static NSMutableDictionary<NSString *, NSNumber *> *sMintFailureAtByUser;
-static const NSTimeInterval kMintFailureCooldown = 60.0;
-
+// Guards the moderator-endpoint hold and the route-bearer mints in flight
+// below. The minted tokens themselves live in ApolloRedditTokenMint.
 static NSObject *ApolloWebJSONMintStateLock(void) {
     static NSObject *lock;
     static dispatch_once_t onceToken;
@@ -2146,178 +2379,80 @@ static NSObject *ApolloWebJSONMintStateLock(void) {
     return lock;
 }
 
-static BOOL ApolloWebJSONMintFailedRecentlyForUser(NSString *username) {
-    @synchronized (ApolloWebJSONMintStateLock()) {
-        NSTimeInterval failedAt = [sMintFailureAtByUser[username] doubleValue];
-        return failedAt > 0 && [[NSDate date] timeIntervalSince1970] - failedAt < kMintFailureCooldown;
-    }
+// The stored token_v2 cookie (a 24-hour JWT) routinely ages out while
+// reddit_session stays valid, and since 2026-07-22 www.reddit.com no longer
+// rotates it via Set-Cookie on page loads. So once it's stale, the bearer is
+// minted for Reddit's Android app client (ApolloRedditTokenMint), from the
+// same token service the Reddit website uses. A minted bearer is unproven until a fetch
+// with it succeeds: a dead session draws a 401 or an anonymous token.
+// Synchronous, at most a 3 s mint: background queues only.
+static NSString *ApolloWebJSONMintWebBearerForAccount(NSString *username) {
+    return ApolloRedditToken(username, ApolloRedditTokenClientAndroidApp, 3);
 }
-
-static void ApolloWebJSONRecordMintFailureForUser(NSString *username) {
-    @synchronized (ApolloWebJSONMintStateLock()) {
-        if (!sMintFailureAtByUser) sMintFailureAtByUser = [NSMutableDictionary dictionary];
-        sMintFailureAtByUser[username] = @([[NSDate date] timeIntervalSince1970]);
-    }
-}
-
-static void ApolloWebJSONClearMintFailureForUser(NSString *username) {
-    @synchronized (ApolloWebJSONMintStateLock()) {
-        [sMintFailureAtByUser removeObjectForKey:username];
-    }
-}
-
-// Freshly minted bearers, keyed by username. Kept in memory only — the
-// minted token is an OAuth bearer from accounts.reddit.com, not a cookie, so
-// it is never written into the persisted session header (which also means a
-// bad mint can never poison the stored cookies). Guarded by the mint state
-// lock; entries are dropped when their JWT exp approaches or when a fetch
-// proves them dead.
-static NSMutableDictionary<NSString *, NSString *> *sMintedBearerByUser;
 
 static NSString *ApolloWebJSONCachedMintedBearerForUser(NSString *username) {
+    return ApolloRedditCachedToken(username, ApolloRedditTokenClientAndroidApp);
+}
+
+static BOOL ApolloWebJSONMintFailedRecentlyForUser(NSString *username) {
+    return ApolloRedditTokenFailedRecently(username, ApolloRedditTokenClientAndroidApp);
+}
+
+// token_v2 values Reddit refused, so the next request mints instead of offering
+// the same one again (it stays in the stored cookie until it ages out). Mint
+// state lock.
+static NSMutableSet<NSString *> *sRefusedTokenV2;
+
+// The session's token_v2 while it's fresh and Reddit hasn't refused it.
+static NSString *ApolloWebJSONOfferableTokenV2ForSession(ApolloWebSessionEntry *session) {
+    NSString *tokenV2 = ApolloWebJSONUsableTokenV2ForSession(session);
+    if (tokenV2.length == 0) return nil;
     @synchronized (ApolloWebJSONMintStateLock()) {
-        NSString *token = sMintedBearerByUser[username];
-        if (token.length == 0) return nil;
-        if (ApolloWebJSONJWTExpiry(token) <= [[NSDate date] timeIntervalSince1970] + 300) {
-            [sMintedBearerByUser removeObjectForKey:username];
-            return nil;
-        }
-        return token;
+        return [sRefusedTokenV2 containsObject:tokenV2] ? nil : tokenV2;
     }
 }
 
-static void ApolloWebJSONStoreMintedBearerForUser(NSString *username, NSString *token) {
-    @synchronized (ApolloWebJSONMintStateLock()) {
-        if (!sMintedBearerByUser) sMintedBearerByUser = [NSMutableDictionary dictionary];
-        sMintedBearerByUser[username] = token;
-    }
-}
-
-static void ApolloWebJSONDropMintedBearerForUser(NSString *username) {
-    @synchronized (ApolloWebJSONMintStateLock()) {
-        [sMintedBearerByUser removeObjectForKey:username];
-    }
-}
-
-// Mint a fresh OAuth bearer for the web session. The stored token_v2 cookie
-// (~24h JWT) routinely ages out while reddit_session stays perfectly valid,
-// and as of 2026-07-22 www.reddit.com no longer rotates token_v2 via
-// Set-Cookie on HTML page loads (the strategy an earlier revision used), so
-// the replacement asks the same token service the Reddit web client uses:
-// POST accounts.reddit.com/api/access_token with the session cookie and the
-// public mweb client id ("ohXpoqrZYub1kg" — Basic auth, empty secret; it is
-// in every logged-out browser request, not a secret). A live session gets a
-// ~24h logged-in bearer in the JSON body (verified against
-// /r/…/api/link_flair_v2); a dead session draws a 401 or an anonymous token.
-// The anonymous one is refused below; anything else a fetch proves dead is
-// dropped by the caller's fetch-outcome gate — see ApolloWebJSONRescueFlairList.
-//
-// Serialized behind a lock; losers of a concurrent race reuse the winner's
-// cached bearer. Synchronous (bounded by the request timeout) — background
-// queues only; the rescue's main-thread bail guarantees that.
-static NSString *ApolloWebJSONMintWebBearerForAccount(NSString *username) {
-    static NSObject *mintLock;
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{ mintLock = [NSObject new]; });
-    @synchronized (mintLock) {
-        ApolloWebSessionEntry *session = ApolloWebSessionFor(username);
-        if (session.cookieHeader.length == 0) return nil;
-        NSString *cached = ApolloWebJSONCachedMintedBearerForUser(username);
-        if (cached) return cached; // a concurrent rescuer already minted
-        if (ApolloWebJSONMintFailedRecentlyForUser(username)) {
-            ApolloLog(@"[WebJSON] Skipping web-bearer mint for u/%@ — a recent attempt failed, backing off", username);
-            return nil;
-        }
-
-        // The probe fragment keeps the transport hooks' hands off this request
-        // (no rewrite, no expiry accounting, no bearer capture); it never
-        // reaches the wire.
-        NSURL *mintURL = ApolloWebJSONProbeURL([NSURL URLWithString:@"https://accounts.reddit.com/api/access_token"]);
-        NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:mintURL];
-        req.HTTPMethod = @"POST";
-        NSString *basic = [[@"ohXpoqrZYub1kg:" dataUsingEncoding:NSUTF8StringEncoding] base64EncodedStringWithOptions:0];
-        [req setValue:[@"Basic " stringByAppendingString:basic] forHTTPHeaderField:@"Authorization"];
-        [req setValue:session.cookieHeader forHTTPHeaderField:@"Cookie"];
-        [req setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
-        [req setValue:ApolloWebJSONBrowserUserAgent() forHTTPHeaderField:@"User-Agent"];
-        req.HTTPBody = [@"{\"scopes\":[\"*\"]}" dataUsingEncoding:NSUTF8StringEncoding];
-        req.HTTPShouldHandleCookies = NO;
-        // Small JSON exchange — same budget class as the media-hydration
-        // path's 2.5s per-request bound (failures are remembered above, so a
-        // dead session never repays this on every composer open).
-        req.timeoutInterval = 3;
-
-        dispatch_semaphore_t sema = dispatch_semaphore_create(0);
-        __block NSData *body = nil;
-        __block NSInteger status = 0;
-        [[[NSURLSession sharedSession] dataTaskWithRequest:req
-                                         completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
-            body = data;
-            if ([resp isKindOfClass:[NSHTTPURLResponse class]]) status = ((NSHTTPURLResponse *)resp).statusCode;
-            dispatch_semaphore_signal(sema);
-        }] resume];
-        if (dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC)) != 0) {
-            ApolloWebJSONRecordMintFailureForUser(username);
-            ApolloLog(@"[WebJSON] Web-bearer mint timed out for u/%@", username);
-            return nil;
-        }
-        if (status < 200 || status >= 300 || body.length == 0) {
-            ApolloWebJSONRecordMintFailureForUser(username);
-            ApolloLog(@"[WebJSON] Web-bearer mint failed for u/%@ (HTTP %ld)", username, (long)status);
-            return nil;
-        }
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
-        NSString *token = [json isKindOfClass:[NSDictionary class]] ? json[@"access_token"] : nil;
-        if (![token isKindOfClass:[NSString class]] || token.length == 0 ||
-            ApolloWebJSONJWTExpiry(token) <= [[NSDate date] timeIntervalSince1970] + 300) {
-            ApolloWebJSONRecordMintFailureForUser(username);
-            ApolloLog(@"[WebJSON] Web-bearer mint for u/%@ produced no usable token", username);
-            return nil;
-        }
-        // A signed-out cookie still gets HTTP 200 here, carrying an anonymous
-        // token (subject "loid…", no account id; checked live 2026-09-29). It
-        // can't act as the account, and on the moderator endpoints it's
-        // refused with a 403 that reads like a permissions error rather than a
-        // dead session, so it must never be cached as this account's bearer.
-        NSString *subject = ApolloWebJSONJWTClaims(token)[@"sub"];
-        if ([subject isKindOfClass:[NSString class]] && [subject hasPrefix:@"loid"]) {
-            ApolloWebJSONRecordMintFailureForUser(username);
-            ApolloLog(@"[WebJSON] Web-bearer mint for u/%@ returned a signed-out token — not using it", username);
-            return nil;
-        }
-        ApolloWebJSONStoreMintedBearerForUser(username, token);
-        ApolloLog(@"[WebJSON] Web-bearer mint for u/%@ succeeded (validated by the fetch that follows)", username);
-        return token;
-    }
-}
-
+// The website client's token both ways: token_v2 is issued to that client, and
+// the mint that replaces a stale one asks for the same client's
+// (ApolloRedditTokenClientWeb). One minted for Reddit's Android app client,
+// which this used to fall back to, is no stand-in: oauth.reddit.com answered it
+// with its 403 block page on every endpoint tried (flair lists, the flair
+// selector, widgets, modmail, the moderator lists, submit, the media lease)
+// while taking the website client's on each (checked 2026-11-25 on a
+// two-day-old account). Post search is the reverse, so the bearer routes below
+// keep the Android app client's.
 NSString *ApolloWebJSONKeylessOAuthBearer(NSString *username) {
     NSString *user = username.length ? username : ApolloActiveWebSessionUsername();
     if (user.length == 0) return nil;
+    // The API-Key-Free session only. ApolloRedditToken alone would also mint
+    // from the session an API-key account keeps for Reddit's web features.
     ApolloWebSessionEntry *session = ApolloWebSessionFor(user);
     if (session.cookieHeader.length == 0) return nil;
-    // token_v2 while it's still fresh, else a bearer minted from the accounts
-    // token service (ApolloWebJSONMintWebBearerForAccount) — the HTML-page-load
-    // rotation this used to rely on is dead upstream (see the mint's note).
-    return ApolloWebJSONUsableTokenV2ForSession(session) ?: ApolloWebJSONMintWebBearerForAccount(user);
+    return ApolloWebJSONOfferableTokenV2ForSession(session) ?: ApolloRedditToken(user, ApolloRedditTokenClientWeb, 3);
 }
 
-// Fetch-outcome feedback for ApolloWebJSONKeylessOAuthBearer callers: a 401/403
-// with a minted bearer is the signature of a dead session having been handed an
-// anonymous token (the mint itself can't tell). Drop the cached mint and
-// remember the failure so the next attempt backs off instead of re-minting a
-// doomed token. token_v2 bearers have nothing to drop — they age out of the
-// stored cookie header on their own. Pass the SAME username you gave
-// ApolloWebJSONKeylessOAuthBearer (nil/empty → the active account, matching its
-// fallback) so the mint cache, which keys on that string, resolves.
+// Fetch-outcome feedback for ApolloWebJSONKeylessOAuthBearer callers: Reddit
+// refused the bearer itself (a 401, or its 403 block page). A minted one is
+// dropped, so the next attempt mints another. No back-off on top: Houston and
+// Chat use the same token and don't ask for one either, a refusal here doesn't
+// say the session is dead, and a dead session's mint backs off by itself (it
+// gets a signed-out token). A token_v2 stays in the stored cookie until it
+// ages out, so it's remembered here and no longer offered. nil/empty username
+// means the active account, matching ApolloWebJSONKeylessOAuthBearer.
 void ApolloWebJSONInvalidateOAuthBearerForAccount(NSString *username, NSString *bearer) {
     NSString *user = username.length ? username : ApolloActiveWebSessionUsername();
     if (user.length == 0 || bearer.length == 0) return;
-    NSString *cached = ApolloWebJSONCachedMintedBearerForUser(user);
-    if (![cached isEqualToString:bearer]) return;
-    ApolloWebJSONDropMintedBearerForUser(user);
-    ApolloWebJSONRecordMintFailureForUser(user);
-    ApolloLog(@"[WebJSON] Dropped rejected web bearer for u/%@ (fetch outcome 401/403)", user);
+    if (ApolloRedditTokenRejected(user, ApolloRedditTokenClientWeb, bearer, NO)) return;
+    // Not the cached mint: the session's token_v2, or a minted token another
+    // request (Houston, Chat) has replaced since, which needs nothing.
+    NSString *tokenV2 = ApolloWebJSONCookieValueFromHeader(ApolloWebSessionFor(user).cookieHeader ?: @"", @"token_v2");
+    if (![tokenV2 isEqualToString:bearer]) return;
+    @synchronized (ApolloWebJSONMintStateLock()) {
+        if (!sRefusedTokenV2) sRefusedTokenV2 = [NSMutableSet set];
+        if (sRefusedTokenV2.count > 16) [sRefusedTokenV2 removeAllObjects];
+        [sRefusedTokenV2 addObject:bearer];
+    }
+    ApolloLog(@"[WebJSON] u/%@'s token_v2 was refused; minting a website token from now on", user.lowercaseString);
 }
 
 #pragma mark - Web bearer for OAuth-only moderator endpoints
@@ -2337,19 +2472,68 @@ static BOOL ApolloWebJSONWebBearerHeldForUser(NSString *key) {
     }
 }
 
+// What ApolloWebJSONKeylessOAuthBearer would return, without its mint: the
+// website client's token (see there for why not the Android app client's).
 NSString *ApolloWebJSONReadyWebBearer(NSString *username) {
     NSString *key = username.lowercaseString;
     if (key.length == 0 || ApolloWebJSONWebBearerHeldForUser(key)) return nil;
     ApolloWebSessionEntry *session = ApolloWebSessionFor(key);
     if (session.cookieHeader.length == 0) return nil;
-    return ApolloWebJSONUsableTokenV2ForSession(session) ?: ApolloWebJSONCachedMintedBearerForUser(key);
+    return ApolloWebJSONOfferableTokenV2ForSession(session) ?: ApolloRedditCachedToken(key, ApolloRedditTokenClientWeb);
 }
 
 BOOL ApolloWebJSONWebBearerNeedsMint(NSString *username) {
     NSString *key = username.lowercaseString;
     if (key.length == 0 || ApolloWebSessionFor(key) == nil) return NO;
-    if (ApolloWebJSONWebBearerHeldForUser(key) || ApolloWebJSONMintFailedRecentlyForUser(key)) return NO;
+    if (ApolloWebJSONWebBearerHeldForUser(key) || ApolloRedditTokenFailedRecently(key, ApolloRedditTokenClientWeb)) return NO;
     return ApolloWebJSONReadyWebBearer(key).length == 0;
+}
+
+#pragma mark - Minted bearer for bearer routes
+
+// Routes with bearer auth (ApolloWebJSONRoutes.h) need a bearer Reddit's
+// oauth.reddit.com doesn't treat as the website client's: it refuses post
+// search for those (cid 0R-WAMhuoo-MyQ, which token_v2 is) and accepts ones
+// minted for the mobile client (ApolloWebJSONMintWebBearerForAccount). So only
+// a minted bearer counts, never token_v2. The rewrite can't wait for a mint,
+// so the bearer is minted ahead of time in the background, and a request with
+// none on hand goes by its next route.
+NSString *ApolloWebJSONReadyRouteBearer(NSString *username) {
+    NSString *key = username.lowercaseString;
+    if (key.length == 0 || ApolloWebSessionFor(key).cookieHeader.length == 0) return nil;
+    return ApolloWebJSONCachedMintedBearerForUser(key);
+}
+
+// Lowercased usernames with a mint queued here; mint state lock.
+static NSMutableSet<NSString *> *sRouteBearerMintsInFlight;
+
+void ApolloWebJSONPrepareRouteBearer(NSString *username) {
+    if (!ApolloWebJSONRouteTableUsesBearerAuth()) return;
+    NSString *key = (username.length ? username : ApolloActiveWebSessionUsername()).lowercaseString;
+    if (key.length == 0 || ApolloWebSessionFor(key).cookieHeader.length == 0) return;
+    if (ApolloWebJSONCachedMintedBearerForUser(key) || ApolloWebJSONMintFailedRecentlyForUser(key)) return;
+    @synchronized (ApolloWebJSONMintStateLock()) {
+        if (!sRouteBearerMintsInFlight) sRouteBearerMintsInFlight = [NSMutableSet set];
+        if ([sRouteBearerMintsInFlight containsObject:key]) return;
+        [sRouteBearerMintsInFlight addObject:key];
+    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        BOOL minted = ApolloWebJSONMintWebBearerForAccount(key).length > 0;
+        @synchronized (ApolloWebJSONMintStateLock()) {
+            [sRouteBearerMintsInFlight removeObject:key];
+        }
+        ApolloLog(@"[WebJSON] %@ a bearer for u/%@'s bearer routes", minted ? @"Minted" : @"Could not mint", key);
+    });
+}
+
+// Route choice asks this for every bearer route it considers. Not ready starts
+// a mint, so a later request can use the route.
+__attribute__((constructor)) static void ApolloWebJSONRegisterRouteBearer(void) {
+    ApolloWebJSONRouteSetBearerReadyHandler(^BOOL(NSString *account) {
+        if (ApolloWebJSONReadyRouteBearer(account).length > 0) return YES;
+        ApolloWebJSONPrepareRouteBearer(account);
+        return NO;
+    });
 }
 
 static void ApolloWebJSONNoteWebBearerResponse(NSURLRequest *request, NSHTTPURLResponse *http) {
@@ -2365,8 +2549,8 @@ static void ApolloWebJSONNoteWebBearerResponse(NSURLRequest *request, NSHTTPURLR
     NSString *authorization = [request valueForHTTPHeaderField:@"Authorization"];
     NSRange bearerRange = [authorization rangeOfString:@"Bearer " options:NSCaseInsensitiveSearch | NSAnchoredSearch];
     NSString *bearer = bearerRange.location != NSNotFound ? [authorization substringFromIndex:NSMaxRange(bearerRange)] : nil;
-    // Drops (and backs off) a minted bearer; token_v2 can't be dropped, which
-    // is what the hold is for.
+    // Drops a minted bearer, and stops offering a token_v2 Reddit refused;
+    // the hold covers the requests in between.
     ApolloWebJSONInvalidateOAuthBearerForAccount(key, bearer);
     @synchronized (ApolloWebJSONMintStateLock()) {
         if (!sWebBearerHeldUntilByUser) sWebBearerHeldUntilByUser = [NSMutableDictionary dictionary];
@@ -2392,15 +2576,16 @@ NSArray *ApolloWebJSONRescueFlairList(NSHTTPURLResponse *response) {
     NSString *username = ApolloWebJSONAccountFromURL(failedURL) ?: ApolloActiveWebSessionUsername();
     if (username.length == 0) return nil;
 
-    // Resolve the account's own OAuth bearer (fresh token_v2, else a minted
-    // accounts-service bearer). A minted bearer is unproven until the fetch
-    // below succeeds — a dead session can yield an anonymous token, so the
-    // 401/403 outcome is what decides whether it "worked". `minted` (a bearer
-    // that came from the mint, not the token_v2 cookie) drives that outcome
-    // handling; the mint cache is the source of truth for it.
+    // Resolve the account's own OAuth bearer (fresh token_v2, else one minted
+    // for the same website client: ApolloWebJSONKeylessOAuthBearer). A minted
+    // bearer is unproven until the fetch below succeeds — a dead session can
+    // yield an anonymous token, so the outcome is what decides whether it
+    // "worked". `minted` (a bearer that came from the mint, not the token_v2
+    // cookie) drives that outcome handling; the mint cache is the source of
+    // truth for it.
     NSString *token = ApolloWebJSONKeylessOAuthBearer(username);
     if (token.length == 0) return nil;
-    BOOL minted = [token isEqualToString:ApolloWebJSONCachedMintedBearerForUser(username)];
+    BOOL minted = [token isEqualToString:ApolloRedditCachedToken(username, ApolloRedditTokenClientWeb)];
 
     // Same path + query as the failed www request, back on the oauth host.
     NSURLComponents *components = [NSURLComponents componentsWithURL:failedURL resolvingAgainstBaseURL:NO];
@@ -2419,10 +2604,14 @@ NSArray *ApolloWebJSONRescueFlairList(NSHTTPURLResponse *response) {
     dispatch_semaphore_t sema = dispatch_semaphore_create(0);
     __block NSData *body = nil;
     __block NSInteger status = 0;
+    __block NSHTTPURLResponse *http = nil;
     [[[NSURLSession sharedSession] dataTaskWithRequest:req
                                      completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         body = data;
-        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) status = ((NSHTTPURLResponse *)resp).statusCode;
+        if ([resp isKindOfClass:[NSHTTPURLResponse class]]) {
+            http = (NSHTTPURLResponse *)resp;
+            status = http.statusCode;
+        }
         dispatch_semaphore_signal(sema);
     }] resume];
     // A timed-out fetch is a network verdict, not a session one — no failure
@@ -2432,13 +2621,16 @@ NSArray *ApolloWebJSONRescueFlairList(NSHTTPURLResponse *response) {
         return nil;
     }
     if (status == 401 || status == 403) {
-        // A minted bearer that doesn't authenticate is the signature of a dead
-        // session handed an anonymous token — drop it and remember the failure
-        // so the next opens don't repay the mint cost immediately. No-op for a
-        // token_v2 bearer (it isn't the cached mint). Nothing was persisted.
-        ApolloWebJSONInvalidateOAuthBearerForAccount(username, token);
+        // A 401, or Reddit's 403 block page, refuses the bearer itself: a
+        // minted one is dropped, so the next open mints another, and a
+        // token_v2 isn't offered again. A 403 with a JSON body is Reddit's
+        // answer about this subreddit's flair and says nothing about the
+        // bearer, which the sidebar, the media lease, a refused post's resend,
+        // Houston and Chat share.
+        BOOL bearerRefused = status == 401 || ApolloWebJSONRouteResponseIsBlockPage(http);
+        if (bearerRefused) ApolloWebJSONInvalidateOAuthBearerForAccount(username, token);
         ApolloLog(@"[WebJSON] Flair rescue got HTTP %ld for %@%@", (long)status, failedURL.path,
-                  minted ? @" with a freshly minted bearer — treating the web session as signed out" : @"");
+                  !bearerRefused ? @"" : minted ? @" — the minted bearer was refused" : @" — token_v2 was refused");
         return nil;
     }
     if (status != 200 || body.length == 0) {
@@ -2448,7 +2640,7 @@ NSArray *ApolloWebJSONRescueFlairList(NSHTTPURLResponse *response) {
     if (minted) {
         // 200 from oauth proves the minted bearer really is signed in — safe
         // to forget any remembered failure for this account.
-        ApolloWebJSONClearMintFailureForUser(username);
+        ApolloRedditTokenConfirmed(username, ApolloRedditTokenClientWeb);
     }
     id json = [NSJSONSerialization JSONObjectWithData:body options:0 error:NULL];
     if (![json isKindOfClass:[NSArray class]]) {

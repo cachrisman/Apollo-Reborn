@@ -69,13 +69,18 @@
 
 #import "ApolloWebJSON.h"
 #import "ApolloWebJSONRoutes.h"
+#import "ApolloWebJSONFriends.h"
 #import "ApolloToast.h"
 #import "ApolloWebJSONRouteUpdates.h"
 #import "ApolloState.h"
 #import "ApolloCommon.h"
+#import "ApolloRedditTracking.h"
 #import "ApolloUserProfileCache.h"
 #import "ApolloWebSessionStore.h"
+#import "ApolloAccountSuspension.h"
 #import "ApolloReduceRateLimiting.h"
+#import "ApolloAllPlusNSFW.h"
+#import "ApolloSubscriptionRefreshGuard.h"
 
 // Minimal surface of Apollo's RedditKit classes used here. Real definitions live
 // in Headers/ObjC/{RDKClient,RDKOAuthCredential,RDKAccessToken}.h (not on the
@@ -616,24 +621,41 @@ void ApolloWebJSONSeedBearerRegistryFromDisk(void) {
     if (seeded > 0) ApolloLog(@"[WebJSON][identity] Seeded bearer registry from disk (%lu account(s))", (unsigned long)seeded);
 }
 
-BOOL ApolloWebJSONDiskAccountHasRealCredential(NSString *username) {
-    if (username.length == 0) return NO;
+// The Valet sensitive dicts persisted for `username` (case-insensitive), one per
+// matching RedditAccounts2 entry — normally one, more if the blobs hold duplicates.
+static NSArray<NSDictionary *> *ApolloWebJSONDiskSensitiveEntriesForUsername(NSString *username) {
+    if (username.length == 0) return @[];
     NSString *lowerUsername = username.lowercaseString;
     NSUserDefaults *group = [[NSUserDefaults alloc] initWithSuiteName:kApolloGroupSuite];
     id accountsObj = ApolloWebJSONUnarchive([group objectForKey:@"RedditAccounts2"]);
     NSArray *accounts = [accountsObj isKindOfClass:[NSArray class]] ? accountsObj : @[];
-    if (accounts.count == 0) return NO;
+    if (accounts.count == 0) return @[];
     NSArray<NSDictionary *> *valet = ApolloWebJSONReadValetAccountsArray(NULL) ?: @[];
 
+    NSMutableArray<NSDictionary *> *entries = [NSMutableArray array];
     for (NSUInteger i = 0; i < accounts.count && i < valet.count; i++) {
         if (![ApolloWebJSONUsernameAtIndex(accounts, i) isEqualToString:lowerUsername]) continue;
-        NSDictionary *sensitive = [valet[i] isKindOfClass:[NSDictionary class]] ? valet[i] : nil;
+        if ([valet[i] isKindOfClass:[NSDictionary class]]) [entries addObject:valet[i]];
+    }
+    return entries;
+}
+
+BOOL ApolloWebJSONDiskAccountHasRealCredential(NSString *username) {
+    for (NSDictionary *sensitive in ApolloWebJSONDiskSensitiveEntriesForUsername(username)) {
         NSString *accessToken  = [sensitive[@"accessToken"]  isKindOfClass:[NSString class]] ? sensitive[@"accessToken"]  : nil;
         NSString *refreshToken = [sensitive[@"refreshToken"] isKindOfClass:[NSString class]] ? sensitive[@"refreshToken"] : nil;
         if (refreshToken.length > 0) return YES;
         if (accessToken.length > 0 && !ApolloWebJSONBearerIsSynthetic(accessToken)) return YES;
     }
     return NO;
+}
+
+NSString *ApolloWebJSONDiskAccountRefreshToken(NSString *username) {
+    for (NSDictionary *sensitive in ApolloWebJSONDiskSensitiveEntriesForUsername(username)) {
+        NSString *refreshToken = [sensitive[@"refreshToken"] isKindOfClass:[NSString class]] ? sensitive[@"refreshToken"] : nil;
+        if (refreshToken.length > 0) return refreshToken;
+    }
+    return nil;
 }
 
 // One-shot launch repair for installs poisoned by the pre-fix cross-account
@@ -904,12 +926,129 @@ static id ApolloWebJSONThingProperty(id thing, SEL selector) {
 %end
 
 // The web-session account ApolloWebJSONRewriteRequest will attribute a request
-// from `client` to: the same resolution, run on the client's credential because
-// the request doesn't exist yet. nil for an OAuth account.
+// from `client` to, before its request exists or it has installed a credential.
+// Resolve its own identity first, then the bearer's owner for anonymous clients.
+// nil for an OAuth account.
 static NSString *ApolloWebJSONWebSessionUsernameForClient(RDKClient *client) {
     if (!client || !sWebJSONEnabled) return nil;
+    // A newly restored client may not have installed its synthetic credential
+    // yet. Its first moderator request still needs a bearer before the
+    // transport runs.
+    // Resolve named clients from their own identity, never the active account.
+    NSString *username = ApolloWebJSONClientUsername(client);
+    if (username.length > 0) return ApolloWebSessionFor(username) ? username : nil;
     id credential = [client respondsToSelector:@selector(authorizationCredential)] ? [client authorizationCredential] : nil;
     return ApolloWebJSONWebSessionUsernameForBearer(ApolloWebJSONCredentialTokenString(credential));
+}
+
+#pragma mark - Add / Remove Friend (API-Key-Free, issue #1787)
+
+// Apollo's profile menu calls -addFriendWithUsername:completion: (0x100041330)
+// and -removeFriendWithUsername:completion: (0x1000418d0), which RedditKit
+// sends as PUT / DELETE /api/v1/me/friends/<name>. For a cookie account the
+// transport sends those to www.reddit.com, which answers its 403 block page;
+// RedditKit passes that on with no error and Apollo's check is only
+// `error == nil` (0x1001098e8), so the profile said "Added friend!", the menu
+// turned to Remove Friend, and the friend was gone after a relaunch. Sends the
+// web's own POST /api/friend or /api/unfriend instead (ApolloWebJSONFriends.h)
+// through -postPath:, which the cookie transport routes like any other /api/
+// write. Apollo's block is RedditKit's (response, object, error), the same one
+// -postPath: and -getPath: take, so it's passed on wrapped, not adapted.
+// An API-key account keeps RedditKit's own request (its PUT and DELETE work on
+// oauth.reddit.com). Main thread (Apollo's menu action); RedditKit calls the
+// completions on the main queue.
+
+typedef void (^ApolloWebJSONFriendCompletion)(NSHTTPURLResponse *, id, NSError *);
+
+// RedditKit's GET and POST. Both hand their block straight to
+// -taskWithMethod:... (0x100008fcc, 0x100008fe4), like -putPath: and
+// -deletePath: do.
+@interface RDKClient (ApolloWebJSONFriendWrites)
+- (id)getPath:(NSString *)path parameters:(id)parameters completion:(ApolloWebJSONFriendCompletion)completion;
+- (id)postPath:(NSString *)path parameters:(id)parameters completion:(ApolloWebJSONFriendCompletion)completion;
+@end
+
+// Lowercased web-session username -> that account's t2_ fullname, learned from
+// /api/me.json the first time the account adds or removes a friend in a launch
+// (its currentUser reads "t2_(null)": www's /api/v1/me has no id). An
+// account's id never changes, so an entry never goes stale; one per account.
+static NSMutableDictionary<NSString *, NSString *> *ApolloWebJSONFriendContainers(void) {
+    static NSMutableDictionary<NSString *, NSString *> *containers;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ containers = [NSMutableDictionary dictionary]; });
+    return containers;
+}
+
+static NSError *ApolloWebJSONFriendError(NSInteger status, NSString *message) {
+    return [NSError errorWithDomain:@"ApolloWebJSONFriends"
+                               code:(status >= 400 ? status : 1)
+                           userInfo:@{NSLocalizedDescriptionKey: message}];
+}
+
+static id ApolloWebJSONPostFriendWrite(RDKClient *client, NSString *sessionUsername, NSString *name,
+                                       NSString *container, BOOL add, ApolloWebJSONFriendCompletion original) {
+    NSString *verb = add ? @"Add" : @"Remove";
+    NSString *path = add ? ApolloWebJSONFriendAddPath : ApolloWebJSONFriendRemovePath;
+    NSDictionary *parameters = ApolloWebJSONFriendWriteParameters(name, container);
+    ApolloWebJSONFriendCompletion wrapped = ^(NSHTTPURLResponse *response, id object, NSError *error) {
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? response.statusCode : 0;
+        NSString *failure = error ? nil : ApolloWebJSONFriendWriteFailureMessage(status, object);
+        ApolloLog(@"[WebJSON] %@ Friend for u/%@ via POST /%@: HTTP %ld, %@", verb, sessionUsername, path,
+                  (long)status, error ? [NSString stringWithFormat:@"error %ld", (long)error.code]
+                                      : (failure ?: @"applied"));
+        // A refusal must not reach Apollo as success (it would say "Added
+        // friend!" again); with an error Apollo shows its own error banner.
+        if (original) original(response, object, failure ? ApolloWebJSONFriendError(status, failure) : error);
+    };
+    ApolloLog(@"[WebJSON] %@ Friend for u/%@: sending POST /%@ (www refuses /api/v1/me/friends for the cookie)",
+              verb, sessionUsername, path);
+    return [client postPath:path parameters:parameters completion:wrapped];
+}
+
+// YES when the write was taken over (*outTask is what Apollo gets back: the
+// /api/me.json lookup's task when the id isn't known yet. Both Apollo callers,
+// 0x1007b4b04 and 0x1007b4e34, discard it). NO leaves RedditKit's own request
+// in place: an API-key account, or no username to send.
+static BOOL ApolloWebJSONSendFriendWrite(RDKClient *client, id username, BOOL add, id completion, id *outTask) {
+    NSString *sessionUsername = ApolloWebJSONWebSessionUsernameForClient(client);
+    if (sessionUsername.length == 0) return NO;
+    NSString *name = [username isKindOfClass:[NSString class]] ? username : nil;
+    if (name.length == 0) return NO;
+    NSString *accountKey = sessionUsername.lowercaseString;
+    ApolloWebJSONFriendCompletion original = completion;
+
+    // The client's own account, never the active one: Apollo hands the call to
+    // the client of the account whose menu was used.
+    NSString *container = ApolloWebJSONThingProperty([client currentUser], @selector(fullName));
+    if (!ApolloWebJSONFriendWriteParameters(name, container)) {
+        @synchronized (ApolloWebJSONFriendContainers()) { container = ApolloWebJSONFriendContainers()[accountKey]; }
+    }
+    if (container) {
+        id task = ApolloWebJSONPostFriendWrite(client, sessionUsername, name, container, add, original);
+        if (outTask) *outTask = task;
+        return YES;
+    }
+
+    NSString *verb = add ? @"Add" : @"Remove";
+    ApolloLog(@"[WebJSON] %@ Friend for u/%@: looking up the account id first (/api/me.json)", verb, sessionUsername);
+    id task = [client getPath:@"api/me.json" parameters:nil
+                   completion:^(NSHTTPURLResponse *response, id object, NSError *error) {
+        NSString *fullName = error ? nil : ApolloWebJSONFriendAccountFullNameFromMe(object, sessionUsername);
+        if (fullName) {
+            @synchronized (ApolloWebJSONFriendContainers()) { ApolloWebJSONFriendContainers()[accountKey] = fullName; }
+            ApolloWebJSONPostFriendWrite(client, sessionUsername, name, fullName, add, original);
+            return;
+        }
+        NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? response.statusCode : 0;
+        ApolloLog(@"[WebJSON] %@ Friend for u/%@: no account id from /api/me.json (HTTP %ld%@), not sent",
+                  verb, sessionUsername, (long)status,
+                  error ? [NSString stringWithFormat:@", error %ld", (long)error.code] : @"");
+        // Without the id Reddit would accept the form and friend nobody, so
+        // nothing is sent and Apollo hears it failed.
+        if (original) original(response, object, error ?: ApolloWebJSONFriendError(status, @"Couldn't read your account id"));
+    }];
+    if (outTask) *outTask = task;
+    return YES;
 }
 
 // Set on the main thread while a request is re-sent after its web-bearer mint,
@@ -999,70 +1138,78 @@ static BOOL ApolloWebJSONRequestIsSubscriptionWalk(NSString *method, NSString *p
         && [ApolloWebJSONBarePath(path) hasPrefix:@"subreddits/mine/subscriber"];
 }
 
-// A walk cut short still reaches AccountManager's completion, which replaces
-// RDKUser.subscribedSubreddits with the pages it had: in issue #1409's log one
-// refused page (HTTP 429, the session's budget spent) turned 1,935 subscriptions
-// into 947, and the sidebar stayed that way until a later walk got through.
-// Noted when a page of the walk fails, in the same completion chain that sets
-// the list (RedditKit's block and AccountManager's closure run synchronously
-// from it), and consumed by the setter hook below: a shorter list arriving
-// right after a failed page is the cut-short walk, so the account keeps the
-// list it had. Lowercased username and the time the page failed, under the
-// lock; the window is short so an unrelated shorter list later (an
-// unsubscribe from Apollo's own code) is never held back.
-static NSObject *ApolloWebJSONSubscriptionWalkLock(void) {
-    static NSObject *lock;
+// A subscription refresh that fails still reaches AccountManager's timer
+// completion, which stores whatever pages it had: nothing when the first page
+// fails (#1635: the subreddit list loses every subscription until a pull to
+// refresh), part of the list when a later one does (#1409: 1,935 became 947).
+// Every account, API key or not. Mechanism and binary addresses:
+// ApolloSubscriptionRefreshGuard.h.
+//
+// The account a walk belongs to: the web session's user for an API-Key-Free
+// account, else the client's signed-in user. nil for anything else.
+static NSString *ApolloSubscriptionWalkUsername(RDKClient *client, NSString *webSessionUsername,
+                                                NSString *method, NSString *path) {
+    if (!ApolloWebJSONRequestIsSubscriptionWalk(method, path)) return nil;
+    if (webSessionUsername.length > 0) return webSessionUsername;
+    RDKUser *user = [client currentUser];
+    return [user isKindOfClass:objc_getClass("RDKUser")] && user.username.length > 0 ? user.username : nil;
+}
+
+// At most one "page failed" line a minute per account: while offline, Apollo's
+// subreddit list retries its own walk every 5 seconds (FUN_10063b574).
+static BOOL ApolloSubscriptionWalkShouldLogFailure(NSString *username) {
+    static NSMutableDictionary<NSString *, NSDate *> *lastLogged;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ lock = [NSObject new]; });
-    return lock;
-}
-static NSString *sApolloWebJSONFailedWalkUser;
-static NSTimeInterval sApolloWebJSONFailedWalkAt;
-static const NSTimeInterval kApolloWebJSONFailedWalkWindow = 3.0;
-
-static void ApolloWebJSONNoteSubscriptionWalkFailed(NSString *username, NSHTTPURLResponse *response, NSError *error) {
-    if (username.length == 0) return;
-    @synchronized (ApolloWebJSONSubscriptionWalkLock()) {
-        sApolloWebJSONFailedWalkUser = username.lowercaseString;
-        sApolloWebJSONFailedWalkAt = [NSDate timeIntervalSinceReferenceDate];
+    dispatch_once(&once, ^{ lastLogged = [NSMutableDictionary dictionary]; });
+    NSString *key = username.lowercaseString;
+    NSDate *now = [NSDate date];
+    @synchronized (lastLogged) {
+        NSDate *last = lastLogged[key];
+        if (last && [now timeIntervalSinceDate:last] < 60) return NO;
+        lastLogged[key] = now;
     }
-    ApolloLog(@"[WebJSON] A page of u/%@'s subscription refresh failed (HTTP %ld%@); keeping the list it had if the refresh stops here",
-              username, (long)response.statusCode, error ? [@", " stringByAppendingString:error.localizedDescription ?: @"error"] : @"");
-}
-
-// YES when `list` is the remainder of a walk that just failed for this user
-// and the current list is longer: the caller keeps the current list.
-static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSArray *list) {
-    NSString *failedUser = nil;
-    @synchronized (ApolloWebJSONSubscriptionWalkLock()) {
-        if (sApolloWebJSONFailedWalkUser &&
-            [NSDate timeIntervalSinceReferenceDate] - sApolloWebJSONFailedWalkAt <= kApolloWebJSONFailedWalkWindow) {
-            failedUser = sApolloWebJSONFailedWalkUser;
-        }
-    }
-    if (!failedUser) return NO;
-    NSString *username = user.username.lowercaseString;
-    NSArray *current = user.subscribedSubreddits;
-    NSString *declined = nil;
-    if (username.length > 0 && ![username isEqualToString:failedUser]) declined = [@"another account: u/" stringByAppendingString:username];
-    else if (![current isKindOfClass:[NSArray class]] || current.count == 0) declined = @"no list to keep";
-    else if ([list isKindOfClass:[NSArray class]] && list.count >= current.count) declined = @"the new list is not shorter";
-    if (declined) {
-        ApolloLog(@"[WebJSON] Subscription list set after u/%@'s failed page, letting it through (%@: %lu -> %lu)",
-                  failedUser, declined, (unsigned long)current.count, (unsigned long)[list isKindOfClass:[NSArray class]] ? list.count : 0);
-        return NO;
-    }
-    @synchronized (ApolloWebJSONSubscriptionWalkLock()) {
-        sApolloWebJSONFailedWalkUser = nil;
-    }
-    ApolloLog(@"[WebJSON] Kept u/%@'s %lu subscriptions: the refresh stopped after %lu because a page failed",
-              failedUser, (unsigned long)current.count, (unsigned long)[list isKindOfClass:[NSArray class]] ? list.count : 0);
     return YES;
+}
+
+// Hands a page of a subscriptions walk to its completion. A failed page (an
+// error, or an HTTP error status RedditKit let through) is delivered inside the
+// guard's scope, so the list it cuts short can be refused by the setter below.
+static void ApolloSubscriptionWalkDeliver(NSString *walkUsername, NSHTTPURLResponse *response, NSError *error,
+                                          void (NS_NOESCAPE ^deliver)(void)) {
+    NSInteger status = [response isKindOfClass:[NSHTTPURLResponse class]] ? response.statusCode : 0;
+    if (walkUsername.length == 0 || (!error && status < 400)) {
+        deliver();
+        return;
+    }
+    if (ApolloSubscriptionWalkShouldLogFailure(walkUsername)) {
+        ApolloLog(@"[SubscriptionRefresh] A page of u/%@'s subscriptions failed (HTTP %ld%@); keeping the list the account had if the refresh stops here",
+                  walkUsername, (long)status,
+                  error ? [NSString stringWithFormat:@", %@ %ld", error.domain, (long)error.code] : @"");
+    }
+    ApolloSubscriptionRefreshDeliverFailedPage(walkUsername, deliver);
 }
 
 %hook RDKUser
 - (void)setSubscribedSubreddits:(NSArray *)list {
-    if (ApolloWebJSONKeepSubscriptionListAfterFailedWalk(self, list)) return;
+    NSArray *current = self.subscribedSubreddits;
+    NSUInteger currentCount = [current isKindOfClass:[NSArray class]] ? current.count : 0;
+    NSUInteger newCount = [list isKindOfClass:[NSArray class]] ? list.count : 0;
+    switch (ApolloSubscriptionRefreshDecideList(self.username, current, list)) {
+        case ApolloSubscriptionListDecisionKeep:
+            ApolloLog(@"[SubscriptionRefresh] Kept u/%@'s %lu subscriptions: the refresh stopped at %lu because a page failed",
+                      self.username, (unsigned long)currentCount, (unsigned long)newCount);
+            return;
+        case ApolloSubscriptionListDecisionApplyNothingToKeep:
+            ApolloLog(@"[SubscriptionRefresh] u/%@'s refresh failed but there's no list to keep; storing its %lu",
+                      self.username, (unsigned long)newCount);
+            break;
+        case ApolloSubscriptionListDecisionApplyNotShorter:
+            ApolloLog(@"[SubscriptionRefresh] u/%@'s refresh failed but its list isn't shorter (%lu -> %lu); storing it",
+                      self.username, (unsigned long)currentCount, (unsigned long)newCount);
+            break;
+        case ApolloSubscriptionListDecisionApply:
+            break;
+    }
     %orig;
 }
 %end
@@ -1074,7 +1221,13 @@ static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSAr
     completion:(void (^)(NSHTTPURLResponse *, id, NSError *))completion {
     NSUInteger routesTried = sApolloWebJSONRoutesTriedForSend;
     sApolloWebJSONRoutesTriedForSend = 0;
-    if (!completion) return %orig;
+    // Reddit Tracking: the logged-out token request (the one caller that sends a
+    // device_id, -retrieveAccessTokenForApplicationOnlyWithCompletion:, reaches
+    // this through -postPath:parameters:completion:) leaves this phone's vendor
+    // ID out unless Send Device ID is on. Every other request's parameters come
+    // back untouched (ApolloRedditTracking.h).
+    parameters = ApolloRedditTrackingTokenParameters(parameters);
+    if (!completion) return %orig(method, path, parameters, completion);
     // OAuth-only moderator endpoints (removal reasons, modactions) go to
     // oauth.reddit.com with the account's web bearer (ApolloWebJSONRewriteRequest),
     // but the transport can only use a bearer that's already on hand. The first
@@ -1108,18 +1261,57 @@ static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSAr
     }
     NSString *requestMethod = [method copy];
     NSString *requestPath = [path copy];
-    NSString *username = ApolloWebJSONShouldActForClient(self) ? ApolloWebJSONClientUsername(self) : nil;
+    // Whether the API-Key-Free layer reads for this client. Not the same as
+    // having a username: the anonymous app-only client reads as the active web
+    // session without one (ApolloWebJSONShouldActForClient).
+    BOOL keylessClient = ApolloWebJSONShouldActForClient(self);
+    NSString *username = keylessClient ? ApolloWebJSONClientUsername(self) : nil;
+    // API-key accounts: /api/info and /api/morechildren go by their /.json form
+    // once oauth.reddit.com refused their usual path this launch (below).
+    if (!keylessClient) requestPath = ApolloOAuthReadPathToSend(requestMethod, requestPath);
     ApolloWebJSONCheckAccountSession(username);
     // API-Key-Free account listings: 100 per page (ApolloWebJSONParametersForAccountRead).
     parameters = ApolloWebJSONParametersForAccountRead(username, requestMethod, requestPath, parameters);
     RDKClient *client = self;
     id sentParameters = parameters;
+    // The account this client reads for, API-key or API-Key-Free, for the
+    // suspension check on its own account object below.
+    NSString *ownUsername = username ?: ApolloWebJSONClientUsername(self);
+    // Every account's subscriptions walk (#1635), not only API-Key-Free ones.
+    NSString *walkUsername = ApolloSubscriptionWalkUsername(self, username, requestMethod, requestPath);
     void (^wrapped)(NSHTTPURLResponse *, id, NSError *) = ^(NSHTTPURLResponse *response, id object, NSError *error) {
+        // API-key accounts (#1608, #1615): oauth.reddit.com answers some keys'
+        // /api/info and /api/morechildren with Reddit's block page, which
+        // RedditKit reads as no answer and no error, so "more replies" puts its
+        // label back and loads nothing. The same read in its /.json form is
+        // still answered (ApolloWebJSONRoutes.h): send it once more that way,
+        // and only that answer reaches the caller. API-Key-Free clients keep
+        // their route table below, the anonymous app-only one included.
+        if (!keylessClient) {
+            BOOL refused = NO;
+            NSString *retryPath = ApolloOAuthReadPathAfterResponse(requestMethod, requestPath, response, &refused);
+            if (retryPath) {
+                ApolloWebJSONLogRouteOutcomeOnce(requestMethod, requestPath, [NSString stringWithFormat:
+                    @"oauth.reddit.com sent this API key Reddit's block page; sending it as %@ from now on", retryPath]);
+                [client taskWithMethod:requestMethod path:retryPath parameters:sentParameters completion:completion];
+                return;
+            }
+            if (refused) {
+                ApolloWebJSONLogRouteOutcomeOnce(requestMethod, requestPath,
+                    @"oauth.reddit.com sent this API key Reddit's block page for the /.json form too");
+            }
+        }
         // A read that has another route gets sent again on it, at most once per
         // route, and only the last answer reaches the caller. Writes never get
-        // here (ApolloWebJSONRouteRequestMayRetry).
+        // here (ApolloWebJSONRouteRequestMayRetry). A bearer route's 401 is a
+        // refusal of its minted bearer, which ApolloWebJSONNoteResponse has
+        // dropped, so it moves on too.
         NSInteger usedRoute = response ? ApolloWebJSONRouteFromURL(response.URL) : -1;
-        if (username && sWebJSONEnabled && ApolloWebJSONRouteResponseIsBlockPage(response)
+        BOOL bearerRefused = usedRoute >= 0 && response.statusCode == 401
+            && ApolloWebJSONRouteGetAuth((ApolloWebJSONRoute)usedRoute) == ApolloWebJSONRouteAuthBearer;
+        // A refusal is the block page or, on old.reddit.com, Old Reddit's
+        // sign-in gate (a 200 HTML page RedditKit can't read).
+        if (username && sWebJSONEnabled && (ApolloWebJSONRouteResponseIsRefusal(response) || bearerRefused)
             && ApolloWebJSONRouteRequestMayRetry(requestMethod, requestPath)) {
             NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
             // The response URL carries the route the rewrite stamped; without it,
@@ -1128,9 +1320,10 @@ static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSAr
             NSUInteger tried = routesTried | (usedRoute >= 0 ? (1u << usedRoute) : 0);
             NSInteger next = ApolloWebJSONRouteChoose(username, requestMethod, requestPath, tried, now);
             NSString *blockedName = usedRoute >= 0 ? ApolloWebJSONRouteName((ApolloWebJSONRoute)usedRoute) : @"?";
+            NSString *refusal = bearerRefused ? @"had its bearer refused" : @"refused the read";
             if (next >= 0) {
                 ApolloWebJSONLogRouteOutcomeOnce(requestMethod, requestPath, [NSString stringWithFormat:
-                    @"route %@ got the block page, trying %@", blockedName, ApolloWebJSONRouteName((ApolloWebJSONRoute)next)]);
+                    @"route %@ %@, trying %@", blockedName, refusal, ApolloWebJSONRouteName((ApolloWebJSONRoute)next)]);
                 sApolloWebJSONRoutesTriedForSend = tried;
                 @try {
                     [client taskWithMethod:requestMethod path:requestPath parameters:sentParameters completion:completion];
@@ -1140,39 +1333,46 @@ static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSAr
                 return;
             }
             ApolloWebJSONLogRouteOutcomeOnce(requestMethod, requestPath, [NSString stringWithFormat:
-                @"route %@ got the block page, and every other route is blocked or cooling down", blockedName]);
+                @"route %@ %@, and every other route is blocked or cooling down", blockedName, refusal]);
             ApolloWebJSONShowRoutesBlockedToastOnce();
             ApolloLog(@"[WebJSON] %@", ApolloWebJSONRouteStatusSummary());
         } else if (routesTried != 0 && usedRoute >= 0 && response.statusCode >= 200 && response.statusCode < 300) {
             ApolloWebJSONLogRouteOutcomeOnce(requestMethod, requestPath, [NSString stringWithFormat:@"answered by route %@",
                 ApolloWebJSONRouteName((ApolloWebJSONRoute)usedRoute)]);
         }
-        if (username && ApolloWebJSONRequestIsSubscriptionWalk(requestMethod, requestPath) &&
-            (error || response.statusCode >= 400)) {
-            ApolloWebJSONNoteSubscriptionWalkFailed(username, response, error);
-        }
         NSError *sessionError = ApolloWebJSONAccountSessionError(username);
         if (sessionError) {
-            completion(response, nil, sessionError);
+            ApolloSubscriptionWalkDeliver(walkUsername, response, sessionError, ^{
+                completion(response, nil, sessionError);
+            });
             return;
         }
+        // Reddit's description of the account itself (api/v1/me, its own
+        // about.json) says whether it's suspended (ApolloAccountSuspension.h).
+        // Any other read is turned away on its path, before its body is looked at.
+        if (!error && response.statusCode == 200) ApolloAccountSuspensionNoteResponse(ownUsername, requestMethod, requestPath, object);
         id guarded = ApolloWebJSONGuardListingTaskResponse(requestMethod, requestPath, response, object, &error);
         // Only a malformed (non-dictionary) body is a reason to check the
         // session; a refused one (a 429's error JSON) is just a failed load.
         if (object && !guarded && ![object isKindOfClass:[NSDictionary class]]) {
             ApolloWebJSONNoteMalformedAccountResponse(username, requestPath);
         }
-        completion(response, guarded, error);
+        // After the guard, so a refusal RedditKit doesn't report (an HTML page,
+        // an empty 429) counts as the failed page it is.
+        NSError *deliveredError = error;
+        ApolloSubscriptionWalkDeliver(walkUsername, response, deliveredError, ^{
+            completion(response, guarded, deliveredError);
+        });
     };
 
     // API-Key-Free duplicate account reads: an identical one in flight or just
     // answered is shared instead of sent again (ApolloWebJSONShareAccountRead).
     ApolloWebJSONTaskCompletion send = ApolloWebJSONShareAccountRead(username, requestMethod, requestPath, parameters, wrapped);
     if (!send) return ApolloWebJSONSharedReadPlaceholderTask();
-    if (routesTried == 0) return %orig(method, path, parameters, send);
+    if (routesTried == 0) return %orig(method, requestPath, parameters, send);
     sApolloWebJSONRoutesTriedToStamp = routesTried;
     @try {
-        return %orig(method, path, parameters, send);
+        return %orig(method, requestPath, parameters, send);
     } @finally {
         sApolloWebJSONRoutesTriedToStamp = 0;
     }
@@ -1185,6 +1385,21 @@ static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSAr
     sApolloWebJSONRoutesTriedToStamp = 0;
     return %orig(ApolloWebJSONRequestMarkingTriedRoutes(request, tried), completionHandler);
 }
+
+// Add / Remove Friend for an API-Key-Free account: see ApolloWebJSONSendFriendWrite.
+// Apollo calls these two directly (-addFriend:/-removeFriend:completion: only
+// forward to them), so hooking them covers every entry point.
+- (id)addFriendWithUsername:(id)username completion:(id)completion {
+    id task = nil;
+    if (ApolloWebJSONSendFriendWrite(self, username, YES, completion, &task)) return task;
+    return %orig;
+}
+
+- (id)removeFriendWithUsername:(id)username completion:(id)completion {
+    id task = nil;
+    if (ApolloWebJSONSendFriendWrite(self, username, NO, completion, &task)) return task;
+    return %orig;
+}
 %end
 
 // Comment writes (/api/editusertext, /api/comment) can come back in the legacy
@@ -1195,9 +1410,17 @@ static BOOL ApolloWebJSONKeepSubscriptionListAfterFailedWalk(RDKUser *user, NSAr
 // expects. No-op for the modern shape — see ApolloWebJSONFixupWriteResponseObject.
 %hook RDKResponseSerializer
 - (id)responseObjectForResponse:(id)response data:(id)data error:(id *)error {
+    // All+ r/all: rewrite the raw listing JSON BEFORE the media fixup, so the
+    // blended posts flow through that fixup too and reach full parity with
+    // native ones. Running it afterwards would leave them un-fixed.
+    // nil = leave untouched.
     id serializerData = data;
+    @try {
+        NSData *rewritten = ApolloAllPlusRewriteData(response, serializerData);
+        if (rewritten) serializerData = rewritten;
+    } @catch (NSException *e) { ApolloLog(@"[AllPlus] data rewrite failed: %@", e); }
     if (sWebJSONEnabled) {
-        @try { serializerData = ApolloWebJSONFixupListingMediaResponseData(response, data); }
+        @try { serializerData = ApolloWebJSONFixupListingMediaResponseData(response, serializerData); }
         @catch (NSException *e) { ApolloLog(@"[WebJSON] listing-media fixup failed: %@", e); }
     }
     id obj = %orig(response, serializerData, error);

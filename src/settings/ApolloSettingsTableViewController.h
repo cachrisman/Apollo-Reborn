@@ -6,6 +6,10 @@ extern "C" {
 #endif
 UIColor *ApolloSettingsPrimaryTextColor(void);
 UIFont *ApolloSettingsFont(UIFontTextStyle style, UITraitCollection *traits);
+// Classic single-title rows: Apollo's native height for the text size, growing
+// for wrapped text.
+CGFloat ApolloSettingsClassicRowHeight(UITableView *table, NSString *title, NSString *detail,
+                                      BOOL hasIcon, CGFloat accessoryWidth);
 void ApolloSettingsApplyCellTypography(UITableViewCell *cell);
 void ApolloSettingsApplySectionHeaderTypography(UIView *view);
 #ifdef __cplusplus

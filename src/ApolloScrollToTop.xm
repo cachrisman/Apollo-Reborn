@@ -2,12 +2,16 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import "ApolloCommon.h"
+#import "ApolloNavigationActions.h"
 #import "ApolloSwiftRuntime.h"
 #import "ApolloAutoHideTabBar.h"
 #import "ApolloTopBarScrollPresentation.h"
 #import "ApolloScrollToTop.h"
 #import "ApolloSearchNativeBar.h"
 #import "ApolloDuoSplitView.h"
+#import "ApolloDuoRail.h"
+#import "ApolloDuoCompatibility.h"
+#import "ApolloSubredditSwitcherSheet.h"
 #import "ApolloState.h"
 
 // Apollo's status-bar proxy calls ASTableViewController rather than scrolling
@@ -59,6 +63,29 @@ static NSString *ApolloReturnItemID(id node) {
         }
     }
     return nil;
+}
+
+// Keeps the glass a circle centered in whatever slot the bar gives the
+// button, so a slot wider or shorter than requested can't make an oval.
+@interface ApolloScrollReturnButton : UIButton
+@property (nonatomic, weak) UIView *glass;
+@end
+@implementation ApolloScrollReturnButton
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat side = MIN(CGRectGetWidth(self.bounds), CGRectGetHeight(self.bounds));
+    if (side <= 0) return;
+    CGRect circle = CGRectMake(CGRectGetMidX(self.bounds) - side / 2, CGRectGetMidY(self.bounds) - side / 2, side, side);
+    if (self.glass && !CGRectEqualToRect(self.glass.frame, circle)) self.glass.frame = circle;
+    if (self.layer.cornerRadius != side / 2) self.layer.cornerRadius = side / 2;
+}
+@end
+
+static BOOL ApolloScrollReturnUsesDuoChrome(void) {
+    if (!ApolloDeviceIsDuo()) return NO;
+    if (ApolloDuoSplitIsUnfolded()) return YES;
+    // Closed: portrait classifies as Closed; landscape as Phone with the rail.
+    return ApolloDuoCurrentMode() != ApolloDuoModePhone || ApolloDuoRailHasVisibleSideBar();
 }
 
 @interface ApolloScrollReturn : NSObject <UIGestureRecognizerDelegate>
@@ -123,6 +150,15 @@ static NSString *ApolloReturnItemID(id node) {
     BOOL visible = bar.window && bar.topItem == item;
     BOOL animate = animated && visible;
     BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
+    if (self.returnItem && !button) {
+        // Classic uses a native item: UIKit owns its view and transition.
+        NSMutableArray *leftItems = [item.leftBarButtonItems mutableCopy];
+        [leftItems removeObjectIdenticalTo:self.returnItem];
+        [item setLeftBarButtonItems:leftItems.count ? leftItems : nil animated:animate && !reduceMotion];
+        item.leftItemsSupplementBackButton = self.supplementedBackButton;
+        self.returnItem = nil;
+        return;
+    }
     CASpringAnimation *spring = animate && !reduceMotion ? ApolloScrollReturnSpring() : nil;
     if (self.returnItem) {
         if (visible) {
@@ -423,24 +459,59 @@ static NSString *ApolloReturnItemID(id node) {
         shouldRecognizeSimultaneouslyWithGestureRecognizer:(UIGestureRecognizer *)other {
     return YES;
 }
+static void ApolloScrollReturnCollectArrows(UIView *view, NSMutableArray<UIImageView *> *arrows) {
+    if ([view isKindOfClass:UIImageView.class]) [arrows addObject:(UIImageView *)view];
+    for (UIView *subview in view.subviews) ApolloScrollReturnCollectArrows(subview, arrows);
+}
+// Accent Navigation Buttons: the glass arrow follows the setting and theme.
+- (void)applyNavigationButtonAccent {
+    NSMutableArray<UIImageView *> *arrows = [NSMutableArray array];
+    ApolloScrollReturnCollectArrows(self.button, arrows);
+    for (UIImageView *arrow in arrows) {
+        arrow.tintColor = ApolloNavigationButtonAccentColor() ?: UIColor.labelColor;
+        ApolloNavigationActionsAccentControl(arrow);
+    }
+}
 - (void)showButton {
     if (!sScrollReturnButton || self.returnItem) return;
-    UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
-    button.frame = CGRectMake(0, 0, 44, 44);
+    if (!IsLiquidGlass()) {
+        // Let the classic navigation bar own sizing, placement, and tint just
+        // like its other controls. No custom surface or fixed foreground color:
+        // the arrow also follows theme changes while it remains visible.
+        UIImage *image = [UIImage systemImageNamed:@"arrow.uturn.down"];
+        self.returnItem = [[UIBarButtonItem alloc] initWithImage:image style:UIBarButtonItemStylePlain
+                                                        target:self action:@selector(returnToPosition)];
+        self.returnItem.accessibilityIdentifier = @"apollo.scrollReturn";
+        self.returnItem.accessibilityLabel = @"Return to your spot";
+        UINavigationItem *item = self.owner.navigationItem;
+        self.supplementedBackButton = item.leftItemsSupplementBackButton;
+        NSMutableArray *leftItems = [item.leftBarButtonItems mutableCopy] ?: [NSMutableArray array];
+        if (leftItems.count == 0) item.leftItemsSupplementBackButton = YES;
+        [leftItems addObject:self.returnItem];
+        [item setLeftBarButtonItems:leftItems animated:!UIAccessibilityIsReduceMotionEnabled()];
+        return;
+    }
+    // Match the bar's own glass buttons. The Duo's bar (opened, or closed with
+    // its side rail) uses 48-point buttons and widened a 44-point circle into
+    // an oval; iPhone and iPad bars keep 44-point buttons.
+    UINavigationBar *bar = self.owner.navigationController.navigationBar;
+    CGFloat diameter = ApolloScrollReturnUsesDuoChrome() ? 48 : 44;
+    ApolloScrollReturnButton *button = [ApolloScrollReturnButton buttonWithType:UIButtonTypeSystem];
+    button.frame = CGRectMake(0, 0, diameter, diameter);
     button.translatesAutoresizingMaskIntoConstraints = NO;
     [button setImage:[UIImage systemImageNamed:@"arrow.uturn.down"] forState:UIControlStateNormal];
     [button setPreferredSymbolConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightMedium]
                             forImageInState:UIControlStateNormal];
     if (@available(iOS 26.0, *)) {
         if (IsLiquidGlass()) {
-            // Match the back button's 44-point glass surface. A configured
+            // Match the back button's glass surface. A configured
             // glass button adds optical background insets inside its bounds,
             // making the bubble smaller even when the touch target is larger.
             UIGlassEffect *effect = [UIGlassEffect effectWithStyle:UIGlassEffectStyleRegular];
             effect.interactive = YES;
             UIVisualEffectView *glass = [[UIVisualEffectView alloc] initWithEffect:effect];
-            glass.frame = CGRectMake(0, 0, 44, 44);
-            glass.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+            glass.frame = CGRectMake(0, 0, diameter, diameter);
+            button.glass = glass;
             glass.userInteractionEnabled = NO;
             glass.clipsToBounds = YES;
             glass.cornerConfiguration = [UICornerConfiguration capsuleConfiguration];
@@ -451,7 +522,11 @@ static NSString *ApolloReturnItemID(id node) {
                 withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightMedium]];
             UIImageView *arrow = [[UIImageView alloc] initWithImage:symbol];
             arrow.translatesAutoresizingMaskIntoConstraints = NO;
-            arrow.tintColor = UIColor.labelColor;
+            arrow.tintColor = ApolloNavigationButtonAccentColor() ?: UIColor.labelColor;
+            ApolloNavigationActionsAccentControl(arrow);   // Accent Navigation Buttons
+            [NSNotificationCenter.defaultCenter removeObserver:self name:ApolloNavigationButtonColorDidChangeNotification object:nil];
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(applyNavigationButtonAccent)
+                                                       name:ApolloNavigationButtonColorDidChangeNotification object:nil];
             arrow.isAccessibilityElement = NO;
             [glass.contentView addSubview:arrow];
             [NSLayoutConstraint activateConstraints:@[
@@ -459,21 +534,17 @@ static NSString *ApolloReturnItemID(id node) {
                 [arrow.centerYAnchor constraintEqualToAnchor:glass.contentView.centerYAnchor]
             ]];
             [button addSubview:glass];
-        } else {
-            button.backgroundColor = UIColor.secondarySystemBackgroundColor;
         }
-    } else {
-        button.backgroundColor = UIColor.secondarySystemBackgroundColor;
     }
     button.tintColor = UIColor.labelColor;
-    button.layer.cornerRadius = 22;
+    button.layer.cornerRadius = diameter / 2;
     button.accessibilityIdentifier = @"apollo.scrollReturn";
     button.accessibilityLabel = @"Return to your spot";
     button.alpha = 0;
     [button addTarget:self action:@selector(returnToPosition) forControlEvents:UIControlEventTouchUpInside];
     [NSLayoutConstraint activateConstraints:@[
-        [button.widthAnchor constraintEqualToConstant:44],
-        [button.heightAnchor constraintEqualToConstant:44]
+        [button.widthAnchor constraintEqualToConstant:diameter],
+        [button.heightAnchor constraintEqualToConstant:diameter]
     ]];
     self.button = button;
     UINavigationItem *item = self.owner.navigationItem;
@@ -485,7 +556,6 @@ static NSString *ApolloReturnItemID(id node) {
     if ([self.returnItem respondsToSelector:hideBackground]) {
         ((void (*)(id, SEL, BOOL))objc_msgSend)(self.returnItem, hideBackground, YES);
     }
-    UINavigationBar *bar = self.owner.navigationController.navigationBar;
     [bar layoutIfNeeded];
     BOOL reduceMotion = UIAccessibilityIsReduceMotionEnabled();
     CASpringAnimation *spring = reduceMotion ? nil : ApolloScrollReturnSpring();
@@ -575,12 +645,43 @@ static ApolloScrollReturn *ApolloScrollReturnState(UIViewController *owner) {
 
 // Posts-tab jumps also support UIKit lists outside Apollo's Texture base class.
 // Tear down their observers and return affordance when leaving the page too.
+// viewDidDisappear, not viewWillDisappear: a cancelled swipe-back sends
+// viewWillDisappear and then keeps the page, which removed the button.
 %hook UIViewController
-- (void)viewWillDisappear:(BOOL)animated {
+- (void)viewDidDisappear:(BOOL)animated {
     [objc_getAssociatedObject(self, &kApolloScrollReturn) clearAnimated:NO];
     %orig;
 }
 %end
+
+// In the Duo split the thread's page spans the window, so a top tap above the
+// feed reached it too. Keep the tap's location for scrollViewShouldScrollToTop:.
+static BOOL sApolloTopTapHasLocation;
+static CGPoint sApolloTopTapLocation;
+
+%hook UIScrollView
+- (void)_scrollToTopFromTouchAtScreenLocation:(CGPoint)location resultHandler:(id)handler {
+    BOOL hadLocation = sApolloTopTapHasLocation;
+    CGPoint previous = sApolloTopTapLocation;
+    sApolloTopTapHasLocation = YES;
+    sApolloTopTapLocation = location;
+    @try {
+        %orig;
+    } @finally {
+        sApolloTopTapHasLocation = hadLocation;
+        sApolloTopTapLocation = previous;
+    }
+}
+%end
+
+static BOOL ApolloTopTapIsOutsideSplitColumn(UIViewController *owner) {
+    UIWindow *window = owner.view.window;
+    if (!sApolloTopTapHasLocation || !window) return NO;
+    CGRect column = ApolloDuoSplitContentFrame(owner, window);
+    if (CGRectIsNull(column)) return NO;
+    CGFloat x = [window convertPoint:sApolloTopTapLocation fromWindow:nil].x;
+    return x < CGRectGetMinX(column) || x >= CGRectGetMaxX(column);
+}
 
 %hook ApolloScrollReturnTableController
 - (void)textFieldEditingChangedWithSender:(id)sender {
@@ -605,6 +706,10 @@ static ApolloScrollReturn *ApolloScrollReturnState(UIViewController *owner) {
 }
 - (BOOL)scrollViewShouldScrollToTop:(UIScrollView *)sender {
     UIViewController *owner = (UIViewController *)self;
+    if (ApolloTopTapIsOutsideSplitColumn(owner)) {
+        ApolloLog(@"[ScrollReturn] Top tap outside %@'s split column; left alone", NSStringFromClass(owner.class));
+        return NO;
+    }
     ApolloScrollReturn *state = ApolloScrollReturnState(owner);
     UIScrollView *scroll = state.scrollView;
     if (!scroll || !owner.view.window || owner.navigationController.topViewController != owner) return %orig;
@@ -625,6 +730,23 @@ static ApolloScrollReturn *ApolloScrollReturnState(UIViewController *owner) {
     }
     [state scrollToTopSavingPosition];
     return NO;
+}
+%end
+
+// The Duo's only scroll-to-top is iOS 27's 64pt top tap region
+// (-[UIWindow _addWindowTopTapRegion]), which skips a tap another view takes.
+// Give a minimized header's area to the bar so the tap doesn't open a post.
+%hook UINavigationBar
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = %orig(point, event);
+    if (!ApolloTopBarMinimizedHeaderContainsPoint(self, point)) return hit;
+    static NSTimeInterval lastLoggedTouch = -1;
+    if (hit != self && event.timestamp != lastLoggedTouch) {
+        lastLoggedTouch = event.timestamp;
+        ApolloLog(@"[ScrollReturn] Hidden header took a top tap from %@",
+            hit ? NSStringFromClass(hit.class) : @"the content below");
+    }
+    return self;
 }
 %end
 
@@ -699,6 +821,94 @@ static ApolloScrollReturn *ApolloScrollReturnState(UIViewController *owner) {
 // classes. Handle the navigation stack once, including profiles, trophies,
 // multireddits, comment lists, and tweak-owned lists. This is independent of
 // status-bar taps, whose second tap deliberately restores the saved position.
+// UIKit disables the floating bar during a pop while the incoming page accepts
+// touches. Keep a surface over it, but give Posts its own repeat target: a tap
+// finishes the current pop and re-selects Posts on the newly revealed page.
+// Merely swallowing repeats makes rapid back navigation wait for every spring.
+@interface ApolloPostsTabTransitionShield : UIView
+@property (nonatomic, weak) UITabBarController *tabs;
+@property (nonatomic, weak) UINavigationController *navigationController;
+@property (nonatomic, weak) UIViewController *selectedTab;
+@property (nonatomic, assign) BOOL repeating;
+- (void)repeatPostsTap;
+@end
+
+@implementation ApolloPostsTabTransitionShield
+- (void)repeatPostsTap {
+    UITabBarController *tabs = self.tabs;
+    UINavigationController *nav = self.navigationController;
+    UIViewController *selectedTab = self.selectedTab;
+    if (self.repeating || !tabs || !nav || !selectedTab || tabs.selectedIndex != 0 ||
+        tabs.selectedViewController != selectedTab || tabs.presentedViewController || nav.presentedViewController) return;
+    self.repeating = YES;
+    void (^reselect)(void) = ^{
+        if (tabs.selectedIndex != 0 || tabs.selectedViewController != selectedTab ||
+            tabs.presentedViewController || nav.presentedViewController || !tabs.viewIfLoaded.window) return;
+        id<UITabBarControllerDelegate> delegate = tabs.delegate;
+        if ([delegate respondsToSelector:@selector(tabBarController:shouldSelectViewController:)]) {
+            [delegate tabBarController:tabs shouldSelectViewController:selectedTab];
+        }
+    };
+    if (ApolloFinishNavigationPopForPostsTap(nav) || !nav.transitionCoordinator) {
+        dispatch_async(dispatch_get_main_queue(), reselect);
+    } else {
+        // A touch can arrive before UIKit has started the animator. Keep that
+        // request through completion rather than allowing it to hit the page.
+        [nav.transitionCoordinator animateAlongsideTransition:nil
+            completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
+                dispatch_async(dispatch_get_main_queue(), reselect);
+            }];
+    }
+}
+@end
+
+static void ApolloPostsTabPopViewController(UITabBarController *tabs, UINavigationController *nav) {
+    BOOL animated = !UIAccessibilityIsReduceMotionEnabled();
+    ApolloPostsTabTransitionShield *shield = nil;
+    UIView *host = tabs.viewIfLoaded;
+    UITabBar *bar = tabs.tabBar;
+    if (IsLiquidGlass() && animated && host.window && bar.window == host.window &&
+        !bar.hidden && bar.alpha > 0.01) {
+        CGRect frame = CGRectIntersection(host.bounds, [bar convertRect:bar.bounds toView:host]);
+        if (!CGRectIsNull(frame) && !CGRectIsEmpty(frame)) {
+            shield = [[ApolloPostsTabTransitionShield alloc] initWithFrame:frame];
+            shield.accessibilityIdentifier = @"ApolloPostsTabTransitionShield";
+            shield.accessibilityElementsHidden = YES;
+            shield.tabs = tabs;
+            shield.navigationController = nav;
+            // Duo keeps the detail navigation stack inside an outer tab.
+            // Re-select that same tab through the delegate, which owns routing.
+            shield.selectedTab = tabs.selectedViewController;
+            [host addSubview:shield];
+            UITabBarItem *posts = bar.items.firstObject;
+            SEL buttonSelector = @selector(_tabBarButton);
+            id nativeButton = [posts respondsToSelector:buttonSelector]
+                ? ((id (*)(id, SEL))objc_msgSend)(posts, buttonSelector) : nil;
+            if (![nativeButton isKindOfClass:UIView.class]) nativeButton = ApolloObjectIvar(posts, "_view");
+            if ([nativeButton isKindOfClass:UIView.class] && [(UIView *)nativeButton window] == bar.window) {
+                UIButton *repeat = [UIButton buttonWithType:UIButtonTypeCustom];
+                repeat.frame = CGRectIntersection(shield.bounds,
+                    [(UIView *)nativeButton convertRect:[(UIView *)nativeButton bounds] toView:shield]);
+                [repeat addTarget:shield action:@selector(repeatPostsTap) forControlEvents:UIControlEventTouchDown];
+                [shield addSubview:repeat];
+            }
+        }
+    }
+    UIViewController *popped = [nav popViewControllerAnimated:animated];
+    if (!shield) return;
+    BOOL observing = popped && [nav.transitionCoordinator animateAlongsideTransition:nil
+        completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> context) {
+            [shield removeFromSuperview];
+            ApolloLog(@"[PostsTab] Released transition tap shield");
+        }];
+    if (!observing) {
+        // A rejected or synchronous pop has no transition to protect.
+        [shield removeFromSuperview];
+    } else {
+        ApolloLog(@"[PostsTab] Shielded tab bar during back transition");
+    }
+}
+
 static UIScrollView *ApolloPostsTabContentScrollView(UIView *view, CGRect viewport) {
     if (view.hidden || view.alpha < 0.01 || !view.window) return nil;
     CGRect visible = CGRectIntersection([view convertRect:view.bounds toView:nil], viewport);
@@ -736,13 +946,12 @@ static UIScrollView *ApolloPostsTabContentScrollView(UIView *view, CGRect viewpo
         ![viewController isKindOfClass:UINavigationController.class]) {
         return %orig(tabBarController, viewController);
     }
+    // The finger lifting after a rail hold opened the switcher is not a tap.
+    if (ApolloPostsTabHoldConsumesTap) return NO;
     UINavigationController *outer = (UINavigationController *)viewController;
     // An open subreddit drawer covers the feed. Close it rather than scrolling
     // or popping the hidden page underneath.
-    if (ApolloDuoSplitDismissPostsList(outer)) {
-        ApolloLog(@"[PostsTab] Closed subreddit list");
-        return NO;
-    }
+    if (ApolloDuoSplitDismissPostsList(outer)) return NO;
     // The outer Duo tab contains only a split host. Scroll/pop the actual
     // detail stack, so the sidebar and its own scroll position stay intact.
     UINavigationController *nav = ApolloDuoSplitDetailNavigation(outer);
@@ -767,7 +976,7 @@ static UIScrollView *ApolloPostsTabContentScrollView(UIView *view, CGRect viewpo
         [state scrollToTopSavingPosition];
         ApolloLog(@"[PostsTab] Jumping %@ to top with return position", NSStringFromClass(owner.class));
     } else if (nav.viewControllers.count > 1) {
-        [nav popViewControllerAnimated:!UIAccessibilityIsReduceMotionEnabled()];
+        ApolloPostsTabPopViewController(tabBarController, nav);
         ApolloLog(@"[PostsTab] Returned one page from %@", NSStringFromClass(owner.class));
     } else if (ApolloDuoSplitReturnFromVisitedProfile(outer)) {
         ApolloLog(@"[PostsTab] Returned from visited profile at top");

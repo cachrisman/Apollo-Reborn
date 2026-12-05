@@ -3,6 +3,7 @@
 #import <objc/runtime.h>
 
 #import "ApolloCommon.h"
+#import "ApolloSpelling.h"
 
 typedef NS_ENUM(NSInteger, ApolloSFRowKind) {
     ApolloSFRowKindSwitch = 0,
@@ -235,11 +236,11 @@ static const void *kApolloSFDisplayStyledKey = &kApolloSFDisplayStyledKey;
 
 - (void)viewDidLoad {
     [super viewDidLoad];
-    // Let standard cells grow for Dynamic Type and long localized labels.
-    // Returning UITableViewAutomaticDimension from the delegate below keeps
-    // explicit row.height blocks authoritative while avoiding 44pt clipping.
+    // Custom/subtitle cells and Liquid Glass retain UIKit's automatic sizing.
+    // The delegate measures ordinary classic rows; explicit row.height blocks
+    // remain authoritative in both designs.
     self.tableView.rowHeight = UITableViewAutomaticDimension;
-    self.tableView.estimatedRowHeight = 52.0;
+    self.tableView.estimatedRowHeight = IsLiquidGlass() ? 52.0 : 44.0;
     [self rebuildForm];
 }
 
@@ -579,13 +580,14 @@ static void ApolloSFAddPath(NSMutableDictionary<NSNumber *, NSMutableArray<NSInd
 
 - (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
     if ((NSUInteger)section >= _visibleSections.count) return nil;
-    return _visibleSections[(NSUInteger)section].title;
+    return ApolloSpellingApply(_visibleSections[(NSUInteger)section].title);
 }
 
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     if ((NSUInteger)section >= _visibleSections.count) return nil;
     ApolloSettingsSection *model = _visibleSections[(NSUInteger)section];
-    return model.footer;
+    // In the label's spelling, so footer measurement and lookups see the text shown.
+    return ApolloSpellingApply(model.footer);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -711,7 +713,15 @@ static void ApolloSFAddPath(NSMutableDictionary<NSNumber *, NSMutableArray<NSInd
 
 - (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
     ApolloSettingsRow *row = [self apollo_sf_rowAtIndexPath:indexPath];
-    return row.height ? row.height() : tableView.rowHeight;
+    if (row.height) return row.height();
+    if (!IsLiquidGlass() && row && row.kind != ApolloSFRowKindCustom &&
+        !row.detailAsSubtitle && !row.configure) {
+        CGFloat accessoryWidth = row.kind == ApolloSFRowKindSwitch ? 67.0
+            : (row.kind == ApolloSFRowKindDisclosure ? 24.0 : 0.0);
+        return ApolloSettingsClassicRowHeight(tableView, row.title,
+            row.detail ? row.detail() : nil, row.iconSystemName != nil, accessoryWidth);
+    }
+    return tableView.rowHeight;
 }
 
 #pragma mark section footer heights

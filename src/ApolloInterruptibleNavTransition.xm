@@ -58,7 +58,7 @@
 // and because the context reference is weak, a context that has been freed reads as nil, so a
 // new context recycled at the same address can never be handed a finished animator.
 //
-// FOUR THINGS THE INTERRUPTIBLE PATH CHANGES, HANDLED HERE
+// FIVE THINGS THE INTERRUPTIBLE PATH CHANGES, HANDLED HERE
 // - UIKit only disables user interaction on the transitioning views for NON-interruptible
 //   animators. Left interactive, the finger that started the edge pan still delivers its
 //   delayed touch to the post cell under it, which lit up the cell's highlight for two
@@ -91,6 +91,14 @@
 //   an interactive transition's animator is built and put back before UIKit starts it, so
 //   it rides this animator: it follows the finger, reverses on cancel and finishes with the
 //   swipe. Timed transitions open no tracking scope and are left as they were.
+// - The same scope catches what the incoming page's own layout animates. Putting the page
+//   back in the window lays it out, and the animations that pass starts are left paused,
+//   with nothing to resume them. On an ordinary swipe back that caught only the page's
+//   scroll edge effect fades. After an iPhone Duo fold, unfold or inner-screen rotation had
+//   moved the feed to a new width under an open thread, the pass moved and resized all its
+//   rows, and the feed stopped updating on screen until a tab switch took it out of the
+//   window (#1784). An interactive transition inserts and lays out the incoming page without
+//   animation before the rest of the build.
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -127,6 +135,23 @@ static UIViewPropertyAnimator *ApolloNavAnimatorForContext(id animatorObject,
 BOOL ApolloNavTransitionInFlight(void) {
     return sApolloNavTransitionsInFlight > 0;
 }
+
+BOOL ApolloFinishNavigationPopForPostsTap(UINavigationController *navigationController) {
+    id<UIViewControllerTransitionCoordinator> transition = navigationController.transitionCoordinator;
+    if (!IsLiquidGlass() || !transition || transition.isInteractive) return NO;
+    id owner = ApolloObjectIvar(navigationController, "animator");
+    if (ApolloReadBoolIvar(owner, "isPresenting", YES)) return NO;
+    UIViewPropertyAnimator *animator = objc_getAssociatedObject(owner, kApolloNavAnimatorKey);
+    if (![animator isKindOfClass:UIViewPropertyAnimator.class] ||
+        animator.state != UIViewAnimatingStateActive || animator.reversed) return NO;
+    // Run the normal completion, including UIKit's stack/interaction cleanup.
+    // The next re-selection runs on the next turn, after that cleanup returns.
+    [animator stopAnimation:NO];
+    [animator finishAnimationAtPosition:UIViewAnimatingPositionEnd];
+    ApolloLog(@"[PostsTab] Finished back animation for repeat tap");
+    return YES;
+}
+
 static const CGFloat kApolloNavParallaxDivisor = 3.0;
 static const NSTimeInterval kApolloNavInteractiveDuration = 0.225;
 static const NSTimeInterval kApolloNavNonInteractiveDuration = 0.5;
@@ -159,10 +184,14 @@ static UIView *ApolloNavMakeShadowView(CGRect frame, UITraitCollection *traits) 
 // and gone by the next main-queue turn. Re-running the field's dynamic-material application
 // puts it back; a layout pass, a backdrop-style re-evaluation or toggling the flag without
 // the update does not.
+// iOS 27.2 draws the pill without the wrapper and loses it the same way on a cancel, whether
+// or not the bar was scrolled away; there a field that resolves its background to glass is
+// the only sign it has a pill to lose.
 @interface UITextField (ApolloNavSearchFieldMaterial)
 - (BOOL)_wantsDynamicBackgroundMaterial;
 - (void)_setWantsDynamicBackgroundMaterial:(BOOL)wants;
 - (void)_updateBackgroundMaterial;
+- (BOOL)_isResolvedBackgroundGlass;
 @end
 
 static UITextField *ApolloNavSearchFieldForItem(UINavigationItem *item) {
@@ -172,6 +201,11 @@ static UITextField *ApolloNavSearchFieldForItem(UINavigationItem *item) {
 static BOOL ApolloNavSearchFieldHasMaterialLayer(UITextField *field) {
     CALayer *superlayer = field.layer.superlayer;
     return field.superview != nil && superlayer != nil && superlayer != field.superview.layer;
+}
+
+static BOOL ApolloNavSearchFieldDrawsGlass(UITextField *field) {
+    if (ApolloNavSearchFieldHasMaterialLayer(field)) return YES;
+    return [field respondsToSelector:@selector(_isResolvedBackgroundGlass)] && [field _isResolvedBackgroundGlass];
 }
 
 static void ApolloNavRestoreSearchFieldMaterial(UITextField *field, const char *when) {
@@ -186,7 +220,7 @@ static void ApolloNavRestoreSearchFieldMaterial(UITextField *field, const char *
     [field _updateBackgroundMaterial];
     [field _setWantsDynamicBackgroundMaterial:YES];
     [field _updateBackgroundMaterial];
-    ApolloLog(@"[InterruptibleNav] cancelled transition dropped the search field's glass; re-applied %s (restored=%d)",
+    ApolloLog(@"[InterruptibleNav] re-applied the search field's glass after a cancelled transition %s (wrapper=%d)",
               when, (int)ApolloNavSearchFieldHasMaterialLayer(field));
 }
 
@@ -233,7 +267,7 @@ static UIViewPropertyAnimator *ApolloNavBuildAnimator(id animatorObject,
     // Noted before the transition can touch it: whether the outgoing item's search field
     // draws its glass pill, so a cancelled transition can be checked against it.
     UITextField *fromField = interactive ? ApolloNavSearchFieldForItem(fromItem) : nil;
-    BOOL fromFieldHadMaterial = ApolloNavSearchFieldHasMaterialLayer(fromField);
+    BOOL fromFieldHadMaterial = fromField && ApolloNavSearchFieldDrawsGlass(fromField);
     BOOL hadRevealedSearch = ApolloNativeFeedSearchEnabled() && interactive && !push && fromSearch && !fromSearch.active &&
         fromItem.hidesSearchBarWhenScrolling && CGRectGetHeight(fromSearch.searchBar.bounds) > 1.0;
     __block BOOL holdsRevealedInset = NO;
@@ -260,9 +294,19 @@ static UIViewPropertyAnimator *ApolloNavBuildAnimator(id animatorObject,
     dim.backgroundColor = [UIColor colorWithWhite:0.0 alpha:kApolloNavDimAlpha];
     dim.accessibilityIdentifier = @"ApolloNavTransitionDim";
 
+    // Inserting the incoming page lays it out. An interactive transition does that first,
+    // without animation, so nothing it animates lands in the paused tracking scope (see the
+    // header).
+    void (^insertIncoming)(void) = ^{
+        if (push) [container addSubview:toView];
+        else [container insertSubview:toView belowSubview:fromView];
+        toView.frame = push ? CGRectOffset(toRest, width, 0.0) : CGRectOffset(toRest, -parallax, 0.0);
+        if (interactive) [toView layoutIfNeeded];
+    };
+    if (interactive) [UIView performWithoutAnimation:insertIncoming];
+    else insertIncoming();
+
     if (push) {
-        [container addSubview:toView];
-        toView.frame = CGRectOffset(toRest, width, 0.0);
         fromView.frame = fromRest;
         shadow = ApolloNavMakeShadowView(toView.frame, container.traitCollection);
         shadow.accessibilityIdentifier = @"ApolloNavTransitionShadow";
@@ -270,9 +314,7 @@ static UIViewPropertyAnimator *ApolloNavBuildAnimator(id animatorObject,
         dim.alpha = 0.0;
         [container insertSubview:dim belowSubview:shadow];
     } else {
-        [container insertSubview:toView belowSubview:fromView];
         fromView.frame = fromRest;
-        toView.frame = CGRectOffset(toRest, -parallax, 0.0);
         shadow = ApolloNavMakeShadowView(fromRest, container.traitCollection);
         shadow.accessibilityIdentifier = @"ApolloNavTransitionShadow";
         [container insertSubview:shadow belowSubview:fromView];
@@ -310,8 +352,18 @@ static UIViewPropertyAnimator *ApolloNavBuildAnimator(id animatorObject,
                                                               curve:UIViewAnimationCurveLinear
                                                          animations:nil];
     } else {
+        // Same velocity on both axes, as Apollo's own scalar initialSpringVelocity: 4.0 gives.
+        // An unequal vector (it used to be (4.0, 0.0)) makes UIKit split every position change
+        // in this animator into separate X and Y springs (-[UIViewPropertyAnimator
+        // _generatePointValueSpringAnimationsForKeyPath:] is YES only when dx != dy, iOS 26.2 and
+        // 27.1). That path then asks the pending animation for its spring stiffness, assuming it
+        // is a CASpringAnimation. When the navigation bar's crossfade animates its background
+        // inside this animator with its own non-spring animation, the message goes to a plain
+        // CABasicAnimation and UIKit aborts with an unrecognized selector (#1642, Settings ->
+        // General under LiveContainer on the iPhone Duo). UIKit's own transitions never take
+        // that path, and with equal components neither does this one.
         UISpringTimingParameters *spring =
-            [[UISpringTimingParameters alloc] initWithDampingRatio:1.0 initialVelocity:CGVectorMake(4.0, 0.0)];
+            [[UISpringTimingParameters alloc] initWithDampingRatio:1.0 initialVelocity:CGVectorMake(4.0, 4.0)];
         animator = [[UIViewPropertyAnimator alloc] initWithDuration:duration timingParameters:spring];
     }
 

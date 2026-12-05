@@ -25,7 +25,6 @@ static NSString *const UDKeyRedirectURI = @"RedirectURI";
 // An account with no entry here falls back to the global client id/secret/redirect
 // URI above.
 static NSString *const UDKeyPerAccountCredentials = @"PerAccountAPICredentials";
-static NSString *const UDKeyUseCustomOAuthSignIn = @"UseCustomOAuthSignIn";
 static NSString *const UDKeyUserAgent = @"UserAgent";
 static NSString *const UDKeyBlockAnnouncements = @"DisableApollonouncements";
 static NSString *const UDKeyEnableFLEX = @"EnableFlexDebugging";
@@ -49,6 +48,19 @@ static NSString *const UDKeyGroupUnlockFlagsStamp = @"ApolloRebornGroupUnlockFla
 // KSCrash handlers install once per process, so flipping this takes effect on
 // the next launch (the settings row says so).
 static NSString *const UDKeyCrashCaptureEnabled = @"CrashCaptureEnabled";
+// Reddit Tracking (src/ApolloRedditTracking.h, Settings > Apollo Reborn >
+// Privacy > Reddit Tracking). Both default OFF, which is the private choice.
+// ON sends this phone's vendor ID as `device_id` when Apollo asks Reddit for a
+// logged-out token (what Apollo always did); OFF sends Reddit's documented
+// opt-out value instead.
+static NSString *const UDKeySendRedditDeviceID = @"SendRedditDeviceID";
+// ON lets Reddit requests that sign in as an account keep using the app-wide
+// cookie jar (the old behaviour); OFF keeps Reddit's visitor cookies off them.
+static NSString *const UDKeyKeepRedditCookies = @"KeepRedditCookies";
+// The Safari user agent the screen's User Agent row wrote into UDKeyUserAgent
+// (NSString), kept so launch can rewrite it for a new iOS version. Absent when
+// Safari isn't the choice; ignored once UDKeyUserAgent holds anything else.
+static NSString *const UDKeyUserAgentSafariPreset = @"UserAgentSafariPreset";
 // Report IDs (NSArray<NSNumber>) the relaunch prompt has already been shown
 // for. A "Not Now" must never re-nag on every launch of a persistently
 // crashing build; the pending report stays reachable under Settings instead.
@@ -92,6 +104,10 @@ static NSString *const UDKeyHideRPopularRedditList = @"HideRPopularRedditList";
 static NSString *const UDKeyHideRAllRedditList = @"HideRAllRedditList";
 static NSString *const UDKeyHideModeratorRedditList = @"HideModeratorRedditList";
 static NSString *const ApolloFeedShortcutsChangedNotification = @"ApolloFeedShortcutsChangedNotification";
+// Home shows Reddit's personalized "For You" feed instead of the account's
+// subscriptions (ApolloForYouFeed.xm). Picked from Home's "Sort by..." menu;
+// choosing any native sort turns it off again. Default NO.
+static NSString *const UDKeyHomeFeedForYou = @"HomeFeedForYou";
 // Keep an independent FavoriteSubreddits list for each Reddit account. Opt-in:
 // default NO via registerDefaults. ApolloPerAccountFavorites projects the active
 // account's bucket back through Apollo's native FavoriteSubreddits key so every
@@ -102,6 +118,15 @@ static NSString *const UDKeySortFavoritesAlphabetically = @"SortFavoritesAlphabe
 // Ask before adding or removing a favorite via the Subreddits-list star.
 // Opt-in; default OFF. See ApolloFavoriteConfirm.xm.
 static NSString *const UDKeyConfirmFavoriteToggle = @"ConfirmFavoriteToggle";
+// Keep hidden posts in single-subreddit feeds (adds show=all to their
+// listings). Default OFF. See ApolloShowHiddenPostsHooks.xm.
+static NSString *const UDKeyShowHiddenPostsInSubreddits = @"ShowHiddenPostsInSubreddits";
+// Keep a subreddit's ••• Show Hidden Posts choice after the app quits.
+// Default OFF: a choice lasts until the app quits.
+static NSString *const UDKeyShowHiddenPostsRememberPerSubreddit = @"ShowHiddenPostsRememberPerSubreddit";
+// Saved ••• choices: lowercased subreddit name -> @YES/@NO. Reset Subreddit
+// Choices removes them.
+static NSString *const UDKeyShowHiddenPostsSubredditChoices = @"ShowHiddenPostsSubredditChoices";
 // Per-account sorting preferences, keyed by the per-account favorites identity
 // (u:name / anonymous). Missing entries default OFF; shared preference is above.
 static NSString *const UDKeyFavoriteSortingByAccount = @"FavoriteSortingByAccount";
@@ -157,6 +182,9 @@ static NSString *const UDKeyEnableFlairColors = @"EnableFlairColors";
 static NSString *const UDKeyBoldPostTitles = @"BoldPostTitles";
 static NSString *const ApolloFlairColorsChangedNotification = @"ApolloFlairColorsChangedNotification";
 static NSString *const UDKeyReadPostMaxCount = @"ReadPostMaxCount";
+// Hidden & Deleted's Posts tab: YES = compact posts, NO = large thumbnails.
+// Unset follows the feeds' own UseCompactThumbnails.
+static NSString *const UDKeyHiddenContentCompactPosts = @"HiddenContentCompactPosts";
 static NSString *const UDKeyPreferredGIFFallbackFormat = @"PreferredGIFFallbackFormat";
 static NSString *const UDKeyUnmuteCommentsVideos = @"UnmuteCommentsVideos";
 // "Unmute Videos in Feed": how feed videos behave when they autoplay while
@@ -270,6 +298,22 @@ static NSString *const UDKeyUseProfileAvatarTabIcon = @"UseProfileAvatarTabIcon"
 // Default OFF. See ApolloTabBarTitles.xm.
 static NSString *const UDKeyHideTabBarTitles = @"HideTabBarTitles";
 static NSString *const ApolloTabBarTitlesChangedNotification = @"ApolloTabBarTitlesChangedNotification";
+// Unread badge style (Interface → Unread Badges; ApolloUnreadBadges.m). All
+// default OFF, which keeps Apollo's red numbered badges untouched.
+//   CompactTabBar: the Inbox tab's badge becomes a small dot without the count.
+//   CompactInbox:  same for the Notifications / Chat switcher at the top of the
+//                  Inbox (ApolloChatsFilter.xm), independent of the tab bar.
+//   ThemeColor:    every unread badge above uses the theme accent, not red.
+static NSString *const UDKeyUnreadBadgeCompactTabBar = @"UnreadBadgeCompactTabBar";
+static NSString *const UDKeyUnreadBadgeCompactInbox = @"UnreadBadgeCompactInbox";
+static NSString *const UDKeyUnreadBadgeThemeColor = @"UnreadBadgeThemeColor";
+// Unselected tab bar icons use a muted shade of the theme accent instead of
+// UIKit's gray. Default OFF. Theme Manager -> Options.
+static NSString *const UDKeyTintInactiveTabIcons = @"ApolloTintedTabIcons";
+// Liquid Glass only: navigation bar buttons (Back, +, Edit, sort, •••) use the
+// theme accent instead of the neutral label color; titles stay neutral.
+// Default OFF. Theme Manager -> Options. See ApolloNavigationActions.xm.
+static NSString *const UDKeyAccentNavigationButtons = @"ApolloAccentNavigationButtons";
 // When ON (default), profile pages show Reborn's detailed profile — the banner,
 // large avatar/snoovatar, display name, bio, and the Social Links band. When OFF,
 // the profile page reverts to Apollo's compact stock layout: the detailed header is
@@ -349,6 +393,8 @@ static NSString *const UDKeyIPadTabBarBottom = @"IPadTabBarBottom";
 static NSString *const ApolloIPadTabBarBottomChangedNotification = @"ApolloIPadTabBarBottomChangedNotification";
 // True Black Keyboard mode: 0 Off (default), 1 Dark Only, 2 Light Only, 3 Always.
 static NSString *const UDKeyTrueBlackKeyboardMode = @"TrueBlackKeyboardMode";
+// Spelling of interface text: 0 American (default, Apollo's own), 1 British. See ApolloSpelling.xm.
+static NSString *const UDKeySpellingStyle = @"SpellingStyle";
 // Settings icons: 0 = System, 1 = Light (default), 2 = Dark.
 static NSString *const UDKeySettingsIconAppearance = @"SettingsIconAppearance";
 // Glass builds only. Default ON. Applied once before UIKit/Logos startup;
@@ -358,12 +404,31 @@ static NSString *const UDKeyLiquidGlassEnabled = @"LiquidGlassEnabled";
 // dragging to switch tabs (an either/or; needs a relaunch to apply). Opt-in;
 // default OFF via registerDefaults. See ApolloLiquidGlass.xm.
 static NSString *const UDKeyTabBarSwipeNavigation = @"TabBarSwipeNavigation";
-// Experimental large post cards on Duo's opened landscape display:
+
+// Feed column's share (0–1) of Duo's flat landscape Posts split, saved when a
+// divider drag is released. Unset or invalid means 0.5. See ApolloDuoSplitDivider.
+static NSString *const UDKeyDuoDividerFeedShare = @"DuoDividerFeedShare";
+// Experimental large post cards on Duo's opened display, portrait and
+// landscape. The stored key keeps its landscape-only name so saved choices
+// survive:
 // 0 = Original (default), 2 = Focused feed; value 1 is retired.
-static NSString *const UDKeyDuoLandscapeFeedLayout = @"DuoLandscapeFeedLayout";
+static NSString *const UDKeyDuoUnfoldedFeedLayout = @"DuoLandscapeFeedLayout";
 // Open Duo subreddit panel appearance: NO = Standard
 // (default), YES = Liquid Glass. The panel keeps the same size and navigation.
 static NSString *const UDKeyDuoSubredditPanelGlassEnabled = @"DuoSubredditPanelGlassEnabled";
+// The feed sidebar beside Posts on the open Duo in landscape: NO = the List
+// button (default), YES = the sidebar.
+static NSString *const UDKeyDuoFeedSidebarEnabled = @"DuoFeedSidebarEnabled";
+// The feed sidebar's look: ApolloDuoFeedSidebarStyle (0 = Liquid Glass, a
+// rounded glass panel; 1 = Standard, a solid column edge to edge, default).
+static NSString *const UDKeyDuoFeedSidebarStyle = @"DuoFeedSidebarStyle";
+// What the feed sidebar lists under Subreddits: ApolloDuoFeedSidebarContent
+// (0 = Favorites, default; 1 = Multireddits; 2 = Both).
+static NSString *const UDKeyDuoFeedSidebarContent = @"DuoFeedSidebarContent";
+// Subreddit quick-switcher (feed title tap, Posts tab long press): YES = the
+// tweak's Modern search sheet (default on Duo), NO = Apollo's Classic inline popup
+// (default elsewhere; it doesn't carry over a Duo unfold).
+static NSString *const UDKeySubredditSwitcherSheetEnabled = @"SubredditSwitcherSheetEnabled";
 // iPad only. When ON, replaces each tab's single navigation stack with a
 // multi-column UISplitViewController: sidebar (the tab's own root list) →
 // content → detail. Opt-in; default OFF via registerDefaults. Installation
@@ -413,6 +478,9 @@ static NSString *const UDKeyInfoRowOverlayMode = @"InfoRowOverlayMode";   // %/t
 static NSString *const UDKeyInfoRowTapTranslation = @"InfoRowTapTranslation";
 static NSString *const UDKeyThreeStateVoting = @"ThreeStateVoting";
 static NSString *const UDKeyLiveCommentsFollow = @"LiveCommentsFollow";
+// Existing floating comment jump button: 0 = native parent threads (default),
+// 1 = comments added since the previous visit. Shared by General and More.
+static NSString *const UDKeyCommentNavigationMode = @"CommentNavigationMode";
 // Per-POST comment sort memory (issue #555). When ON, changing a post's comment sort
 // is remembered for that post (capped LRU mapping below) and restored when its
 // comments are reopened; every other post keeps Apollo's native chain (suggested
@@ -428,6 +496,13 @@ static NSString *const UDKeyPerPostCommentSortMapping = @"PerPostCommentSortMapp
 // off, and launch/restore normalize a stale both-on to per-post. This toggle key is
 // the ONLY native default the feature ever writes. See ApolloPerPostCommentSort.xm.
 static NSString *const UDKeyApolloRememberSubredditCommentsSort = @"RememberRedditCommentsSort";
+// "Mark Stickied Posts Read" in General > Mark Read / Hiding Posts (issue #1790).
+// Apollo's own Mark Read on Scroll skips stickied posts on purpose; ON lets it mark
+// them read too. Default NO keeps Apollo's behaviour. See ApolloStickiedMarkRead.xm.
+static NSString *const UDKeyMarkStickiedPostsReadOnScroll = @"MarkStickiedPostsReadOnScroll";
+// APOLLO'S OWN key (not ours) for the native "Mark Read on Scroll" toggle. Read
+// only: the Mark Stickied Posts Read row greys out while it is off.
+static NSString *const UDKeyApolloMarkReadOnScroll = @"MarkReadOnScroll";
 // Navigation actions collapse and between-buttons title centering are opt-in (default off).
 static NSString *const UDKeyCollapseNavigationActions = @"CollapseNavigationActions";
 // Show the return button (and the navigation-bar tap) after a status bar tap
@@ -614,15 +689,22 @@ static NSString *const UDKeyNSFWBlurOverride = @"NSFWBlurOverride";
 // Post filters (Reborn) — device-wide content filters layered onto Apollo's
 // native Filters & Blocks screen. Independent of Apollo's account-synced filter
 // prefs (filteredSubreddits / blockedUsers) and of the Tag Filters feature above.
+// Read and written only through ApolloPostFilterStore, which keeps entries the
+// way the user typed them and hands the feed a lowercased copy to match against.
 // Per-subreddit rules: dictionary keyed by lowercased subreddit name. Each value
 // is a dictionary with optional keys:
-//   "keywords" -> NSArray<NSString *>  (lowercased; hide posts whose title/link contains any)
-//   "flairs"   -> NSArray<NSString *>  (lowercased; hide posts whose flair label equals any)
+//   "name"     -> NSString             (the subreddit as typed, when it has capitals)
+//   "keywords" -> NSArray<NSString *>  (hide posts whose title/link contains any)
+//   "flairs"   -> NSArray<NSString *>  (hide posts whose flair label equals any)
 static NSString *const UDKeyPostFilterSubreddits = @"PostFilterSubreddits";
-// Subreddit-name substrings: NSArray<NSString *> (lowercased). Hide any subreddit
-// whose name CONTAINS one of these substrings — both posts in feeds and the
-// subreddit's own search suggestions (e.g. "circlejerk" hides r/carscirclejerk).
+// Subreddit-name words: NSArray<NSString *>. Hide any subreddit whose name
+// CONTAINS one of these — both posts in feeds and the subreddit's own search
+// suggestions (e.g. "circlejerk" hides r/carscirclejerk).
 static NSString *const UDKeyPostFilterNameSubstrings = @"PostFilterNameSubstrings";
+// Filters & Blocks: show Apollo's own three lists (keywords, filtered
+// subreddits, blocked users) A-Z instead of in Apollo's order. Display only;
+// nothing is reordered in storage. Default YES. Our own lists are always A-Z.
+static NSString *const UDKeyFilterListsSortAlphabetically = @"FilterListsSortAlphabetically";
 
 // Web JSON spike (see ApolloWebJSON.m). Master switch for re-pointing
 // whitelisted listing reads at cookie-authenticated www.reddit.com JSON.
@@ -639,11 +721,28 @@ static NSString *const UDKeyReduceRateLimiting = @"ReduceRateLimiting";
 // API-key-free sign-in, or at the first rate limit for accounts that signed in
 // before the prompt existed), so it never asks twice. Not user-facing.
 static NSString *const UDKeyReduceRateLimitingOffered = @"ReduceRateLimitingOffered";
+// Accounts Reddit reports as suspended (ApolloAccountSuspension.m): lowercased
+// username -> epoch seconds the suspension ends, 0 for no end date. Written
+// from Reddit's own answers, kept so the red banner can say why before the
+// first one arrives. Not user-facing.
+static NSString *const UDKeyAccountSuspensions = @"AccountSuspensions";
+// What is remembered about each suspended account's red banner
+// (ApolloAccountSuspension.m): lowercased username -> when it last went up and
+// what was chosen from its menu (Remind Me in a Week, Don't Remind Me Again).
+// Kept so a fresh launch doesn't show the same banner again. Not user-facing.
+static NSString *const UDKeyAccountSuspensionReminders = @"AccountSuspensionReminders";
+// Suspension Banner (Accounts & API Keys): the red banner that says Reddit has
+// suspended the account in use (ApolloSuspensionBanner.m). Default YES.
+static NSString *const UDKeySuspensionBannerEnabled = @"SuspensionBannerEnabled";
 // Use Route Updates (ApolloWebJSONRouteUpdates.m). While API-Key-Free Mode is
 // on, fetch keyless-routes.json from the repository so maintainers can change
 // which reddit.com routes blocked API-key-free reads take without a release.
 // Off uses only the routes built into the tweak. Default YES.
 static NSString *const UDKeyKeylessRouteUpdates = @"KeylessRouteUpdates";
+// Use GraphQL (Beta), under Accounts & API Keys → Routes: Houston answers
+// API-key-free accounts' /api/info.json lookups from Reddit's GraphQL API,
+// falling back to the usual route (ApolloHouston.h). Default NO.
+static NSString *const UDKeyHoustonEnabled = @"HoustonEnabled";
 // Reddit's modern web Chat, for API-key and API-key-free accounts alike. Off
 // means Apollo's own Direct Chat, which needs Reddit API credentials.
 static NSString *const UDKeyUseModernRedditChat = @"UseModernRedditChat";
@@ -753,7 +852,7 @@ static NSString *const UDKeyUpdateSkippedVersion = @"UpdateSkippedVersion"; // "
 // Feed thumbnails for text posts with embedded images (off = native behavior).
 static NSString *const UDKeyFeedTextPostThumbnails = @"FeedTextPostThumbnails";
 // Restores the last feed, open post and reading position after process eviction.
-// Default YES. Turning it off deletes any saved or pending reading session.
+// Default NO. Turning it off deletes any saved or pending reading session.
 static NSString *const UDKeyRestoreReadingSession = @"RestoreReadingSession";
 // Replaces Apollo's fixed two/three-tile Reddit-gallery mosaic in large feed
 // cards with a horizontally paging image carousel. Default YES. See
@@ -862,6 +961,13 @@ static NSString *const UDKeyActionMenuLayouts = @"ActionMenuLayouts";
 static NSString *const UDKeyActionMenuLastPresented = @"ActionMenuLastPresented";
 // Posted (object = the context id) whenever a menu's order or hidden set changes.
 static NSString *const ApolloActionMenuLayoutsChangedNotification = @"ApolloActionMenuLayoutsChangedNotification";
+
+// All+ r/all: blend NSFW posts into r/all the way old Reddit's r/all showed
+// them (see ApolloAllPlusNSFW.xm / ApolloAllPlusMerge.m). Opt-in, default OFF.
+static NSString *const UDKeyAllPlusNSFWEnabled = @"AllPlusNSFWEnabled";
+// User boost added to candidate hot-rank on the r/all merge.
+// double in [0.0, 2.0]; 0.0 = pure hot-merge. Set from the settings slider.
+static NSString *const UDKeyAllPlusNSFWBoost = @"AllPlusNSFWBoost";
 
 // The last TWEAK_VERSION (without the leading "v") the What's New sheet was
 // shown for (or silently advanced past, when a version has no catalog entry).

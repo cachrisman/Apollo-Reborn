@@ -566,6 +566,16 @@ static UITableView *ApolloRootSettingsTableInView(UIView *view) {
             UIContentSizeCategoryIsAccessibilityCategory(tableView.traitCollection.preferredContentSizeCategory)) {
             return UITableViewAutomaticDimension;
         }
+        // Apollo's General row is self-sized, so asking for its height gave
+        // these plain cells their own sizing, which runs taller than Apollo's
+        // rows when Apollo's Text Size is larger than the system's. Size them
+        // like Apollo's rows instead.
+        if (!IsLiquidGlass()) {
+            NSString *title = indexPath.section == 0
+                ? (indexPath.row == 0 ? @"Apollo Reborn" : @"Buy Us a Coffee")
+                : (indexPath.row == 0 ? @"Wallpapers" : @"About");
+            return ApolloSettingsClassicRowHeight(tableView, title, nil, YES, 24.0);
+        }
         return MAX(52.0, ceil(ApolloSettingsFont(UIFontTextStyleBody, tableView.traitCollection).lineHeight) + 22.0);
     }
     return %orig;

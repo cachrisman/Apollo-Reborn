@@ -14,7 +14,10 @@
 #import "ApolloUploadAlbumCompatibility.h"
 #import "ApolloImgChestUpload.h"
 #import "ApolloMarkdownToolbarGif.h"
+#import "ApolloSubredditInfoCache.h"
+#import "ApolloUploadOriginalGIF.h"
 #import "ApolloMediaMetadata.h"
+#import "ApolloNewVideoPost.h"
 #import "ApolloState.h"
 
 // Defined (extern "C") in ApolloChatComposer.xm: YES while a chat photo upload is in flight, so we
@@ -98,6 +101,8 @@ static char kApolloRedditCommentResponseDataKey;
 static char kApolloRedditSubmitResponseDataKey;
 static char kApolloRedditSubmitRequestKey;
 static char kApolloRedditNativeUploadAttemptKey;
+// The kept camera-roll GIF copy a fromFile: upload is sending (#1663), released by -cancel.
+static char kApolloOriginalGIFTaskFileKey;
 
 static NSObject *ApolloRedditUploadAssetMapLock(void) {
     static NSObject *lock;
@@ -418,6 +423,13 @@ static NSDictionary *ApolloRedditUploadInfoForAssetID(NSString *assetID) {
         NSDictionary *info = sRedditUploadInfoByAssetID[assetID];
         return [info isKindOfClass:[NSDictionary class]] ? [info copy] : nil;
     }
+}
+
+NSString *ApolloRedditUploadedImageExtensionForAssetID(NSString *assetID) {
+    NSDictionary *info = ApolloRedditUploadInfoForAssetID(assetID);
+    if (![info[@"mediaKind"] isEqual:@"image"]) return nil;
+    NSString *extension = info[@"extension"];
+    return [extension isKindOfClass:[NSString class]] && extension.length > 0 ? extension : nil;
 }
 
 static void ApolloRecordRedditUploadedVideoPosterInfo(NSString *assetID, NSURL *posterURL, NSString *posterAssetID) {
@@ -1652,7 +1664,9 @@ static NSData *ApolloRedditRichTextJSONDataForText(NSString *text) {
             ApolloLog(@"[RedditUpload] No asset ID recorded for uploaded media URL; falling back to markdown rewrite");
             return nil;
         }
-        [blocks addObject:@{ @"e": @"img", @"id": assetID, @"c": @"" }];
+        // An uploaded GIF is RTJSON's "gif" media element; "img" is a still.
+        BOOL animated = [ApolloRedditUploadInfoForAssetID(assetID)[@"mimeType"] isEqual:@"image/gif"];
+        [blocks addObject:@{ @"e": animated ? @"gif" : @"img", @"id": assetID, @"c": @"" }];
         cursor = NSMaxRange(blockRange);
     }
     if (cursor < text.length) {
@@ -2420,6 +2434,11 @@ void ApolloRedditTransformSubmitResponseAsync(NSData *originalData, NSURLRequest
             ApolloLog(@"[RedditUpload] Normalized media submit success response (linkID=%@, url=%@)",
                       directLinkID.length ? @"present" : @"(missing)", commentsURL.length ? @"present" : @"(missing)");
             ApolloMediaComposerMarkBodyTextSubmitted();
+            if (ApolloRedditSubmitContextIsVideo(context)) {
+                // Holds Posted! until the post has its video (ApolloNewVideoPost.xm).
+                ApolloNewVideoPostDeliverWhenPlayable(directLinkID, ^{ completion(synth); });
+                return;
+            }
             completion(synth);
             return;
         }
@@ -2447,6 +2466,11 @@ void ApolloRedditTransformSubmitResponseAsync(NSData *originalData, NSURLRequest
         if (synth.length == 0) { completion(originalData); return; }
         ApolloLog(@"[RedditUpload] Delivering synthesized /api/submit success response (linkID=%@, %lu bytes)", linkID.length ? @"present" : @"(missing)", (unsigned long)synth.length);
         ApolloMediaComposerMarkBodyTextSubmitted();
+        if (ApolloRedditSubmitContextIsVideo(resolutionContext)) {
+            // Holds Posted! until the post has its video (ApolloNewVideoPost.xm).
+            ApolloNewVideoPostDeliverWhenPlayable(linkID, ^{ completion(synth); });
+            return;
+        }
         completion(synth);
     });
 }
@@ -3092,6 +3116,39 @@ static BOOL ApolloShouldUseCookieRedditUpload(NSURLRequest *request) {
     return YES;
 }
 
+// Apollo's Imgur request carries no Content-Type, so the bytes decide. A
+// camera-roll GIF swapped back in (#1663) must not go out labelled image/jpeg.
+static NSString *ApolloUploadMIMETypeForBody(NSURLRequest *request, NSData *body) {
+    if (ApolloUploadDataIsGIF(body)) return @"image/gif";
+    return ApolloMediaMIMETypeForFilename(nil, [request valueForHTTPHeaderField:@"Content-Type"]);
+}
+
+// Whether a camera-roll GIF picked for this upload (#1663) has to go out as Apollo's
+// still after all; returns the reason, or nil to upload the GIF. GIFs are kept for
+// comment/reply uploads only. Reddit's "Media in comments" settings also have
+// separate toggles for uploaded images and uploaded GIFs: where a subreddit takes
+// images but not GIFs, a native Reddit upload of the GIF would be refused when the
+// comment is submitted, so that case keeps the still (what Apollo always posted).
+// Mirrors the routing order in the upload hooks below: the link host posts a plain
+// link, an Image Chest host takes the upload unless Auto forces native, and a
+// keyless session without a web lease falls back to Imgur.
+static NSString *ApolloOriginalGIFStillReason(NSURLRequest *request) {
+    if (ApolloChatImageUploadPending()) return @"a chat upload";
+    if (ApolloCommentLinkUploadPending()) return nil;
+    NSString *subreddit = ApolloActiveCommentComposerSubreddit();
+    if (subreddit.length == 0) return @"no comment composer";
+    BOOL nativeForced = ApolloCommentNativeUploadPending();
+    if (sImageUploadProvider == ImageUploadProviderImgChest && !nativeForced) return nil;
+    BOOL cookieUpload = ApolloShouldUseCookieRedditUpload(request);
+    if (ApolloWebJSONBearerIsSynthetic(ApolloRedditUploadBearerToken()) && !cookieUpload) return nil;
+    if (!nativeForced && !cookieUpload && sImageUploadProvider != ImageUploadProviderReddit) return nil;
+    ApolloSubredditInfo *info = [[ApolloSubredditInfoCache sharedCache] cachedInfoForSubreddit:subreddit];
+    if (info.imageCommentKindsAvailable && info.allowsStaticImageComments && !info.allowsAnimatedImageComments) {
+        return [NSString stringWithFormat:@"r/%@ allows image comments but not GIFs", subreddit];
+    }
+    return nil;
+}
+
 static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *mediaFileURL, NSString *filename, NSString *mimeType,
                                                   NSData *videoPosterData, NSDictionary *videoContext, NSURL *originalURL, ApolloRedditNativeUploadAttempt *attempt,
                                                   void (^completionHandler)(NSData *, NSURLResponse *, NSError *)) {
@@ -3254,6 +3311,12 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
     // multi-image gallery submits pass Reddit's ownership check. The resolve
     // can mint synchronously (bounded network wait), so hop off the calling
     // queue; everything downstream is async callbacks anyway.
+    //
+    // The website client's bearer, which is what token_v2 is: once token_v2 has
+    // aged out, a bearer minted for the Android app client gets Reddit's 403
+    // block page on this lease (checked 2026-11-25 on a new account), and the
+    // cookie lease below returns no asset_id, so Apollo never learns the post's
+    // ID and reports a post Reddit did create as failed.
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         if (ApolloRedditNativeUploadAttemptIsCancelled(attempt, @"keyless-bearer-resolve")) return;
         NSString *ownBearer = sessionUsername.length > 0 ? ApolloWebJSONKeylessOAuthBearer(sessionUsername) : nil;
@@ -3267,12 +3330,14 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
         ApolloLog(@"[RedditUpload] Leasing media under u/%@'s own web bearer", sessionUsername);
         // A minted bearer is unproven until a fetch succeeds with it — a dead
         // session yields an anonymous token that the lease 401/403s. Report
-        // that outcome (drops the mint + arms the backoff) and retry once
-        // through the cookie web lease so single-image uploads still work.
+        // that outcome (drops the mint) and retry once through the cookie web
+        // lease so single-image uploads still work.
         ApolloRedditMediaUploadCompletion bearerOutcomeCompletion = ^(NSURL *mediaURL, NSString *assetID, NSString *webSocketURL, NSError *error) {
             BOOL authRejected = error && [error.domain isEqualToString:@"ApolloRedditMediaUpload"] && (error.code == 401 || error.code == 403);
             if (authRejected && !ApolloRedditNativeUploadAttemptIsCancelled(attempt, @"keyless-bearer-rejected")) {
-                ApolloWebJSONInvalidateOAuthBearerForAccount(sessionUsername, ownBearer);
+                // Only a 401 says the bearer itself is no good. Houston and Chat
+                // use the same minted token, so a 403 here doesn't cost them it.
+                if (error.code == 401) ApolloWebJSONInvalidateOAuthBearerForAccount(sessionUsername, ownBearer);
                 ApolloLog(@"[RedditUpload] Web-bearer media lease rejected (HTTP %ld) — retrying via the cookie web lease", (long)error.code);
                 startCookieLeaseUpload();
                 return;
@@ -3312,6 +3377,22 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromData:(NSData *)bodyData completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
     ApolloRedditCaptureBearerTokenFromRequest(request, @"NSURLSession uploadTaskWithRequest:fromData:");
 
+    // Camera-roll GIF (#1663): Apollo flattened it to a JPEG of its first frame
+    // before building this request. Re-issue the upload with the original GIF so
+    // every route below (Reddit, Imgur, Image Chest, the link host) keeps the
+    // animation. The GIF's bytes match no stored JPEG, so the re-entry routes once.
+    if (completionHandler && ApolloIsImgurImageUploadRequest(request)) {
+        NSData *originalGIF = ApolloUploadOriginalGIFDataForBody(bodyData);
+        NSString *stillReason = originalGIF ? ApolloOriginalGIFStillReason(request) : nil;
+        if (stillReason) {
+            ApolloLog(@"[OriginalGIF] Uploading Apollo's still: %@", stillReason);
+        } else if (originalGIF) {
+            ApolloLog(@"[OriginalGIF] Uploading the original GIF (%lu bytes) instead of Apollo's still (%lu bytes, fromData)",
+                      (unsigned long)originalGIF.length, (unsigned long)bodyData.length);
+            return [self uploadTaskWithRequest:request fromData:originalGIF completionHandler:completionHandler];
+        }
+    }
+
     // Comment Link Host: an upload initiated from the comment/reply editor (window
     // armed by the photo-button hook in ApolloMarkdownToolbarGif.xm) routes to the
     // chosen link host and gets posted as a plain link — subreddits can disallow
@@ -3322,7 +3403,7 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
     BOOL commentLinkImgur = NO;
     if (completionHandler && ApolloIsImgurImageUploadRequest(request) &&
         !ApolloChatImageUploadPending() && ApolloCommentLinkUploadPending()) {
-        NSString *linkMIMEType = ApolloMediaMIMETypeForFilename(nil, [request valueForHTTPHeaderField:@"Content-Type"]);
+        NSString *linkMIMEType = ApolloUploadMIMETypeForBody(request, bodyData);
         // ImgChest can't host video and needs its API key; Imgur needs an Imgur
         // client id (the request chokepoints sign uploads with it — a keyless
         // Imgur upload just 401s). When the chosen leg is unusable fall through
@@ -3362,7 +3443,7 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
         BOOL chestForChat = ApolloChatImageUploadPending();   // capture now; the upload completes asynchronously
         if (chestForChat) ApolloChatClearImageUpload();        // window consumed: don't let it leak to a later non-chat upload
         BOOL chestForCommentLink = commentLinkImgChest;
-        NSString *chestMIMEType = ApolloMediaMIMETypeForFilename(nil, [request valueForHTTPHeaderField:@"Content-Type"]);
+        NSString *chestMIMEType = ApolloUploadMIMETypeForBody(request, bodyData);
         if (!ApolloImgChestUploadAvailable() || ApolloMediaMIMETypeIsVideo(chestMIMEType)) {
             ApolloLog(@"[ImgChestUpload] %@ — falling back to Imgur (fromData)",
                       !ApolloImgChestUploadAvailable() ? @"no ImgChest API key" : @"video uploads not supported by ImgChest");
@@ -3450,7 +3531,7 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
         return %orig;
     }
 
-    NSString *mimeType = ApolloMediaMIMETypeForFilename(nil, [request valueForHTTPHeaderField:@"Content-Type"]);
+    NSString *mimeType = ApolloUploadMIMETypeForBody(request, bodyData);
     NSString *extension = ApolloRedditUploadExtensionForMIMEType(mimeType);
     NSString *filename = [@"apollo-upload" stringByAppendingPathExtension:extension];
     NSData *uploadData = bodyData ?: [NSData data];
@@ -3513,6 +3594,33 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
 
 - (NSURLSessionUploadTask *)uploadTaskWithRequest:(NSURLRequest *)request fromFile:(NSURL *)fileURL completionHandler:(void (^)(NSData *, NSURLResponse *, NSError *))completionHandler {
     ApolloRedditCaptureBearerTokenFromRequest(request, @"NSURLSession uploadTaskWithRequest:fromFile:");
+
+    // Camera-roll GIF (#1663): see the fromData: hook. The kept copy is a .gif
+    // file, so the filename-based MIME type below reads image/gif.
+    if (completionHandler && ApolloIsImgurImageUploadRequest(request)) {
+        NSURL *originalGIFFile = ApolloUploadOriginalGIFFileForBodyFile(fileURL);
+        NSString *stillReason = originalGIFFile ? ApolloOriginalGIFStillReason(request) : nil;
+        if (stillReason) {
+            ApolloUploadOriginalGIFReleaseFile(originalGIFFile);   // not sent: delete the kept copy now
+            ApolloLog(@"[OriginalGIF] Uploading Apollo's still: %@", stillReason);
+        } else if (originalGIFFile) {
+            ApolloLog(@"[OriginalGIF] Uploading the original GIF instead of Apollo's still (fromFile)");
+            // Every route below reads the file before it completes (Imgur and Image
+            // Chest stream it, the Reddit path reads it after its fast-fail), so the
+            // kept copy is deleted once the upload finishes, cancellation included.
+            void (^releasingHandler)(NSData *, NSURLResponse *, NSError *) = ^(NSData *data, NSURLResponse *response, NSError *error) {
+                completionHandler(data, response, error);
+                ApolloUploadOriginalGIFReleaseFile(originalGIFFile);
+            };
+            NSURLSessionUploadTask *task = [self uploadTaskWithRequest:request fromFile:originalGIFFile completionHandler:releasingHandler];
+            // A cancelled native Reddit upload never calls its completion (its attempt
+            // stops at the next stage), so the task carries the copy and -cancel below
+            // releases it too. Apollo cancels the rest of a pick's uploads when one fails.
+            if (task) objc_setAssociatedObject(task, &kApolloOriginalGIFTaskFileKey, originalGIFFile, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            else ApolloUploadOriginalGIFReleaseFile(originalGIFFile);
+            return task;
+        }
+    }
 
     // Comment Link Host (see the fromData: hook): comment/reply-editor uploads go
     // to the chosen link host and are posted as a plain link; chat keeps precedence.
@@ -3705,6 +3813,8 @@ static void ApolloCompleteRedditNativeMediaUpload(NSData *mediaData, NSURL *medi
     ApolloRedditNativeUploadAttempt *attempt = objc_getAssociatedObject(self, &kApolloRedditNativeUploadAttemptKey);
     if (attempt) [attempt cancelWithReason:@"NSURLSessionTask cancel"];
     ApolloImgChestCancelOperationAssociatedWithTask(self);
+    NSURL *keptGIF = objc_getAssociatedObject(self, &kApolloOriginalGIFTaskFileKey);
+    if (keptGIF) ApolloUploadOriginalGIFReleaseFile(keptGIF);
     %orig;
 }
 
@@ -4021,7 +4131,8 @@ void ApolloImageUploadHostInstallRebindings(void) {
             {"CGImageDestinationAddImage", (void *)hooked_CGImageDestinationAddImage,
              (void **)&orig_CGImageDestinationAddImage},
         }, 2);
+        ApolloUploadOriginalGIFInstallRebindings(_dyld_get_image_header(i), _dyld_get_image_vmaddr_slide(i));
         return;
     }
-    ApolloLog(@"[ImageUploadHost] Apollo image not found; full-resolution upload bypass inactive");
+    ApolloLog(@"[ImageUploadHost] Apollo image not found; full-resolution upload bypass and camera-roll GIF uploads inactive");
 }

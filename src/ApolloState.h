@@ -30,6 +30,9 @@ extern NSString *sImgurClientId;
 extern NSString *sImageChestAPIToken;
 extern NSString *sRedirectURI;
 extern NSString *sUserAgent;
+// Reddit Tracking (ApolloRedditTracking.h). Both default NO.
+extern BOOL sSendRedditDeviceID;
+extern BOOL sKeepRedditCookies;
 extern NSString *sRandomSubredditsSource;
 extern NSString *sRandNsfwSubredditsSource;
 extern NSString *sTrendingSubredditsSource;
@@ -125,6 +128,16 @@ extern BOOL sUseProfileAvatarTabIcon;
 // Hide the visible main-tab labels while retaining/restoring the underlying
 // UITabBarItem titles. Opt-in; default OFF via registerDefaults.
 extern BOOL sHideTabBarTitles;
+// Unread badge style; all opt-in, default OFF via registerDefaults
+// (UDKeyUnreadBadge*). Change them through ApolloUnreadBadgesSet* so the
+// badges on screen restyle at once.
+extern BOOL sUnreadBadgeCompactTabBar;
+extern BOOL sUnreadBadgeCompactInbox;
+extern BOOL sUnreadBadgeThemeColor;
+// Inactive tab icon tint (ApolloTabBarStyle.xm).
+extern BOOL sTintInactiveTabIcons;
+// Liquid Glass navigation bar buttons in the theme accent (ApolloNavigationActions.xm).
+extern BOOL sAccentNavigationButtons;
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -197,11 +210,30 @@ extern "C" {
 // Opt-in top navigation bar movement, following the bottom tab bar's scroll
 // behavior while Hide Bars on Scroll is enabled. Default NO.
 extern BOOL sHideTopBarOnScroll;
-// Experimental Duo landscape feed layout: 0 = Original (default),
-// 2 = Focused feed; value 1 is retired. Read live by ApolloMediaHinge.
-extern NSInteger sDuoLandscapeFeedLayout;
+// Experimental opened-Duo feed layout, portrait and landscape:
+// 0 = Original (default), 2 = Focused feed; value 1 is retired.
+// Read live by ApolloMediaHinge.
+extern NSInteger sDuoUnfoldedFeedLayout;
 // Standard (default NO) or Liquid Glass for the open Duo subreddit panel.
 extern BOOL sDuoSubredditPanelGlassEnabled;
+// The feed sidebar beside Posts on the open Duo in landscape (default NO).
+extern BOOL sDuoFeedSidebarEnabled;
+typedef NS_ENUM(NSInteger, ApolloDuoFeedSidebarStyle) {
+    ApolloDuoFeedSidebarStyleLiquidGlass = 0,
+    ApolloDuoFeedSidebarStyleStandard = 1,
+};
+// Standard (default; a solid column) or Liquid Glass (a rounded glass panel)
+// for the feed sidebar.
+extern NSInteger sDuoFeedSidebarStyle;
+typedef NS_ENUM(NSInteger, ApolloDuoFeedSidebarContent) {
+    ApolloDuoFeedSidebarContentFavorites = 0,
+    ApolloDuoFeedSidebarContentMultireddits = 1,
+    ApolloDuoFeedSidebarContentBoth = 2,
+};
+// What the feed sidebar lists under Subreddits (default Favorites).
+extern NSInteger sDuoFeedSidebarContent;
+// Modern sheet or Apollo's Classic popup for the subreddit quick-switcher.
+extern BOOL sSubredditSwitcherSheetEnabled;
 BOOL ApolloSupportsNativeTabBarScrollBehavior(void);
 #ifdef __cplusplus
 }
@@ -273,10 +305,14 @@ extern BOOL sThreeStateVoting;
 // while you're at the top, and shows a "N new comments" jump pill when you've scrolled down
 // to read/reply. See ApolloLiveCommentsFollow.xm. Default ON via registerDefaults.
 extern BOOL sLiveCommentsFollow;
+extern NSInteger sCommentNavigationMode; // 0 = parent threads; 1 = new comments
 // Per-post comment sort memory (issue #555): reopening a post restores the comment
 // sort last picked inside it; other posts keep Apollo's native sort chain. Opt-in;
 // default OFF via registerDefaults. See ApolloPerPostCommentSort.xm.
 extern BOOL sPerPostCommentSort;
+// Mark Read on Scroll includes stickied posts (issue #1790). Opt-in; default OFF via
+// registerDefaults. See ApolloStickiedMarkRead.xm.
+extern BOOL sMarkStickiedPostsReadOnScroll;
 
 // "Header Style" (user-facing name): override for the TOP scroll edge effect on
 // iOS 26+ Liquid Glass. iOS 26 defaults to Soft; iOS 27 betas default to Hard,
@@ -373,6 +409,8 @@ typedef NS_ENUM(NSInteger, ApolloSubredditFeedIconStyle) {
     ApolloSubredditFeedIconStyleTinted = 2,
     ApolloSubredditFeedIconStyleSoftTile = 3,
     ApolloSubredditFeedIconStyleSolidTile = 4,
+    // Tinted's glyphs in the system text color: white in Dark Mode, black in Light.
+    ApolloSubredditFeedIconStyleMonochrome = 5,
 };
 typedef NS_ENUM(NSInteger, ApolloSubredditFeedLayout) {
     ApolloSubredditFeedLayoutRows = 0,
@@ -645,9 +683,17 @@ extern BOOL sWebJSONEnabled;
 // active account is API-key-free; read it through
 // ApolloReduceRateLimitingActive() (ApolloReduceRateLimiting.h). Default NO.
 extern BOOL sReduceRateLimiting;
+// Suspension Banner (UDKeySuspensionBannerEnabled): the red banner that says
+// Reddit has suspended the account in use (ApolloSuspensionBanner.h).
+// Default YES.
+extern BOOL sSuspensionBannerEnabled;
 // Use Route Updates (UDKeyKeylessRouteUpdates): keyless-routes.json may adjust
 // the API-Key-Free route table (ApolloWebJSONRouteUpdates.h). Default YES.
 extern BOOL sKeylessRouteUpdates;
+// Use GraphQL (UDKeyHoustonEnabled): Houston may answer API-key-free reads
+// (ApolloHouston.h). Read for every request, so a change applies to the next
+// one. Default NO.
+extern BOOL sHoustonEnabled;
 // Native Polls (ApolloPollVoting.xm / ApolloPollCompose.xm): master gate for
 // the experimental poll voting + creation feature. Default NO. Cached here (not
 // re-read from NSUserDefaults per call) because the poll node's layoutSubviews
@@ -727,11 +773,19 @@ extern BOOL sTagFilterSpoiler;
 //   nsfw (NSNumber BOOL), spoiler (NSNumber BOOL), mode (NSString).
 extern NSDictionary<NSString *, NSDictionary *> *sTagFilterSubredditOverrides;
 
-// Post filters (Reborn) feature — see UserDefaultConstants.h.
+// All+ r/all: NSFW posts blended into r/all (see ApolloAllPlusNSFW.xm / ApolloAllPlusMerge.m).
+extern BOOL sAllPlusNSFWEnabled;   // master toggle (default NO)
+extern double sAllPlusNSFWBoost;   // user boost added to candidate hot-rank ([0,2], default 0)
+
+// Post filters (Reborn) feature — see UserDefaultConstants.h. These are the
+// MATCH forms the feed reads (everything lowercased); ApolloPostFilterStore owns
+// them and keeps the as-typed forms the settings screens show.
 // Lowercased subreddit -> @{ @"keywords": NSArray<NSString*>, @"flairs": NSArray<NSString*> }.
 extern NSDictionary<NSString *, NSDictionary *> *sPostFilterSubreddits;
 // Lowercased subreddit-name substrings (hide any subreddit whose name contains one).
 extern NSArray<NSString *> *sPostFilterNameSubstrings;
+// Filters & Blocks shows Apollo's own lists A-Z (UDKeyFilterListsSortAlphabetically).
+extern BOOL sFilterListsSortAlphabetically;
 
 #pragma mark - Cross-module predicates
 

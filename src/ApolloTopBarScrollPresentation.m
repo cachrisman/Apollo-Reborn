@@ -13,6 +13,7 @@
 static char kApolloTopBarScrollStateKey;
 static char kApolloTopBarScrollToTopActiveKey;
 static char kApolloTopBarNativePolicyKey;
+static char kApolloTopBarHeaderAccessoryKey;
 static NSString *const ApolloTopBarScrollAnimationKey = @"apollo.topBar.scrollTranslation";
 static NSString *const ApolloTopBarScrollGenerationKey = @"apollo.topBar.generation";
 
@@ -20,14 +21,36 @@ static NSString *const ApolloTopBarScrollGenerationKey = @"apollo.topBar.generat
 // independently of UINavigationBar. This owner remains present even when the
 // selected Header Style makes its effect transparent. Keep each exact top
 // effect owner with the same presentation animation; its siblings include the
-// BOTTOM effect and a capture-only source.
+// BOTTOM effect and a capture-only source. A page's header accessory (below)
+// joins them the same way.
 @interface ApolloTopBarHeaderPart : NSObject
 @property (nonatomic, weak) UIView *view;
+@property (nonatomic) BOOL accessory;
 @property (nonatomic) BOOL originalInteractionEnabled;
 @property (nonatomic) BOOL originalAccessibilityHidden;
 @end
 @implementation ApolloTopBarHeaderPart
 @end
+
+// A page view pinned below the header that hides and shows with it, like
+// Friends' Friends/Posts/Comments strip. Elsewhere it joins the header parts
+// and shares the bar's spring. On the Duo, UIKit minimizes the header itself,
+// so the accessory slides off the top on its own when the header minimizes.
+@interface ApolloTopBarHeaderAccessory : NSObject
+@property (nonatomic, weak) UIView *view;
+@property (nonatomic) BOOL duoHidden;
+@property (nonatomic) CGFloat duoHiddenOffset;
+@property (nonatomic) BOOL originalInteractionEnabled;
+@property (nonatomic) BOOL originalAccessibilityHidden;
+@end
+@implementation ApolloTopBarHeaderAccessory
+@end
+
+static UIView *ApolloTopBarAccessoryView(UIViewController *controller) {
+    ApolloTopBarHeaderAccessory *accessory =
+        controller ? objc_getAssociatedObject(controller, &kApolloTopBarHeaderAccessoryKey) : nil;
+    return accessory.view;
+}
 
 @class ApolloTopBarScrollState;
 static NSHashTable<ApolloTopBarScrollState *> *sApolloTopBarActiveStates;
@@ -119,14 +142,17 @@ void ApolloTopBarApplyNativeScrollPolicy(UIViewController *controller,
 
     // Public iOS 27 API, resolved dynamically because device builds use the
     // pinned iOS 26 SDK. UIBarMinimizationBehavior: Automatic=0, Never=1,
-    // OnScrollDown=2. UINavigationItem copies the configuration on assignment.
-    static SEL getConfiguration, setConfiguration, getBehavior, setBehavior;
+    // OnScrollDown=2. UIBarMinimizationSafeAreaAdjustment: Automatic=0,
+    // Enabled=1, Disabled=2. UINavigationItem copies the configuration on assignment.
+    static SEL getConfiguration, setConfiguration, getBehavior, setBehavior, getSafeArea, setSafeArea;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         getConfiguration = NSSelectorFromString(@"navigationBarMinimization");
         setConfiguration = NSSelectorFromString(@"setNavigationBarMinimization:");
         getBehavior = NSSelectorFromString(@"minimizationBehavior");
         setBehavior = NSSelectorFromString(@"setMinimizationBehavior:");
+        getSafeArea = NSSelectorFromString(@"safeAreaAdjustment");
+        setSafeArea = NSSelectorFromString(@"setSafeAreaAdjustment:");
     });
     UINavigationItem *item = controller.navigationItem;
     if (![item respondsToSelector:getConfiguration] || ![item respondsToSelector:setConfiguration]) return;
@@ -147,10 +173,17 @@ void ApolloTopBarApplyNativeScrollPolicy(UIViewController *controller,
     BOOL topJump = navigation.topViewController == controller &&
         [objc_getAssociatedObject(navigation, &kApolloTopBarScrollToTopActiveKey) boolValue];
     NSInteger behavior = sHideTopBarOnScroll && !editing && !topJump ? 2 : 1;
+    // A minimized header that shrinks the safe area moves every row by its
+    // height when UIKit expands it again on its own: after a cancelled Back
+    // swipe, or when the split puts a thread back after a cancelled column
+    // drag. UIKit can't keep or restore the minimized state, so the safe area
+    // stays put and the header minimizes over the content instead.
+    BOOL setsSafeArea = [configuration respondsToSelector:getSafeArea] && [configuration respondsToSelector:setSafeArea];
     // This can also run after navigation layout. Reading the current public
     // configuration makes repeats idempotent without allocating or writing
     // UIKit state as the user scrolls. Bottom-bar progress never calls here.
-    if (((NSInteger (*)(id, SEL))objc_msgSend)(configuration, getBehavior) == behavior) return;
+    if (((NSInteger (*)(id, SEL))objc_msgSend)(configuration, getBehavior) == behavior &&
+        (!setsSafeArea || ((NSInteger (*)(id, SEL))objc_msgSend)(configuration, getSafeArea) == 2)) return;
     if (!state) {
         state = [ApolloTopBarNativePolicy new];
         state.originalConfiguration = [configuration copy];
@@ -159,13 +192,34 @@ void ApolloTopBarApplyNativeScrollPolicy(UIViewController *controller,
     }
     id updated = [configuration copy];
     ((void (*)(id, SEL, NSInteger))objc_msgSend)(updated, setBehavior, behavior);
+    if (setsSafeArea) ((void (*)(id, SEL, NSInteger))objc_msgSend)(updated, setSafeArea, 2);
     ((void (*)(id, SEL, id))objc_msgSend)(item, setConfiguration, updated);
     state.appliedConfiguration = [((id (*)(id, SEL))objc_msgSend)(item, getConfiguration) copy];
-    // Keep safe-area/restoration policy and hidesSearchBarWhenScrolling as
-    // configured by UIKit and the search owner. Search-palette collapse is
-    // distinct from minimizing the navigation title and controls.
-    ApolloLog(@"[AutoHideTopBar] Duo native behavior=%ld editing=%d topJump=%d controller=%@",
-        (long)behavior, editing, topJump, NSStringFromClass(controller.class));
+    // Keep the restoration policy and hidesSearchBarWhenScrolling as configured
+    // by UIKit and the search owner. Search-palette collapse is distinct from
+    // minimizing the navigation title and controls.
+    ApolloLog(@"[AutoHideTopBar] Duo native behavior=%ld safeAreaFixed=%d editing=%d topJump=%d controller=%@",
+        (long)behavior, setsSafeArea, editing, topJump, NSStringFromClass(controller.class));
+}
+
+// Minimizing slides the bar's content view up out of the bar.
+static BOOL ApolloTopBarDuoHeaderMinimized(UINavigationBar *bar) {
+    for (UIView *view in bar.subviews) {
+        if ([view isKindOfClass:ApolloClassUIBarContentView]) return CGRectGetMidY(view.frame) < 0;
+    }
+    return NO;
+}
+
+BOOL ApolloTopBarMinimizedHeaderContainsPoint(UINavigationBar *bar, CGPoint point) {
+    if (!sHideTopBarOnScroll || !ApolloDuoUsesAdaptiveBars()) return NO;
+    if (!bar.window || bar.hidden || bar.alpha < 0.01 || !bar.userInteractionEnabled) return NO;
+    CGRect bounds = bar.bounds;
+    CGFloat windowTop = -[bar convertPoint:CGPointZero toView:nil].y;
+    if (point.y < windowTop || point.y >= CGRectGetMaxY(bounds) ||
+        point.x < CGRectGetMinX(bounds) || point.x >= CGRectGetMaxX(bounds)) return NO;
+    if (!ApolloTopBarDuoHeaderMinimized(bar)) return NO;
+    id navigation = bar.delegate;
+    return [navigation isKindOfClass:UINavigationController.class] && ApolloTopBarIsMainNavigation(navigation);
 }
 
 static void ApolloTopBarRestoreHeaderPart(ApolloTopBarHeaderPart *part) {
@@ -203,9 +257,12 @@ static BOOL ApolloTopBarIsNativeTopEffect(UIView *view) {
 }
 
 static BOOL ApolloTopBarHeaderBelongsToState(UIView *view, ApolloTopBarScrollState *state) {
-    UIView *content = state.navigationController.topViewController.viewIfLoaded;
+    UIViewController *top = state.navigationController.topViewController;
+    UIView *content = top.viewIfLoaded;
     if (!content || view.window != state.bar.window || ![view isDescendantOfView:content] ||
-        view.hidden || view.alpha < 0.01 || !ApolloTopBarIsNativeTopEffect(view)) return NO;
+        view.hidden || view.alpha < 0.01) return NO;
+    if (view == ApolloTopBarAccessoryView(top)) return YES;
+    if (!ApolloTopBarIsNativeTopEffect(view)) return NO;
     CGRect frame = [view convertRect:view.bounds toView:view.window];
     CGRect barFrame = [state.bar convertRect:state.bar.bounds toView:view.window];
     // Exclude independent scroll regions inside cells. A header pocket meets
@@ -225,7 +282,8 @@ static void ApolloTopBarCopyAnimationToHeader(ApolloTopBarScrollState *state,
     CGPoint unit = [view.superview convertPoint:CGPointMake(0, 1) fromView:view.window];
     CGFloat scale = unit.y - zero.y;
     CAAnimation *animation;
-    if (!state.hidden && [source isKindOfClass:CASpringAnimation.class]) {
+    // An accessory moves rigidly with the bar; only the material stretches.
+    if (!state.hidden && !part.accessory && [source isKindOfClass:CASpringAnimation.class]) {
         CASpringAnimation *spring = (CASpringAnimation *)source;
         CGFloat mass = spring.mass;
         CGFloat stiffness = spring.stiffness;
@@ -296,11 +354,13 @@ static void ApolloTopBarAttachHeader(UIView *view, ApolloTopBarScrollState *stat
     }
     ApolloTopBarHeaderPart *part = [ApolloTopBarHeaderPart new];
     part.view = view;
+    part.accessory = view == ApolloTopBarAccessoryView(state.navigationController.topViewController);
     part.originalInteractionEnabled = view.userInteractionEnabled;
     part.originalAccessibilityHidden = view.accessibilityElementsHidden;
     [state.headerParts addObject:part];
-    // The native effect contains a TouchBlocker. Its model-space hit region
-    // must not remain over the newly exposed content while it is offscreen.
+    // The native effect contains a TouchBlocker, and an accessory has its own
+    // controls. Neither model-space hit region may remain over the newly
+    // exposed content while it is offscreen.
     view.userInteractionEnabled = NO;
     view.accessibilityElementsHidden = YES;
     ApolloTopBarCopyAnimationToHeader(state, part);
@@ -322,7 +382,10 @@ static void ApolloTopBarSynchronizeHeaders(ApolloTopBarScrollState *state) {
             [state.headerParts removeObject:part];
         }
     }
-    ApolloTopBarCollectHeaders(state.navigationController.topViewController.viewIfLoaded, state);
+    UIViewController *top = state.navigationController.topViewController;
+    ApolloTopBarCollectHeaders(top.viewIfLoaded, state);
+    UIView *accessory = ApolloTopBarAccessoryView(top);
+    if (accessory) ApolloTopBarAttachHeader(accessory, state);
 }
 
 static CGFloat ApolloTopBarHiddenOffset(ApolloTopBarScrollState *state) {
@@ -545,4 +608,83 @@ void ApolloTopBarRevalidateHeaderView(UIView *view) {
             }
         }
     }
+}
+
+// MARK: - Header accessories
+
+static NSString *const ApolloTopBarAccessoryAnimationKey = @"apollo.topBar.duoAccessory";
+
+void ApolloTopBarSetHeaderAccessory(UIViewController *controller, UIView *view) {
+    if (!controller || !view) return;
+    ApolloTopBarHeaderAccessory *accessory = objc_getAssociatedObject(controller, &kApolloTopBarHeaderAccessoryKey);
+    if (accessory.view == view) return;
+    accessory = [ApolloTopBarHeaderAccessory new];
+    accessory.view = view;
+    objc_setAssociatedObject(controller, &kApolloTopBarHeaderAccessoryKey, accessory,
+        OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Like the bar elsewhere, only the rendered accessory moves: an additive
+// translation leaves its frame to the page's own layout.
+static void ApolloTopBarSetDuoAccessoryHidden(ApolloTopBarHeaderAccessory *accessory, BOOL hidden,
+    BOOL animated) {
+    UIView *view = accessory.view;
+    if (!view || accessory.duoHidden == hidden) return;
+    CALayer *layer = view.layer;
+    CGFloat from = 0.0;
+    if ([layer animationForKey:ApolloTopBarAccessoryAnimationKey]) {
+        CALayer *presentation = layer.presentationLayer;
+        from = presentation ? presentation.transform.m42 - layer.transform.m42 : accessory.duoHiddenOffset;
+    }
+    accessory.duoHidden = hidden;
+    ApolloLog(@"[AutoHideTopBar] Duo header accessory %@ animated=%d", hidden ? @"hidden" : @"revealed", animated);
+    if (hidden) {
+        accessory.originalInteractionEnabled = view.userInteractionEnabled;
+        accessory.originalAccessibilityHidden = view.accessibilityElementsHidden;
+        view.userInteractionEnabled = NO;
+        view.accessibilityElementsHidden = YES;
+        // Clear the top of the screen, as the minimized header does.
+        accessory.duoHiddenOffset = -(CGRectGetMaxY([view convertRect:view.bounds toView:nil]) + 8.0);
+    } else {
+        view.userInteractionEnabled = accessory.originalInteractionEnabled;
+        view.accessibilityElementsHidden = accessory.originalAccessibilityHidden;
+        if (!animated || !view.window) {
+            [layer removeAnimationForKey:ApolloTopBarAccessoryAnimationKey];
+            return;
+        }
+    }
+    CGFloat to = hidden ? accessory.duoHiddenOffset : 0.0;
+    CAPropertyAnimation *animation;
+    if (animated && view.window && !UIAccessibilityIsReduceMotionEnabled()) {
+        // Critically damped, so a returning strip never dips below its place.
+        CASpringAnimation *spring = [CASpringAnimation animationWithKeyPath:@"transform.translation.y"];
+        spring.mass = 1.0;
+        spring.stiffness = 300.0;
+        spring.damping = 2.0 * sqrt(300.0);
+        spring.fromValue = @(from);
+        spring.toValue = @(to);
+        spring.duration = spring.settlingDuration;
+        animation = spring;
+    } else {
+        CABasicAnimation *hold = [CABasicAnimation animationWithKeyPath:@"transform.translation.y"];
+        hold.fromValue = @(to);
+        hold.toValue = @(to);
+        hold.duration = 0.001;
+        animation = hold;
+    }
+    animation.additive = YES;
+    animation.fillMode = kCAFillModeBoth;
+    animation.removedOnCompletion = !hidden;
+    [layer addAnimation:animation forKey:ApolloTopBarAccessoryAnimationKey];
+}
+
+void ApolloTopBarSyncHeaderAccessory(UINavigationController *navigation, BOOL animated) {
+    UIViewController *top = navigation.topViewController;
+    ApolloTopBarHeaderAccessory *accessory =
+        top ? objc_getAssociatedObject(top, &kApolloTopBarHeaderAccessoryKey) : nil;
+    UIView *view = accessory.view;
+    if (!view) return;
+    BOOL hidden = ApolloDuoUsesAdaptiveBars() && view.window &&
+        ApolloTopBarDuoHeaderMinimized(navigation.navigationBar);
+    ApolloTopBarSetDuoAccessoryHidden(accessory, hidden, animated);
 }

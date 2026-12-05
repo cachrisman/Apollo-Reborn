@@ -51,9 +51,15 @@ static BOOL ApolloSaveAllShowNativeSuccess(NSUInteger count) {
     return YES;
 }
 
+// Defined in ApolloListEmptyState.xm: Apollo's list-failed banner for a page
+// Reddit refused as a rate limit began isn't shown over the rate-limit notice.
+extern "C" void ApolloListFailedBannerAttached(UIView *banner);
+
+// The one hook on Holla's status view; each banner passes through as it attaches.
 %hook _TtC6Apollo15HollaStatusView
 - (void)didMoveToSuperview {
     %orig;
+    ApolloListFailedBannerAttached((UIView *)self);
     if (!sApolloSaveAllPendingBannerToken || !((UIView *)self).superview) return;
     id value = ApolloObjectIvar(self, "textLabel");
     if (![value isKindOfClass:UILabel.class]) return;
@@ -461,8 +467,8 @@ static void ApolloSaveAllMediaRemoveFile(NSURL *fileURL) {
     NSString *detail = nil;
     if (self.cancelled && skipped > 0) {
         detail = self.failedCount > 0
-            ? [NSString stringWithFormat:@"Cancelled · %lu failed · %lu skipped", (unsigned long)self.failedCount, (unsigned long)skipped]
-            : [NSString stringWithFormat:@"Cancelled · %lu skipped", (unsigned long)skipped];
+            ? [NSString stringWithFormat:@"Canceled · %lu failed · %lu skipped", (unsigned long)self.failedCount, (unsigned long)skipped]
+            : [NSString stringWithFormat:@"Canceled · %lu skipped", (unsigned long)skipped];
     } else if (self.failedCount > 0) {
         detail = [NSString stringWithFormat:@"%lu could not be saved to Photos.", (unsigned long)self.failedCount];
     }

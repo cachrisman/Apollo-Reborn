@@ -44,6 +44,10 @@
 #import "ApolloWebSessionStore.h"
 #import "ApolloClasses.h"
 #import "ApolloDuoRail.h"
+#import "ApolloDuoNavigationGestures.h"
+#import "ApolloHighlightsCarouselGesturePolicy.h"
+#import "ApolloSpelling.h"
+#import "ApolloShowHiddenPosts.h"
 
 NSNotificationName const ApolloCommunityHighlightsDataReadyNotification =
     @"ApolloCommunityHighlightsDataReadyNotification";
@@ -130,7 +134,7 @@ static const void *kApolloHLActiveSubKey       = &kApolloHLActiveSubKey;      //
 static const void *kApolloHLContainerKey       = &kApolloHLContainerKey;      // ApolloHLHeaderContainerView on the VC (headers-on coexistence)
 static const void *kApolloHLHeaderChangeGenKey     = &kApolloHLHeaderChangeGenKey;     // NSNumber on the table: latest ApplyHeaderChange generation
 static const void *kApolloHLHeaderChangePendingKey = &kApolloHLHeaderChangePendingKey; // BOOL on the table: a deferred header change awaits scroll settle
-static char kApolloHLHiddenRowsKey;            // NSMutableSet<NSNumber*> of de-duped sticky rows, per ASTableNode
+static char kApolloHLHiddenRowsKey;            // NSMapTable row -> hidden sticky post node (weak), per ASTableNode
 static char kApolloHLDeDupSubKey;               // NSString subreddit whose separators this ASTableNode may collapse
 static char kApolloHLStickyCountKey;           // NSNumber (REST sticky count N) per feed ASTableNode — breaker rule
 static char kApolloHLFeedOwnedMaskKey;         // NSNumber (bitmask of sticky rows the feed keeps) per feed ASTableNode
@@ -328,6 +332,36 @@ static BOOL ApolloHLFeedRowsBelongTo(UIViewController *vc, NSString *subreddit) 
         if (![link.subreddit.lowercaseString isEqualToString:sub]) return NO;
     }
     return YES;
+}
+
+// The feed's listing sort: PostsViewController's `currentSort`
+// (RDKLinkSortingMethod?: Int64 raw at +0, is-nil byte at +8). hot=1, best=2,
+// new=3, rising=4, controversial=5, top=6 (see ApolloGalleryMenu); 0 when unset
+// or unreadable. Read on every feed layout pass, so the offset is looked up once.
+static int64_t ApolloHLFeedSortRaw(UIViewController *vc) {
+    Class postsClass = ApolloClassPostsViewController;
+    if (!postsClass || ![vc isKindOfClass:postsClass]) return 0;
+    static ptrdiff_t sOffset = -1;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        ptrdiff_t offset = ApolloIvarOffset(postsClass, "currentSort");
+        if (offset >= 0 && (size_t)(offset + 9) <= class_getInstanceSize(postsClass)) sOffset = offset;
+        else ApolloLog(@"[Highlights] PostsViewController.currentSort not found; every feed counts as Hot");
+    });
+    if (sOffset < 0) return 0;
+    const uint8_t *base = (const uint8_t *)(__bridge const void *)vc;
+    if (base[sOffset + 8] & 0x1) return 0;
+    int64_t raw = 0;
+    memcpy(&raw, base + sOffset, sizeof(raw));
+    return raw;
+}
+
+// Reddit lists a subreddit's pinned posts first only on Hot and Best. On every
+// other sort they sit wherever the sort puts them, so the leading rows are
+// ordinary posts and the leading-run separator rule would take the separator
+// between the first two of them.
+static BOOL ApolloHLFeedListsPinsFirst(UIViewController *vc) {
+    return ApolloHLFeedSortRaw(vc) <= 2; // unset, Hot or Best
 }
 
 // Set while ApolloHLFeedSwitchedInPlace installs for rows it reloads itself right
@@ -1196,6 +1230,13 @@ static void ApolloHLFetchHighlights(NSString *subredditName, BOOL force, void (^
     NSString *urlString = token.length > 0
         ? [NSString stringWithFormat:@"https://oauth.reddit.com/r/%@/hot?limit=%ld&raw_json=1", escaped, (long)kApolloHLFetchLimit]
         : [NSString stringWithFormat:@"https://www.reddit.com/r/%@/hot.json?limit=%ld&raw_json=1", escaped, (long)kApolloHLFetchLimit];
+    // When the feed shows hidden posts, a hidden pinned post is in the feed, and
+    // the de-dup below collapses its row. Ask for it too, so the carousel shows it.
+    NSString *showHiddenSubreddit = ApolloShowHiddenSubredditForListingPath([@"r/" stringByAppendingString:subredditName]);
+    if (!ApolloWebJSONHasUsableSession() &&
+        ApolloShowHiddenEnabledForSubreddit(showHiddenSubreddit, [NSUserDefaults standardUserDefaults])) {
+        urlString = [urlString stringByAppendingString:@"&show=all"];
+    }
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlString]];
     request.timeoutInterval = 15.0;
@@ -1567,6 +1608,7 @@ static ApolloHLCardView *ApolloHLBuildCard(ApolloHLItem *item) {
 
     // Title — top-aligned, white over an image, label color on a plain card.
     UILabel *title = [[UILabel alloc] init];
+    ApolloSpellingSetExcluded(title, YES); // the post's title and flair keep the author's spelling
     title.numberOfLines = 4;
     title.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
     title.userInteractionEnabled = NO;
@@ -1597,6 +1639,7 @@ static ApolloHLCardView *ApolloHLBuildCard(ApolloHLItem *item) {
     NSString *flair = ApolloHLStripEmojiTokens(item.flairText);
     if (flair.length) {
         UILabel *metaLabel = [[UILabel alloc] init];
+        ApolloSpellingSetExcluded(metaLabel, YES);
         metaLabel.userInteractionEnabled = NO;
         NSMutableDictionary *mattrs = [@{
             NSFontAttributeName: [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold],
@@ -1633,6 +1676,39 @@ static ApolloHLCardView *ApolloHLBuildCard(ApolloHLItem *item) {
 
 #pragma mark - Carousel view
 
+// Would Apollo's Back (or Forward) pan begin for the carousel's current touch
+// if the carousel let it go? That pan can't simply be asked: when the carousel
+// decides, it often hasn't processed the finger's movement yet (still
+// Possible, zero velocity, touch-down location), so its delegate would refuse
+// a swipe it takes a moment later. Apply its rule to the carousel pan's own
+// reading instead (ApolloHLNavigationPanRuleAllows). Apollo's
+// gestureRecognizerShouldBegin: also refuses with Disable Navigation Gestures
+// on, or while its tab-bar or navigation-bar pan is mid-gesture, which can't
+// happen during a carousel drag. A pan that has already refused this touch
+// (Failed) stays out.
+static BOOL ApolloHLNavigationPanWouldBegin(UINavigationController *nav, UIPanGestureRecognizer *carouselPan, BOOL forward) {
+    UIPanGestureRecognizer *pan = ApolloObjectIvar(nav, forward ? "rightScreenEdgePanGestureRecognizer"
+                                                                : "leftScreenEdgePanGestureRecognizer");
+    if (![pan isKindOfClass:UIPanGestureRecognizer.class] || !pan.enabled) return NO;
+    // Waiting on the carousel's failure, the pan reads Possible, or Began once
+    // it has crossed its own threshold and Apollo accepted it.
+    UIGestureRecognizerState state = pan.state;
+    if (state != UIGestureRecognizerStatePossible && state != UIGestureRecognizerStateBegan) return NO;
+
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults boolForKey:@"DisableNavigationGestures"]) return NO;
+    UIView *view = nav.view;
+    CGPoint velocity = [carouselPan velocityInView:view];
+    BOOL swipeAnywhere = [defaults boolForKey:(forward ? @"DisableRightSwipeGestureActions"
+                                                       : @"DisableLeftSwipeGestureActions")];
+    return ApolloHLNavigationPanRuleAllows(forward, velocity.x, velocity.y, [carouselPan locationInView:view].x,
+                                           CGRectGetWidth(view.bounds), swipeAnywhere);
+}
+
+// UIGestureRecognizer.name ApolloDuoInstallBackSwipe gives the Duo's pane Back
+// swipe (ApolloDuoNavigationGestures.m; the gesture policy test checks it).
+static NSString *const kApolloHLDuoPaneBackName = @"ApolloReborn.Duo.PaneBack";
+
 // Match Daily Spotlight's gesture arbitration: the table waits for the carousel
 // to resolve horizontal versus vertical intent.
 @interface ApolloHLCarouselScrollView : UIScrollView <UIGestureRecognizerDelegate>
@@ -1643,13 +1719,80 @@ static ApolloHLCardView *ApolloHLBuildCard(ApolloHLItem *item) {
 - (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)gestureRecognizer {
     if (gestureRecognizer != self.panGestureRecognizer) return YES;
     CGPoint velocity = [self.panGestureRecognizer velocityInView:self];
-    return fabs(velocity.x) >= fabs(velocity.y);
+    if (fabs(velocity.x) < fabs(velocity.y)) return NO;
+    return ![self ahlShouldYieldToNavigation];
+}
+
+// With the first highlight fully in view, a Back swipe has no cards left to
+// reveal and only rubber-bands, so hand it to Apollo's Back pan (which waits on
+// this pan, see didMoveToWindow). Same for Forward at the last highlight. Away
+// from that end the carousel keeps the swipe, so one swipe scrolls back to the
+// first highlight and the next one goes Back. Cards are laid out left to right
+// and Apollo's pans are physical (vx > 0 is Back); Apollo ships no
+// right-to-left localization, so neither side mirrors.
+- (BOOL)ahlShouldYieldToNavigation {
+    UINavigationController *nav = nil;
+    for (UIResponder *responder = self.nextResponder; responder; responder = responder.nextResponder) {
+        if ([responder isKindOfClass:UIViewController.class]) {
+            nav = ((UIViewController *)responder).navigationController;
+            break;
+        }
+    }
+    if (!nav || nav.transitionCoordinator) return NO;
+
+    UIEdgeInsets inset = self.adjustedContentInset;
+    CGFloat offset = self.contentOffset.x;
+    CGFloat minOffset = -inset.left;
+    CGFloat maxOffset = self.contentSize.width - CGRectGetWidth(self.bounds) + inset.right;
+    BOOL atStart = ApolloHLCarouselAtStart(offset, minOffset, kApolloHLSidePadding);
+    BOOL atEnd = ApolloHLCarouselAtEnd(offset, minOffset, maxOffset, kApolloHLSidePadding);
+
+    // Apollo's Back pan also begins at the root page, and its Forward pan with
+    // nothing to go forward to. Neither navigates, so keep the bounce there.
+    // On the Duo, a pop onto a real page of the pane is Apollo's own Back, as
+    // on a regular iPhone; every other Back belongs to the pane's own edge
+    // drag (ApolloDuoPaneBackIsNative), and Apollo's Back pan refuses those.
+    if (atStart) {
+        BOOL back = ApolloDuoHasBackSwipe(nav) && !ApolloDuoPaneBackIsNative(nav)
+            ? [self ahlDuoBackSwipeTracksRightwardTouch]
+            : nav.viewControllers.count > 1 && ApolloHLNavigationPanWouldBegin(nav, self.panGestureRecognizer, NO);
+        if (back) {
+            ApolloLog(@"[Highlights] carousel at its first highlight; Back takes the swipe (offset=%.0f)", offset);
+            return YES;
+        }
+    }
+    if (atEnd && ApolloSwiftArrayCount(ApolloReadRawIvar(nav, "poppedViewControllers")) > 0 &&
+        ApolloHLNavigationPanWouldBegin(nav, self.panGestureRecognizer, YES)) {
+        ApolloLog(@"[Highlights] carousel at its last highlight; Forward takes the swipe (offset=%.0f)", offset);
+        return YES;
+    }
+    return NO;
+}
+
+// The Duo's pane Back drag only accepts a touch that lands in its narrow
+// strip at the pane's left edge while it can navigate (or reveal the
+// subreddit drawer at the feed root); its shouldReceiveTouch: makes both
+// checks at touch-down. So it is tracking this touch exactly when it would
+// act on a rightward swipe. (Possible while undecided; a continuous
+// recognizer waiting on the carousel would read Began.)
+- (BOOL)ahlDuoBackSwipeTracksRightwardTouch {
+    if ([self.panGestureRecognizer velocityInView:self].x <= 0.0) return NO;
+    for (UIView *view = self.superview; view; view = view.superview) {
+        for (UIGestureRecognizer *recognizer in view.gestureRecognizers) {
+            if (![recognizer.name isEqualToString:kApolloHLDuoPaneBackName]) continue;
+            UIGestureRecognizerState state = recognizer.state;
+            if (recognizer.enabled && recognizer.numberOfTouches > 0 &&
+                (state == UIGestureRecognizerStatePossible || state == UIGestureRecognizerStateBegan)) return YES;
+        }
+    }
+    return NO;
 }
 
 // Make the navigation controller's swipe-to-go-back pan (a non-scrollview pan /
 // screen-edge pan on an ancestor) WAIT for our horizontal scroll to fail. A
-// sideways swipe over the carousel scrolls or bounces it instead of unexpectedly
-// navigating back; the back gesture remains available outside the carousel.
+// sideways swipe over the carousel scrolls it instead of unexpectedly
+// navigating back; the back gesture remains available outside the carousel,
+// and over it once it is at its first highlight (ahlShouldYieldToNavigation).
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)g shouldBeRequiredToFailByGestureRecognizer:(UIGestureRecognizer *)other {
     if (g != self.panGestureRecognizer) return NO;
     if (![other isKindOfClass:[UIPanGestureRecognizer class]]) return NO;
@@ -1670,7 +1813,11 @@ static ApolloHLCardView *ApolloHLBuildCard(ApolloHLItem *item) {
     for (UIView *v = self.superview; v != nil; v = v.superview) {
         for (UIGestureRecognizer *g in v.gestureRecognizers) {
             if (g == self.panGestureRecognizer) continue;
-            if ([g isKindOfClass:[UIPanGestureRecognizer class]] && ![g.view isKindOfClass:[UIScrollView class]]) {
+            // The Duo's pane Back swipe recognizes alongside scroll views, so
+            // an edge swipe went Back even mid-carousel. It waits here too and
+            // ahlShouldYieldToNavigation releases it at the first highlight.
+            if (([g isKindOfClass:[UIPanGestureRecognizer class]] && ![g.view isKindOfClass:[UIScrollView class]]) ||
+                [g.name isEqualToString:kApolloHLDuoPaneBackName]) {
                 [g requireGestureRecognizerToFail:self.panGestureRecognizer];
             }
         }
@@ -2121,7 +2268,7 @@ static void ApolloHLClearTableDeDupState(UIViewController *vc) {
     id tableNode = ApolloHLTypedIvar(vc, @"tableNode", ApolloClassASTableNode);
     if (!tableNode) return;
     @synchronized(tableNode) {
-        [(NSMutableSet *)objc_getAssociatedObject(tableNode, &kApolloHLHiddenRowsKey) removeAllObjects];
+        [(NSMapTable *)objc_getAssociatedObject(tableNode, &kApolloHLHiddenRowsKey) removeAllObjects];
         objc_setAssociatedObject(tableNode, &kApolloHLDeDupSubKey, nil, OBJC_ASSOCIATION_COPY);
         objc_setAssociatedObject(tableNode, &kApolloHLStickyCountKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(tableNode, &kApolloHLFeedOwnedMaskKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -3049,6 +3196,15 @@ static void ApolloHLRefreshSub(NSString *subreddit, BOOL alwaysWeb) {
         // even when the legacy pins were empty on the previous fetch too.
         if (freshREST.count == 0 && !sCommunityHighlightsWeb) return;
 
+        // The fetch just recorded the sticky count. A feed already open may have
+        // published the one seeded from disk, stale if a post was pinned or
+        // unpinned since, and its separators measured under it.
+        if (ApolloHLHideSubsContains(key)) {
+            ApolloHLForEachPostsVC(^(UIViewController *postsVC) {
+                if ([ApolloHLSubredditName(postsVC) isEqualToString:key]) ApolloHLApplyStickyCountToTable(postsVC, key);
+            });
+        }
+
         if (changed) {
             ApolloLog(@"[Highlights] r/%@ pinned set changed on refresh → rebuild", subreddit);
             ApolloHLApplyItems(subreddit, freshREST); // cache := fresh REST + rebuild (both modes)
@@ -3115,15 +3271,17 @@ static void ApolloHLCollapseOrphanSeparators(UIViewController *vc); // defined w
 // first becomes known (or changes), force a re-measure so a cold-load fallback that
 // collapsed the wrong separator is corrected. No-op when N is unchanged, so warm loads
 // (N already published before cells measure) never re-measure. Returns YES when it
-// reloaded the feed.
+// reloaded the feed. A feed whose sort doesn't list the pinned posts first has no
+// leading run and publishes N=0, known without waiting for the fetch.
 static BOOL ApolloHLApplyStickyCountToTable(UIViewController *vc, NSString *subreddit) {
     id tableNode = ApolloHLTypedIvar(vc, @"tableNode", ApolloClassASTableNode);
     NSString *subKey = subreddit.lowercaseString;
-    NSNumber *stickyN = ApolloHLStickyCount()[subKey];
+    BOOL pinsFirst = ApolloHLFeedListsPinsFirst(vc);
+    NSNumber *stickyN = pinsFirst ? ApolloHLStickyCount()[subKey] : @0;
     if (!tableNode || !stickyN) return NO;
     // The mask travels with N: both describe the same sticky run, and a change to
     // either one changes which separators are orphaned.
-    NSNumber *ownedMask = ApolloDevvitFeedOwnsInteractivePosts() ? (ApolloHLFeedOwnedMask()[subKey] ?: @0) : @0;
+    NSNumber *ownedMask = pinsFirst && ApolloDevvitFeedOwnsInteractivePosts() ? (ApolloHLFeedOwnedMask()[subKey] ?: @0) : @0;
     NSNumber *prev;
     // Publish together for off-main layout; never reload while holding this lock.
     @synchronized(tableNode) {
@@ -3149,6 +3307,13 @@ static BOOL ApolloHLApplyStickyCountToTable(UIViewController *vc, NSString *subr
     // fallback's assumed 2 — or when the feed keeps a sticky row visible, which
     // the all-collapsed fallback never accounts for.
     BOOL needsReload = (prev != nil) || stickyN.integerValue != 2 || ownedMask.unsignedIntegerValue != 0;
+    // Nothing measured yet (a cold feed's first layout): its rows measure under
+    // the count as they arrive, so there is nothing to redo.
+    UITableView *tableView = ApolloHLFindTableView(vc);
+    if (needsReload && (tableView.numberOfSections == 0 || [tableView numberOfRowsInSection:0] == 0)) {
+        ApolloLog(@"[Highlights] r/%@ sticky count N=%@ (was %@) published before any rows", subreddit, stickyN, prev ?: @"unknown");
+        return NO;
+    }
     if (needsReload && (sApolloHLFeedReloadFollows || !ApolloHLFeedRowsBelongTo(vc, subreddit))) {
         // Published: whichever reload comes next (the caller's, or the new listing
         // replacing the previous feed's rows) measures under it.
@@ -3355,12 +3520,12 @@ static void ApolloHLZeroNodeHeight(id node) {
 }
 
 // FLASH-FREE first-layout collapse. The reactive pass above only runs AFTER cells
-// lay out, so the breaker briefly shows thick before correcting. Instead, the post
-// hook records each de-duped sticky's ROW in a per-ASTableNode set (indexPath +
-// owningNode are both available during node layout — safe, unlike raw ivar access),
-// and the separator collapses itself on its FIRST layout when it sits BETWEEN two
-// recorded stickies. The last sticky's separator (row below is a real post) is kept
-// as the single breaker. (kApolloHLHiddenRowsKey declared up top so teardown can clear it.)
+// lay out, so the breaker briefly shows thick before correcting. Instead, each
+// separator decides on its FIRST layout from the published sticky count (indexPath
+// + owningNode are both available during node layout — safe, unlike raw ivar
+// access). On sorts with no leading sticky run, the post hook also records each
+// de-duped sticky by ROW so the separator below it can collapse.
+// (kApolloHLHiddenRowsKey declared up top so teardown can clear it.)
 
 static id ApolloHLOwningTableNode(id cellNode) {
     return [cellNode respondsToSelector:@selector(owningNode)] ? ((id (*)(id, SEL))objc_msgSend)(cellNode, @selector(owningNode)) : nil;
@@ -3370,23 +3535,41 @@ static NSInteger ApolloHLNodeRow(id cellNode) {
     NSIndexPath *ip = ((NSIndexPath *(*)(id, SEL))objc_msgSend)(cellNode, @selector(indexPath));
     return ip ? ip.row : -1;
 }
-// Caller MUST hold @synchronized(owningTable). The set is associated with the
-// owningTable for its whole lifetime and only ever EMPTIED (never niled), so it
-// can't be freed while an off-main layout is reading it.
-static NSMutableSet *ApolloHLHiddenRowsSet(id owningTable, BOOL create) {
+// Caller MUST hold @synchronized(owningTable). Row -> hidden post node, held
+// weakly. The map is associated with the owningTable for its whole lifetime and
+// only ever EMPTIED (never niled), so it can't be freed while an off-main layout
+// is reading it.
+static NSMapTable *ApolloHLHiddenStickyRows(id owningTable, BOOL create) {
     if (!owningTable) return nil;
-    NSMutableSet *set = objc_getAssociatedObject(owningTable, &kApolloHLHiddenRowsKey);
-    if (!set && create) {
-        set = [NSMutableSet set];
-        objc_setAssociatedObject(owningTable, &kApolloHLHiddenRowsKey, set, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    NSMapTable *rows = objc_getAssociatedObject(owningTable, &kApolloHLHiddenRowsKey);
+    if (!rows && create) {
+        rows = [NSMapTable strongToWeakObjectsMapTable];
+        objc_setAssociatedObject(owningTable, &kApolloHLHiddenRowsKey, rows, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
-    return set;
+    return rows;
 }
-static void ApolloHLRecordHiddenStickyRow(id postNode) {
+// YES when the post is newly recorded on a feed with no leading sticky run, whose
+// separator may already have measured at full height and needs a recheck.
+static BOOL ApolloHLRecordHiddenStickyRow(id postNode) {
     id owning = ApolloHLOwningTableNode(postNode);
     NSInteger row = ApolloHLNodeRow(postNode);
-    if (!owning || row < 0) return;
-    @synchronized(owning) { [ApolloHLHiddenRowsSet(owning, YES) addObject:@(row)]; } // lock the stable owningTable, not the set
+    if (!owning || row < 0) return NO;
+    @synchronized(owning) { // lock the stable owningTable, not the map
+        NSMapTable *rows = ApolloHLHiddenStickyRows(owning, YES);
+        if ([rows objectForKey:@(row)] == postNode) return NO;
+        [rows setObject:postNode forKey:@(row)];
+        NSNumber *n = objc_getAssociatedObject(owning, &kApolloHLStickyCountKey);
+        return n && n.integerValue == 0;
+    }
+}
+// With no leading run, a hidden pinned post sits between two ordinary posts and
+// its separator would double the one above it. The recorded node must still be
+// at that row, so after a reload or a new listing an old entry never collapses
+// the separator under a different post.
+static BOOL ApolloHLSeparatorTrailsHiddenSticky(id owning, NSInteger r) {
+    id post;
+    @synchronized(owning) { post = [ApolloHLHiddenStickyRows(owning, NO) objectForKey:@(r - 1)]; }
+    return post && ApolloHLNodeRow(post) == r - 1;
 }
 
 static BOOL ApolloHLSeparatorShouldCollapse(id sepNode) {
@@ -3414,7 +3597,7 @@ static BOOL ApolloHLSeparatorShouldCollapse(id sepNode) {
     // false and the lone separator is kept as the breaker).
     if (n) {
         NSInteger N = n.integerValue;
-        if (N < 1) return NO;
+        if (N < 1) return ApolloHLSeparatorTrailsHiddenSticky(owning, r);
         if (mask == 0) return r < (2 * N - 1); // every sticky collapsed — keep the last
         // Some sticky rows stay VISIBLE (a live interactive post the feed owns), so
         // "keep the last separator" is no longer right: each visible post needs its
@@ -3487,6 +3670,38 @@ static void ApolloHLCollapseOrphanSeparators(UIViewController *vc) {
     }
 }
 
+// Main queue. On a feed with no leading sticky run, the separator under a hidden
+// pinned post can measure before the post records itself; collapse it now.
+static void ApolloHLRecheckSeparator(id sepNode) {
+    if (!ApolloHLNodeIsSeparator(sepNode)) return;
+    if ([objc_getAssociatedObject(sepNode, &kApolloHLSepCollapseKey) boolValue]) return;
+    id owning = ApolloHLOwningTableNode(sepNode);
+    if (!owning) return;
+    NSNumber *n;
+    @synchronized(owning) { n = objc_getAssociatedObject(owning, &kApolloHLStickyCountKey); }
+    if (!n || n.integerValue != 0 || !ApolloHLSeparatorShouldCollapse(sepNode)) return;
+    objc_setAssociatedObject(sepNode, &kApolloHLSepCollapseKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    ApolloHLZeroNodeHeight(sepNode);
+    if ([sepNode respondsToSelector:@selector(invalidateCalculatedLayout)]) ((void (*)(id, SEL))objc_msgSend)(sepNode, @selector(invalidateCalculatedLayout));
+    if ([sepNode respondsToSelector:@selector(setNeedsLayout)]) ((void (*)(id, SEL))objc_msgSend)(sepNode, @selector(setNeedsLayout));
+}
+
+// The separator below a just-recorded post. If its row isn't in the table yet,
+// the separator's didEnterPreloadState rechecks it instead.
+static void ApolloHLRecheckSeparatorBelow(id postNode) {
+    id owning = ApolloHLOwningTableNode(postNode);
+    NSIndexPath *postPath = [postNode respondsToSelector:@selector(indexPath)]
+        ? ((NSIndexPath *(*)(id, SEL))objc_msgSend)(postNode, @selector(indexPath)) : nil;
+    if (!owning || !postPath) return;
+    NSIndexPath *sepPath = [NSIndexPath indexPathForRow:postPath.row + 1 inSection:postPath.section];
+    __weak id weakOwning = owning;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        id tableNode = weakOwning;
+        if (![tableNode respondsToSelector:@selector(nodeForRowAtIndexPath:)]) return;
+        ApolloHLRecheckSeparator(((id (*)(id, SEL, NSIndexPath *))objc_msgSend)(tableNode, @selector(nodeForRowAtIndexPath:), sepPath));
+    });
+}
+
 #pragma mark - In-place subreddit switch (the nav-title jump bar)
 
 // Apollo's nav-title jump bar (tap the title, then pick a favorite or type a name)
@@ -3509,6 +3724,7 @@ static void ApolloHLCollapseOrphanSeparators(UIViewController *vc) {
 @property (nonatomic, weak) UIViewController *viewController;
 @property (nonatomic, copy) NSString *subreddit; // @"" for Home and the other non-subreddit feeds
 @property (nonatomic) BOOL resyncScheduled;
+@property (nonatomic) int64_t sortRaw; // the sort the sticky count was last published under
 @end
 @implementation ApolloHLFeedWatch
 @end
@@ -3526,6 +3742,7 @@ static void ApolloHLWatchFeed(UIViewController *vc) {
         objc_setAssociatedObject(tableView, &kApolloHLFeedWatchKey, watch, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     watch.subreddit = ApolloHLSubredditName(vc) ?: @"";
+    watch.sortRaw = ApolloHLFeedSortRaw(vc);
 }
 
 // This controller moved off `previous`. ApolloHLInstall retires the old subreddit
@@ -3591,7 +3808,22 @@ static void ApolloHLSyncSwitchedFeed(UIViewController *vc) {
     UIViewController *vc = watch.viewController;
     if (!vc) return;
     NSString *current = ApolloHLSubredditName(vc) ?: @"";
-    if ([current isEqualToString:watch.subreddit]) return;
+    if ([current isEqualToString:watch.subreddit]) {
+        // Same subreddit, new sort: whether the pinned posts lead the feed may
+        // have changed, and nothing else re-runs the install for it.
+        if (current.length == 0) return;
+        int64_t sortRaw = ApolloHLFeedSortRaw(vc);
+        if (sortRaw == watch.sortRaw) return;
+        watch.sortRaw = sortRaw;
+        __weak UIViewController *weakSortVC = vc;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIViewController *strongVC = weakSortVC;
+            if (!strongVC || ![ApolloHLSubredditName(strongVC) isEqualToString:current]) return;
+            ApolloLog(@"[Highlights] r/%@ sort changed (raw %lld), republishing the sticky count", current, (long long)sortRaw);
+            ApolloHLApplyStickyCountToTable(strongVC, current);
+        });
+        return;
+    }
     NSString *previous = watch.subreddit;
     watch.subreddit = current;
     watch.resyncScheduled = YES;
@@ -3675,7 +3907,7 @@ static void ApolloHLSyncSwitchedFeed(UIViewController *vc) {
 %hook _TtC6Apollo17LargePostCellNode
 - (id)layoutSpecThatFits:(struct ApolloHLSizeRange)constrainedSize {
     if (ApolloHLShouldHideCell(self)) {
-        ApolloHLRecordHiddenStickyRow(self); // feeds the r>=3 fallback path
+        if (ApolloHLRecordHiddenStickyRow(self)) ApolloHLRecheckSeparatorBelow(self);
         id empty = ApolloHLEmptySpec();
         if (empty) return empty;
     }
@@ -3686,7 +3918,7 @@ static void ApolloHLSyncSwitchedFeed(UIViewController *vc) {
 %hook _TtC6Apollo19CompactPostCellNode
 - (id)layoutSpecThatFits:(struct ApolloHLSizeRange)constrainedSize {
     if (ApolloHLShouldHideCell(self)) {
-        ApolloHLRecordHiddenStickyRow(self);
+        if (ApolloHLRecordHiddenStickyRow(self)) ApolloHLRecheckSeparatorBelow(self);
         id empty = ApolloHLEmptySpec();
         if (empty) return empty;
     }
@@ -3728,6 +3960,20 @@ static void ApolloHLSyncSwitchedFeed(UIViewController *vc) {
         if (empty) return empty;
     }
     return %orig;
+}
+// Catches the separator under a hidden pinned post that measured first and
+// wasn't in the table yet when the post recorded itself.
+- (void)didEnterPreloadState {
+    %orig;
+    if (!sCommunityHighlights || ApolloHLHideSubsIsEmpty()) return;
+    id owning = ApolloHLOwningTableNode(self);
+    if (!owning) return;
+    @synchronized(owning) {
+        NSNumber *n = objc_getAssociatedObject(owning, &kApolloHLStickyCountKey);
+        if (!n || n.integerValue != 0 || ApolloHLHiddenStickyRows(owning, NO).count == 0) return;
+    }
+    __weak id weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ ApolloHLRecheckSeparator(weakSelf); });
 }
 %end
 

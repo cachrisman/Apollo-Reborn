@@ -4,6 +4,7 @@
 #import "settings/CustomAPIViewController.h"
 #import "settings/ApolloSetupAssistant.h"
 #import "ApolloSignInSplash.h"
+#import "ApolloSpelling.h"
 #import "settings/ApolloSiriSettingsViewController.h"
 #import "ApolloCommon.h"
 #import "ApolloAppIcon.h"
@@ -20,12 +21,15 @@
 #import "InfoRowSettingsViewController.h"
 #import "ApolloWebSessionLoginViewController.h"
 #import "ApolloDirectChatWeb.h"
+#import "ApolloUnreadBadges.h"
 #import "ApolloMessageDraftStore.h"
 #import "ApolloDevvitPosts.h"        // ApolloDevvitFeedOwnershipChangedNotification
 #import "ApolloFloatingTabs.h"       // close-all / fan-out entry points for the toggles
+#import "ApolloAllPlusNSFW.h"        // ApolloAllPlusInvalidate() -- drop cached candidates on toggle
 #import "settings/ApolloAISettingsViewController.h"
 #import "ApolloWebSessionStore.h"
 #import "ApolloReduceRateLimiting.h"
+#import "ApolloSuspensionBanner.h"
 #import "ApolloWebJSONRouteUpdates.h"
 #import "settings/ApolloKeylessRouteStatusViewController.h"
 #import "ApolloKagiSearch.h"         // Kagi Session Link (Search tab's Kagi mode)
@@ -74,6 +78,7 @@
 #import "settings/ApolloReportViewController.h"
 #import "crash/ApolloCrashManager.h"
 #import "crash/ApolloCrashReportsViewController.h"
+#import "settings/ApolloRedditTrackingViewController.h"
 #import "settings/ApolloOpenInAppViewController.h"
 #import "settings/SavedCategoriesViewController.h"
 #import "settings/ApolloSubredditLayoutViewController.h"
@@ -260,6 +265,12 @@ static UIImage *ApolloAboutGitHubMark(UIImage *artwork) {
 }
 
 static NSString *ApolloIPadPaneLayoutSettingDetail(void) {
+    if (!ApolloPaneLayoutSupported()) {
+        // Standard builds can't switch glass on, so point at the right build.
+        return ApolloLiquidGlassCanToggle()
+            ? @"Requires Liquid Glass. Turn it on under Interface \u2192 Appearance, then reopen Apollo."
+            : @"Requires the Liquid Glass version of Apollo Reborn.";
+    }
     BOOL desired = [NSUserDefaults.standardUserDefaults boolForKey:UDKeyIPadPaneLayout];
     BOOL active = ApolloPaneLayoutActive();
     if (desired != active) {
@@ -267,7 +278,7 @@ static NSString *ApolloIPadPaneLayoutSettingDetail(void) {
             ? @"Will turn on after Apollo quits and reopens. The current single-column layout remains active until then."
             : @"Will turn off after Apollo quits and reopens. The current iPad Layout remains active until then.";
     }
-    return @"Beta on iPadOS 18 or newer. Keep favourites in the sidebar and read posts and comments side by side. You can switch back anytime. Reopen Apollo to apply changes.";
+    return @"Beta on iPadOS 26 or newer. Keep favorites in the sidebar and read posts and comments side by side. You can switch back anytime. Reopen Apollo to apply changes.";
 }
 
 @interface ApolloFeedShortcutsPreviewState : NSObject
@@ -558,6 +569,61 @@ static BOOL ApolloInterfaceSupportsBarScrollSettings(void) {
 @property (nonatomic) BOOL setupFooterShowsKeyNudge;
 @end
 
+// A UISlider that suspends ancestor pan/swipe/edge gestures while the user is
+// dragging it. Apollo's settings live in horizontally swipe-navigable panes, and
+// that swipe recognizer (plus the table's scroll pan) otherwise steals the
+// slider's left/right drag -- you'd have to drag UP first to make the swipe fail
+// before the slider would track. beginTracking fires on touchesBegan, before any
+// ancestor recognizer decides on the subsequent moves, so disabling them here
+// lets the slider own the horizontal drag; they're restored when tracking ends.
+@interface ApolloAPSlider : UISlider
+@property (nonatomic, strong) NSMutableArray<UIGestureRecognizer *> *apSuspended;
+@end
+
+@implementation ApolloAPSlider
+- (UIViewController *)apOwningViewController {
+    UIResponder *r = self.nextResponder;
+    while (r && ![r isKindOfClass:[UIViewController class]]) r = r.nextResponder;
+    return (UIViewController *)r;
+}
+- (void)apSuspendAncestorGestures {
+    if (!self.apSuspended) self.apSuspended = [NSMutableArray array];
+    // Disable EVERY enabled gesture recognizer on the whole ancestor chain (up
+    // through the window) for the duration of the drag. Apollo's swipe-to-exit
+    // gesture isn't necessarily a stock UIPan/Swipe/ScreenEdge subclass, so
+    // class-filtering missed it; during a slider drag nothing else needs to
+    // recognize, and everything is restored the moment tracking ends.
+    for (UIView *v = self.superview; v; v = v.superview) {
+        for (UIGestureRecognizer *gr in v.gestureRecognizers) {
+            if (gr.isEnabled) { gr.enabled = NO; [self.apSuspended addObject:gr]; }
+        }
+    }
+    // The interactive-pop gesture can live on the nav controller's view (not
+    // always on the ancestor chain we can see); disable it explicitly too.
+    UIGestureRecognizer *pop = [self apOwningViewController].navigationController.interactivePopGestureRecognizer;
+    if (pop && pop.isEnabled) { pop.enabled = NO; [self.apSuspended addObject:pop]; }
+}
+- (void)apRestoreAncestorGestures {
+    for (UIGestureRecognizer *gr in self.apSuspended) gr.enabled = YES;
+    [self.apSuspended removeAllObjects];
+}
+- (BOOL)beginTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    // UIControl only follows up with end/cancelTracking when this returns YES
+    // (a tap on the bare track returns NO), so only suspend for a real drag.
+    BOOL tracking = [super beginTrackingWithTouch:touch withEvent:event];
+    if (tracking) [self apSuspendAncestorGestures];
+    return tracking;
+}
+- (void)endTrackingWithTouch:(UITouch *)touch withEvent:(UIEvent *)event {
+    [super endTrackingWithTouch:touch withEvent:event];
+    [self apRestoreAncestorGestures];
+}
+- (void)cancelTrackingWithEvent:(UIEvent *)event {
+    [super cancelTrackingWithEvent:event];
+    [self apRestoreAncestorGestures];
+}
+@end
+
 @implementation CustomAPIViewController
 
 typedef NS_ENUM(NSInteger, Tag) {
@@ -602,60 +668,6 @@ typedef NS_ENUM(NSInteger, Tag) {
 
 - (void)apollo_applySecureTextEntry:(BOOL)secure toCell:(UITableViewCell *)cell {
     [self apollo_textFieldInCell:cell].secureTextEntry = secure;
-}
-
-- (NSArray<NSString *> *)registeredURLSchemes {
-    NSArray *urlTypes = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleURLTypes"];
-    NSMutableArray *schemes = [NSMutableArray array];
-    for (NSDictionary *urlType in urlTypes) {
-        NSArray *urlSchemes = urlType[@"CFBundleURLSchemes"];
-        if (urlSchemes) {
-            for (NSString *scheme in urlSchemes) {
-                if (![scheme hasPrefix:@"twitterkit-"]) {
-                    [schemes addObject:scheme];
-                }
-            }
-        }
-    }
-    return schemes;
-}
-
-- (BOOL)isRedirectURISchemeValid:(NSString *)uriString {
-    if (uriString.length == 0) {
-        return YES; // Empty uses default, which is valid
-    }
-    NSURL *url = [NSURL URLWithString:uriString];
-    NSString *scheme = [url scheme];
-    if (!scheme) {
-        return NO;
-    }
-    NSArray *registeredSchemes = [self registeredURLSchemes];
-    for (NSString *registered in registeredSchemes) {
-        if ([scheme caseInsensitiveCompare:registered] == NSOrderedSame) {
-            return YES;
-        }
-    }
-    return NO;
-}
-
-- (BOOL)apollo_usesCustomOAuthSignIn {
-    return [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyUseCustomOAuthSignIn];
-}
-
-- (NSString *)apollo_redirectURIDetailText {
-    if ([self apollo_usesCustomOAuthSignIn]) {
-        return @"Must match the redirect URI registered with your Reddit API app. Any URI scheme is supported, including http/https (required for \"Web app\" Reddit API clients).";
-    }
-
-    NSString *registered = [[self registeredURLSchemes] componentsJoinedByString:@", "];
-    if (registered.length == 0) registered = @"none";
-    return [NSString stringWithFormat:@"Must match the app whose API key you're using. URI scheme (part before ://) must be registered in Info.plist under CFBundleURLTypes. Registered: %@", registered];
-}
-
-- (void)apollo_applyRedirectURITextColorToCell:(UITableViewCell *)cell {
-    UITextField *textField = [self apollo_textFieldInCell:cell];
-    if (!textField) return;
-    textField.textColor = ([self apollo_usesCustomOAuthSignIn] || [self isRedirectURISchemeValid:textField.text]) ? [UIColor labelColor] : [UIColor systemRedColor];
 }
 
 - (UIImage *)decodeBase64ToImage:(NSString *)strEncodeData {
@@ -1195,7 +1207,7 @@ typedef NS_ENUM(NSInteger, Tag) {
                                          push:(UIViewController * (^)(void))makeVC {
     __weak typeof(self) weakSelf = self;
     NSString *reuseID = [@"Cell_Hub_" stringByAppendingString:rowID];
-    return [ApolloSettingsRow customRowWithID:rowID
+    ApolloSettingsRow *navigationRow = [ApolloSettingsRow customRowWithID:rowID
                                          cell:^UITableViewCell *(UITableView *tableView, __unused ApolloSettingsRow *row) {
         UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:reuseID];
         if (!cell) {
@@ -1222,6 +1234,17 @@ typedef NS_ENUM(NSInteger, Tag) {
             [weakSelf presentViewController:navigation animated:YES completion:nil];
         }
     }];
+    if (!IsLiquidGlass() && !subtitle) {
+        // UIKit self-sizes these multiline-label navigation cells to 52pt
+        // even when their title fits one line. Match classic native rows,
+        // measuring the title so larger text can still grow instead of clip.
+        __weak ApolloSettingsRow *weakRow = navigationRow;
+        navigationRow.height = ^CGFloat {
+            return ApolloSettingsClassicRowHeight(weakSelf.tableView, title, nil,
+                                                  weakRow.iconSystemName != nil, 24.0);
+        };
+    }
+    return navigationRow;
 }
 
 // Compact disclosure row for settings hubs where the current value belongs on
@@ -1312,6 +1335,15 @@ typedef NS_ENUM(NSInteger, Tag) {
                                 push:^UIViewController * {
             return [[ApolloInterfaceSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
         }];
+    ApolloSettingsRow *duo =
+        [self hubDisclosureRowWithID:@"feat.duo" title:@"iPhone Duo" subtitle:nil
+                                push:^UIViewController * {
+            return [[ApolloDuoSettingsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        }];
+    // The hardware, not the display in use: a cold launch on the closed
+    // screen still has the open display's settings to change. The Standard
+    // build has no Duo layout.
+    duo.visible = ^BOOL { return ApolloDeviceIsDuo() && IsLiquidGlass(); };
     ApolloSettingsRow *linkPreviews = [self buildLinkPreviewsRow];
     ApolloSettingsRow *polls = [self buildPollsRow];
     ApolloSettingsRow *apolloAI = [self buildApolloAIRow];
@@ -1322,13 +1354,16 @@ typedef NS_ENUM(NSInteger, Tag) {
     subreddits.iconSystemName   = @"person.3.fill";               subreddits.iconTileColor   = [UIColor systemRedColor];
     profileLayout.iconSystemName = @"person.crop.circle.fill";   profileLayout.iconTileColor = [UIColor systemTealColor];
     interface_.iconSystemName   = @"slider.horizontal.3";         interface_.iconTileColor   = [UIColor systemPurpleColor];
+    // iphone.duo arrived in iOS 27.2; 27.1 on the Duo gets the plain iPhone.
+    duo.iconSystemName          = [UIImage systemImageNamed:@"iphone.duo"] ? @"iphone.duo" : @"iphone";
+    if (@available(iOS 15.0, *)) duo.iconTileColor = [UIColor systemMintColor];
     linkPreviews.iconSystemName = @"link";                        linkPreviews.iconTileColor = [UIColor systemBlueColor];
     polls.iconSystemName        = @"chart.bar.fill";              polls.iconTileColor        = [UIColor systemYellowColor];
     apolloAI.iconSystemName     = @"sparkles";                    apolloAI.iconTileColor     = [UIColor systemIndigoColor];
 
     return [ApolloSettingsSection sectionWithTitle:@"Features"
                                             footer:@"Fine-tune posts, comments, media, subreddits, profile layout and the interface."
-                                              rows:@[ posts, comments, media, subreddits, profileLayout, interface_,
+                                              rows:@[ posts, comments, media, subreddits, profileLayout, interface_, duo,
                                                       linkPreviews, polls, apolloAI ]];
 }
 
@@ -1421,6 +1456,15 @@ typedef NS_ENUM(NSInteger, Tag) {
     backup.configure = ^(UITableViewCell *cell) {
         cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
     };
+    if (!IsLiquidGlass()) {
+        // This configure block only adds a chevron; it does not need the
+        // automatic sizing reserved for custom cell layouts in the form.
+        __weak ApolloSettingsRow *weakBackup = backup;
+        backup.height = ^CGFloat {
+            return ApolloSettingsClassicRowHeight(weakSelf.tableView, @"Backup Settings", nil,
+                                                  weakBackup.iconSystemName != nil, 24.0);
+        };
+    }
 
     ApolloSettingsRow *restore =
         [ApolloSettingsRow buttonRowWithID:@"data.restore"
@@ -1543,8 +1587,7 @@ typedef NS_ENUM(NSInteger, Tag) {
                                                                      placeholder:defaultRedirectURI
                                                                             text:sRedirectURI
                                                                              tag:TagRedirectURI
-                                                                          detail:[weakSelf apollo_redirectURIDetailText]];
-            [weakSelf apollo_applyRedirectURITextColorToCell:cell];
+                                                                          detail:@"Must match the redirect URI registered with your Reddit API app. Any URI scheme is supported, including http/https (required for \"Web app\" Reddit API clients)."];
             return cell ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
         }
                                   onSelect:nil];
@@ -1636,18 +1679,6 @@ typedef NS_ENUM(NSInteger, Tag) {
 - (ApolloSettingsSection *)buildAPIKeysSignInSection {
     __weak typeof(self) weakSelf = self;
 
-    ApolloSettingsRow *universalOAuth =
-        [ApolloSettingsRow customRowWithID:@"api.universalOAuth"
-                                      cell:^UITableViewCell *(__unused UITableView *tableView, __unused ApolloSettingsRow *row) {
-            return [weakSelf switchCellWithIdentifier:@"Cell_API_CustomOAuth"
-                                                label:@"Universal OAuth Sign-In"
-                                               detail:@"Signs in with an in-app web view so any Redirect URI works, including http/https (\"Web app\" Reddit API clients). Turn off for Apollo's native sign-in."
-                                                   on:[weakSelf apollo_usesCustomOAuthSignIn]
-                                               action:@selector(customOAuthSignInSwitchToggled:)]
-                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
-        }
-                                  onSelect:nil];
-
     // reddit.com web sign-in, surfaced outside the Polls screen (issue #847):
     // the session powers polls, approximate vote breakdowns, and future
     // web-only features, so it belongs where accounts live. The Polls screen
@@ -1722,7 +1753,7 @@ typedef NS_ENUM(NSInteger, Tag) {
                                             footer:@"Choose how accounts sign in, or get help setting up your keys. "
                                                     "The reddit.com web sign-in unlocks features Reddit's API doesn't offer, "
                                                     "like polls and approximate vote breakdowns."
-                                              rows:@[ universalOAuth, webSignIn, troubleshooting, setupGuide ]];
+                                              rows:@[ webSignIn, troubleshooting, setupGuide ]];
 }
 
 #pragma mark - reddit.com web sign-in (issue #847)
@@ -1892,6 +1923,27 @@ typedef NS_ENUM(NSInteger, Tag) {
     return [ApolloSettingsSection sectionWithTitle:@"Experimental"
                                             footer:@"Sign in to reddit.com instead of using API keys."
                                               rows:@[ webJSON, webSessionLogin, reduceRateLimiting, routeStatus, modernChat, modernModmail ]];
+}
+
+// Reddit's red bar for a suspended account, as Apollo's banner
+// (ApolloSuspensionBanner.h). App-wide and shown whatever way the account
+// signs in, so it has a section of its own rather than a place among the
+// API-Key-Free rows. The same detail-carrying switch cell as this screen's
+// other switches.
+- (ApolloSettingsSection *)buildAPIKeysSuspensionSection {
+    __weak typeof(self) weakSelf = self;
+    ApolloSettingsRow *banner =
+        [ApolloSettingsRow customRowWithID:@"api.suspensionBanner"
+                                      cell:^UITableViewCell *(__unused UITableView *tableView, __unused ApolloSettingsRow *row) {
+            return [weakSelf switchCellWithIdentifier:@"Cell_API_SuspensionBanner"
+                                                label:@"Suspension Banner"
+                                               detail:@"Shows a red banner when Reddit has suspended your account. Tap its ••• for fewer reminders."
+                                                   on:sSuspensionBannerEnabled
+                                               action:@selector(suspensionBannerSwitchToggled:)]
+                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        }
+                                  onSelect:nil];
+    return [ApolloSettingsSection sectionWithTitle:@"Suspended Accounts" footer:nil rows:@[ banner ]];
 }
 
 - (ApolloSettingsSection *)buildAPIKeysExtrasSection {
@@ -2075,9 +2127,52 @@ typedef NS_ENUM(NSInteger, Tag) {
                                   onToggle:^(UISwitch *sender) { [weakSelf devvitFeedPostsSwitchToggled:sender]; }];
     devvitFeedPosts.visible = ^BOOL { return [[NSUserDefaults standardUserDefaults] boolForKey:UDKeyDevvitInteractivePosts]; };
 
+    ApolloSettingsRow *restoreReadingSession =
+        [ApolloSettingsRow switchRowWithID:@"media.restoreReadingSession"
+                                     title:@"Restore Reading Session"
+                                      isOn:^BOOL { return sRestoreReadingSession; }
+                                  onToggle:^(UISwitch *sender) { [weakSelf restoreReadingSessionSwitchToggled:sender]; }];
+
     return [ApolloSettingsSection sectionWithTitle:@"Feed"
-                                            footer:@"Feed Video Scrubber: drag the bar under a feed video to scrub it.\n\nSmoother Video Scrolling: prepares feed videos in the background and lets video posts finish drawing right after they scroll in instead of holding the frame for them. Turn off to get Apollo's original behavior back.\n\nForget Forward Swipe After Scrolling: once you've scrolled a few posts on, a forward swipe won't reopen the post you came back from.\n\nLive Interactive Posts: shows live scores, polls, brackets and other interactive posts instead of placeholder text. Show in Feed adds them to the feed as well as comments."
-                                              rows:@[ textPostThumbnails, infoRow, feedScrubber, videoScrollSmoothing, forwardSwipeForget, blockAnnouncements, devvitPosts, devvitFeedPosts ]];
+                                            footer:@"Feed Video Scrubber: drag the bar under a feed video to scrub it.\n\nSmoother Video Scrolling: prepares feed videos in the background and lets video posts finish drawing right after they scroll in instead of holding the frame for them. Turn off to get Apollo's original behavior back.\n\nForget Forward Swipe After Scrolling: once you've scrolled a few posts on, a forward swipe won't reopen the post you came back from.\n\nLive Interactive Posts: shows live scores, polls, brackets and other interactive posts instead of placeholder text. Show in Feed adds them to the feed as well as comments.\n\nRestore Reading Session: after iOS evicts Apollo, reopen the last feed, post and reading position on the next normal launch. Turn it off to delete the saved session immediately."
+                                              rows:@[ textPostThumbnails, infoRow, feedScrubber, videoScrollSmoothing, forwardSwipeForget, blockAnnouncements, devvitPosts, devvitFeedPosts, restoreReadingSession ]];
+}
+
+// All+ r/all: NSFW posts blended into r/all by rank (see ApolloAllPlusNSFW.xm /
+// ApolloAllPlusMerge.m). Grouped with Posts & Feeds since it shapes a feed.
+- (ApolloSettingsSection *)buildPostsAllPlusSection {
+    __weak typeof(self) weakSelf = self;
+
+    ApolloSettingsRow *allPlusNSFW =
+        [ApolloSettingsRow customRowWithID:@"gen.allPlusNSFW"
+                                      cell:^UITableViewCell *(__unused UITableView *tableView, __unused ApolloSettingsRow *row) {
+            return [weakSelf switchCellWithIdentifier:@"Cell_Gen_AllPlusNSFW"
+                                                label:@"Show NSFW in r/all"
+                                               detail:@"Blends NSFW posts into the r/all feed."
+                                                   on:[[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAllPlusNSFWEnabled]
+                                               action:@selector(allPlusNSFWSwitchToggled:)]
+                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        }
+                                  onSelect:nil];
+
+    ApolloSettingsRow *allPlusNSFWBoost =
+        [ApolloSettingsRow customRowWithID:@"gen.allPlusNSFWBoost"
+                                      cell:^UITableViewCell *(__unused UITableView *tableView, __unused ApolloSettingsRow *row) {
+            return [weakSelf sliderCellWithIdentifier:@"Cell_Gen_AllPlusNSFWBoost"
+                                                label:@"NSFW boost"
+                                                  min:0.0
+                                                  max:2.0
+                                                 step:0.05
+                                                value:(float)[[NSUserDefaults standardUserDefaults] doubleForKey:UDKeyAllPlusNSFWBoost]
+                                              enabled:[[NSUserDefaults standardUserDefaults] boolForKey:UDKeyAllPlusNSFWEnabled]
+                                               action:@selector(allPlusNSFWBoostChanged:)]
+                ?: [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        }
+                                  onSelect:nil];
+
+    return [ApolloSettingsSection sectionWithTitle:@"All+"
+                                            footer:@"Shows r/all the way old Reddit did, with NSFW posts placed by the same hot ranking as everything else. Applies to the hot, best and rising sorts; top, new and controversial are left as Reddit sends them. NSFW boost moves the NSFW posts up."
+                                              rows:@[ allPlusNSFW, allPlusNSFWBoost ]];
 }
 
 - (ApolloSettingsSection *)buildPostsFloatingTabsSection {
@@ -2269,7 +2364,7 @@ typedef NS_ENUM(NSInteger, Tag) {
         ? @"Swipe across the tab bar to navigate between screens."
         : nil;
     if (ApolloDuoUsesAdaptiveBars()) {
-        NSString *duoFooter = @"On iPhone Duo, Hide Tab Bar on Scroll, Hide Style, Scroll Behavior, and Swipe Tab Bar to Navigate apply only while open in portrait. The side rail always stays visible. Hide Header on Scroll works independently in every pose.";
+        NSString *duoFooter = @"On iPhone Duo, Hide Tab Bar on Scroll, Hide Style, and Scroll Behavior apply only while open in portrait. The side rail always stays visible. Hide Header on Scroll works independently in every pose. On the side rail, Swipe Tab Bar to Navigate goes back with a swipe down and forward with a swipe up.";
         footer = footer.length > 0
             ? [footer stringByAppendingFormat:@"\n\n%@", duoFooter]
             : duoFooter;
@@ -2282,6 +2377,39 @@ typedef NS_ENUM(NSInteger, Tag) {
                                                       [ApolloSettingsRow disclosureRowWithID:@"interface.settingsShortcuts" title:@"Settings Shortcuts" detail:nil push:^UIViewController *{
                                                           return [[ApolloSettingsShortcutsViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
                                                       }] ]];
+}
+
+// Interface → Unread Badges: how the Inbox's unread badges look. Apollo still
+// decides what is unread; see ApolloUnreadBadges.h for where each one is drawn.
+- (ApolloSettingsSection *)buildInterfaceUnreadBadgesSection {
+    ApolloSettingsRow *compactTabBar =
+        [ApolloSettingsRow switchRowWithID:@"interface.unreadBadgeCompactTabBar"
+                                     title:@"Compact Dot on Tab Bar"
+                                      isOn:^BOOL { return sUnreadBadgeCompactTabBar; }
+                                  onToggle:^(UISwitch *sender) { ApolloUnreadBadgesSetCompactTabBar(sender.isOn); }];
+
+    // The Notifications / Chat switcher (and its Requests badge) only exists
+    // with modern Chat on, so the row would do nothing without it.
+    BOOL inboxSwitcher = ApolloModernChatShouldOpen();
+    ApolloSettingsRow *compactInbox =
+        [ApolloSettingsRow switchRowWithID:@"interface.unreadBadgeCompactInbox"
+                                     title:@"Compact Dot in Inbox"
+                                      isOn:^BOOL { return sUnreadBadgeCompactInbox; }
+                                  onToggle:^(UISwitch *sender) { ApolloUnreadBadgesSetCompactInbox(sender.isOn); }];
+    compactInbox.visible = ^BOOL { return ApolloModernChatShouldOpen(); };
+
+    ApolloSettingsRow *themeColor =
+        [ApolloSettingsRow switchRowWithID:@"interface.unreadBadgeThemeColor"
+                                     title:@"Theme Color"
+                                      isOn:^BOOL { return sUnreadBadgeThemeColor; }
+                                  onToggle:^(UISwitch *sender) { ApolloUnreadBadgesSetThemeColor(sender.isOn); }];
+
+    NSString *footer = inboxSwitcher
+        ? @"A small dot replaces the unread count on the Inbox tab, or on the Notifications and Chat tabs in the Inbox. Theme Color uses your theme's accent instead of red."
+        : @"A small dot replaces the unread count on the Inbox tab. Theme Color uses your theme's accent instead of red.";
+    return [ApolloSettingsSection sectionWithTitle:@"Unread Badges"
+                                            footer:footer
+                                              rows:@[ compactTabBar, compactInbox, themeColor ]];
 }
 
 // Interface → Menus: the ••• menus' item order and visibility live on their own
@@ -2378,8 +2506,8 @@ typedef NS_ENUM(NSInteger, Tag) {
             UITableViewCell *cell = [weakSelf switchCellWithIdentifier:@"Cell_Gen_IPadPaneLayout"
                                                                  label:@"iPad Layout"
                                                                 detail:ApolloIPadPaneLayoutSettingDetail()
-                                                                    on:[[NSUserDefaults standardUserDefaults] boolForKey:UDKeyIPadPaneLayout]
-                                                               enabled:YES
+                                                                    on:[[NSUserDefaults standardUserDefaults] boolForKey:UDKeyIPadPaneLayout] && ApolloPaneLayoutSupported()
+                                                               enabled:ApolloPaneLayoutSupported()
                                                                 action:@selector(iPadPaneLayoutSwitchToggled:)];
             UILabel *title = [cell.contentView viewWithTag:7001];
             title.attributedText = ApolloIPadLayoutBetaTitle(title.font, weakSelf.traitCollection);
@@ -2389,7 +2517,7 @@ typedef NS_ENUM(NSInteger, Tag) {
         }
                                   onSelect:nil];
     iPadPaneLayout.visible = ^BOOL {
-        return ApolloPaneLayoutSupported();
+        return ApolloPaneLayoutDeviceSupported();
     };
 
     // Overrides the top scroll-edge glass under the nav bar (iOS 26+). Liquid
@@ -2456,6 +2584,69 @@ typedef NS_ENUM(NSInteger, Tag) {
         return IsLiquidGlass() && !sCollapseNavigationActions && ApolloInterfaceSupportsPhoneTabBarControls();
     };
 
+    NSArray<NSString *> *spellingTitles = @[ @"American", @"British" ];
+    void (^applySpelling)(NSInteger) = ^(NSInteger picked) {
+        ApolloSpellingSetStyle(picked == 1 ? ApolloSpellingStyleBritish : ApolloSpellingStyleAmerican);
+        // Other loaded lists (the subreddit list in another tab) pick it up now too.
+        ApolloSpellingReloadLoadedTables(weakSelf.tableView);
+        // Rebuild so this screen's own labels pick up the new spelling. Cell labels skip
+        // a set whose text matches what they show, so clear them first.
+        [weakSelf performUpdateKeepingVisibleRowsInPlace:^{
+            for (UITableViewCell *cell in weakSelf.tableView.visibleCells) {
+                cell.textLabel.text = nil;
+                cell.detailTextLabel.text = nil;
+            }
+            [weakSelf rebuildForm];
+        }];
+    };
+    // Liquid Glass uses the native pull-down like the other Interface pickers; the
+    // standard build keeps the action sheet.
+    ApolloSettingsRow *spelling = IsLiquidGlass()
+        ? [ApolloSettingsRow customRowWithID:@"interface.spelling"
+                                        cell:^UITableViewCell *(UITableView *table, __unused ApolloSettingsRow *row) {
+            UITableViewCell *cell = [table dequeueReusableCellWithIdentifier:@"ApolloSpellingMenu"];
+            if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                                      reuseIdentifier:@"ApolloSpellingMenu"];
+            NSInteger current = ApolloSpellingCurrentStyle() == ApolloSpellingStyleBritish ? 1 : 0;
+            cell.textLabel.text = @"Spelling";
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.accessoryView = ApolloSettingsMenuButton(@"Spelling", spellingTitles[current],
+                                                          spellingTitles, current, applySpelling);
+            [weakSelf apollo_applyPrimaryTextColorToCell:cell];
+            return cell;
+        } onSelect:nil]
+        : [ApolloSettingsRow valueRowWithID:@"interface.spelling"
+                                      title:@"Spelling"
+                                     detail:^NSString * {
+            return spellingTitles[ApolloSpellingCurrentStyle() == ApolloSpellingStyleBritish ? 1 : 0];
+        }
+                                   onSelect:^{
+            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"interface.spelling"],
+                @"Spelling", spellingTitles, ApolloSpellingCurrentStyle() == ApolloSpellingStyleBritish ? 1 : 0,
+                applySpelling);
+        }];
+
+    // Feed title tap and Posts tab long press open the tweak's Modern search
+    // sheet or Apollo's Classic inline popup. Read live, so no relaunch is needed.
+    ApolloSettingsRow *switcherStyle =
+        [ApolloSettingsRow valueRowWithID:@"interface.subredditSwitcher"
+                                   title:@"Subreddit Switcher"
+                                  detail:^NSString * {
+            return sSubredditSwitcherSheetEnabled ? @"Modern" : @"Classic";
+        }
+                                onSelect:^{
+            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"interface.subredditSwitcher"],
+                @"Subreddit Switcher", @[ @"Classic", @"Modern" ],
+                sSubredditSwitcherSheetEnabled ? 1 : 0, ^(NSInteger picked) {
+                    BOOL sheetEnabled = picked == 1;
+                    if (sSubredditSwitcherSheetEnabled == sheetEnabled) return;
+                    sSubredditSwitcherSheetEnabled = sheetEnabled;
+                    [NSUserDefaults.standardUserDefaults setBool:sheetEnabled
+                        forKey:UDKeySubredditSwitcherSheetEnabled];
+                    [weakSelf reloadRowWithID:@"interface.subredditSwitcher"];
+                });
+        }];
+
     NSArray<NSString *> *trueBlackTitles = @[ @"Off", @"Dark Mode Only", @"Light Mode Only", @"Always" ];
     ApolloSettingsRow *trueBlackKeyboard =
         [ApolloSettingsRow valueRowWithID:@"interface.trueBlackKeyboard"
@@ -2474,13 +2665,13 @@ typedef NS_ENUM(NSInteger, Tag) {
                 });
         }];
 
-    NSString *footer = @"Return Button restores your scroll position after a status bar tap.";
+    NSString *footer = @"Spelling applies to screens as they open; reopen Apollo to update everything. Return Button restores your scroll position after a status bar tap.";
     if (IsLiquidGlass()) {
         footer = [footer stringByAppendingString:@" Group navigation buttons under •••. Tap to expand."];
     }
     return [ApolloSettingsSection sectionWithTitle:@"Display & Navigation"
                                             footer:footer
-                                              rows:@[ scrollReturnButton, trueBlackKeyboard, collapseActions, centerBetween, iPadPaneLayout, scrollEdgeEffect ]];
+                                              rows:@[ spelling, scrollReturnButton, trueBlackKeyboard, collapseActions, centerBetween, switcherStyle, iPadPaneLayout, scrollEdgeEffect ]];
 }
 
 // Display order differs from stored values; Blur is optional, while Hidden
@@ -2698,12 +2889,6 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
 - (ApolloSettingsSection *)buildMediaBrowsingSection {
     __weak typeof(self) weakSelf = self;
 
-    ApolloSettingsRow *restoreReadingSession =
-        [ApolloSettingsRow switchRowWithID:@"media.restoreReadingSession"
-                                     title:@"Restore Reading Session"
-                                      isOn:^BOOL { return sRestoreReadingSession; }
-                                  onToggle:^(UISwitch *sender) { [weakSelf restoreReadingSessionSwitchToggled:sender]; }];
-
     ApolloSettingsRow *feedGalleries =
         [ApolloSettingsRow switchRowWithID:@"media.feedGalleryCarousel"
                                      title:@"Swipe Through Feed Galleries"
@@ -2736,8 +2921,8 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                   onToggle:^(UISwitch *sender) { [weakSelf galleryAutoplayGIFsSwitchToggled:sender]; }];
 
     return [ApolloSettingsSection sectionWithTitle:@"Browsing"
-                                            footer:@"Restore Reading Session: after iOS evicts Apollo, reopen the last feed, post and reading position on the next normal launch. Turn it off to delete the saved session immediately.\n\nSwipe Through Feed Galleries: page through a gallery post's images without leaving the feed.\n\nSwipe Past Gallery to Navigate: at the first or last image, keep swiping to use your normal post swipes (vote, save, back or forward) instead of bouncing. From any image, a swipe that starts at the screen edge goes back or forward. Off by default.\n\nSwipe Up for Comments: in the fullscreen media viewer, swipe up or tap the comments button to open comments over the media. Off by default.\n\nPlay Videos / GIFs in Gallery View: video and GIF tiles play silently while they're on screen; tap one for the full-size viewer with sound. Paused in Low Power Mode."
-                                              rows:@[ restoreReadingSession, feedGalleries, edgeSwipeNav, swipeComments, galleryAutoplayVideos, galleryAutoplayGIFs ]];
+                                            footer:@"Swipe Through Feed Galleries: page through a gallery post's images without leaving the feed.\n\nSwipe Past Gallery to Navigate: at the first or last image, keep swiping to use your normal post swipes (vote, save, back or forward) instead of bouncing. From any image, a swipe that starts at the screen edge goes back or forward. Off by default.\n\nSwipe Up for Comments: in the fullscreen media viewer, swipe up or tap the comments button to open comments over the media. Off by default.\n\nPlay Videos / GIFs in Gallery View: video and GIF tiles play silently while they're on screen; tap one for the full-size viewer with sound. Paused in Low Power Mode."
+                                              rows:@[ feedGalleries, edgeSwipeNav, swipeComments, galleryAutoplayVideos, galleryAutoplayGIFs ]];
 }
 
 // NSFW Media. Lives here rather than in Apollo's native Filters & Blocks screen:
@@ -2950,8 +3135,118 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
     });
 }
 
-// Subreddits group screen: list organization, subreddit page layout, and
-// the sources used by the Search tab.
+// Features → iPhone Duo: Duo settings that have no control of their own on
+// screen. Split View, the feed layout and the divider stay on the feed.
+// This section is the landscape feed sidebar; the next is the subreddit panel.
+- (ApolloSettingsSection *)buildDuoSidebarSection {
+    __weak typeof(self) weakSelf = self;
+    ApolloSettingsRow *feedSidebar =
+        [ApolloSettingsRow switchRowWithID:@"duo.feedSidebar"
+                                     title:@"Feed Sidebar"
+                                      isOn:^BOOL { return sDuoFeedSidebarEnabled; }
+                                  onToggle:^(UISwitch *sender) {
+            sDuoFeedSidebarEnabled = sender.isOn;
+            [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:UDKeyDuoFeedSidebarEnabled];
+            ApolloDuoSplitFeedSidebarChanged();
+            [weakSelf visibilityDidChange];
+        }];
+    ApolloSettingsRow *feedSidebarStyle =
+        [ApolloSettingsRow valueRowWithID:@"duo.feedSidebarStyle"
+                                   title:@"Sidebar Style"
+                                  detail:^NSString * {
+            return sDuoFeedSidebarStyle == ApolloDuoFeedSidebarStyleStandard ? @"Standard" : @"Liquid Glass";
+        }
+                                onSelect:^{
+            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"duo.feedSidebarStyle"],
+                // Listed like Panel Style's options.
+                @"Sidebar Style", @[ @"Standard", @"Liquid Glass" ],
+                sDuoFeedSidebarStyle == ApolloDuoFeedSidebarStyleStandard ? 0 : 1, ^(NSInteger picked) {
+                    NSInteger style = picked == 0 ? ApolloDuoFeedSidebarStyleStandard : ApolloDuoFeedSidebarStyleLiquidGlass;
+                    if (sDuoFeedSidebarStyle == style) return;
+                    sDuoFeedSidebarStyle = style;
+                    [NSUserDefaults.standardUserDefaults setInteger:style forKey:UDKeyDuoFeedSidebarStyle];
+                    [weakSelf reloadRowWithID:@"duo.feedSidebarStyle"];
+                    ApolloDuoSplitFeedSidebarChanged();
+                });
+        }];
+    feedSidebarStyle.visible = ^BOOL { return sDuoFeedSidebarEnabled; };
+    NSArray<NSString *> *sidebarContents = @[ @"Favorites", @"Multireddits", @"Both" ];
+    ApolloSettingsRow *feedSidebarContent =
+        [ApolloSettingsRow valueRowWithID:@"duo.feedSidebarContent"
+                                   title:@"Show in Sidebar"
+                                  detail:^NSString * {
+            NSInteger content = sDuoFeedSidebarContent;
+            return content >= 0 && content < (NSInteger)sidebarContents.count ? sidebarContents[content] : sidebarContents[0];
+        }
+                                onSelect:^{
+            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"duo.feedSidebarContent"],
+                @"Show in Sidebar", sidebarContents, sDuoFeedSidebarContent, ^(NSInteger picked) {
+                    if (sDuoFeedSidebarContent == picked) return;
+                    sDuoFeedSidebarContent = picked;
+                    [NSUserDefaults.standardUserDefaults setInteger:picked forKey:UDKeyDuoFeedSidebarContent];
+                    [weakSelf reloadRowWithID:@"duo.feedSidebarContent"];
+                    ApolloDuoSplitFeedSidebarChanged();
+                });
+        }];
+    feedSidebarContent.visible = feedSidebarStyle.visible;
+
+    // The sidebar follows these two rather than copying them: Feed Shortcuts
+    // (the Subreddits page's own row, same ID) and the subreddit list's icons.
+    ApolloSettingsRow *feedShortcuts =
+        [ApolloSettingsRow disclosureRowWithID:@"sub.feedShortcuts"
+                                         title:@"Feed Shortcuts"
+                                        detail:^NSString * {
+            return [NSString stringWithFormat:@"%@ · %@",
+                    [weakSelf subredditFeedIconStyleText], [weakSelf subredditFeedLayoutText]];
+        }
+                                          push:^UIViewController * { return ApolloSettingsRouteInstantiate(@"feed-shortcuts"); }];
+    feedShortcuts.visible = feedSidebarStyle.visible;
+    ApolloSettingsRow *showSubredditIcons =
+        [ApolloSettingsRow switchRowWithID:@"duo.showSubredditIcons"
+                                     title:@"Show Subreddit Icons"
+                                      isOn:^BOOL {
+            id value = [NSUserDefaults.standardUserDefaults objectForKey:UDKeyShowSubredditIconsInSubredditList];
+            return value ? [value boolValue] : YES;
+        }
+                                  onToggle:^(UISwitch *sender) {
+            [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:UDKeyShowSubredditIconsInSubredditList];
+            [NSNotificationCenter.defaultCenter postNotificationName:ApolloSubredditListIconsChangedNotification object:nil];
+        }];
+    showSubredditIcons.visible = feedSidebarStyle.visible;
+
+    return [ApolloSettingsSection sectionWithTitle:@"Sidebar"
+                                            footer:@"When the Duo is open in landscape, the sidebar lists your feeds in place of the List button."
+                                              rows:@[ feedSidebar, feedSidebarStyle, feedSidebarContent,
+                                                      feedShortcuts, showSubredditIcons ]];
+}
+
+- (ApolloSettingsSection *)buildDuoSubredditPanelSection {
+    __weak typeof(self) weakSelf = self;
+    ApolloSettingsRow *panelStyle =
+        [ApolloSettingsRow valueRowWithID:@"duo.panelStyle"
+                                   title:@"Panel Style"
+                                  detail:^NSString * {
+            return sDuoSubredditPanelGlassEnabled ? @"Liquid Glass" : @"Standard";
+        }
+                                onSelect:^{
+            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"duo.panelStyle"],
+                @"Panel Style", @[ @"Standard", @"Liquid Glass" ],
+                sDuoSubredditPanelGlassEnabled ? 1 : 0, ^(NSInteger picked) {
+                    BOOL glassEnabled = picked == 1;
+                    if (sDuoSubredditPanelGlassEnabled == glassEnabled) return;
+                    sDuoSubredditPanelGlassEnabled = glassEnabled;
+                    [NSUserDefaults.standardUserDefaults setBool:glassEnabled
+                        forKey:UDKeyDuoSubredditPanelGlassEnabled];
+                    [weakSelf reloadRowWithID:@"duo.panelStyle"];
+                    ApolloDuoSplitScheduleUpdate();
+                });
+        }];
+
+    return [ApolloSettingsSection sectionWithTitle:@"Subreddit Panel"
+                                            footer:@"When the Duo is open, your subreddit list slides in beside the feed from the List button or the sidebar's Subreddits."
+                                              rows:@[ panelStyle ]];
+}
+
 - (ApolloSettingsSection *)buildSubredditsMainSection {
     __weak typeof(self) weakSelf = self;
 
@@ -2966,27 +3261,6 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                 push:^UIViewController * {
             return ApolloSettingsRouteInstantiate(@"feed-shortcuts");
         }];
-
-    ApolloSettingsRow *panelStyle =
-        [ApolloSettingsRow valueRowWithID:@"sub.panelStyle"
-                                   title:@"Subreddit Panel Style"
-                                  detail:^NSString * {
-            return sDuoSubredditPanelGlassEnabled ? @"Liquid Glass" : @"Standard";
-        }
-                                onSelect:^{
-            ApolloSettingsPresentPicker(weakSelf, [weakSelf cellForRowID:@"sub.panelStyle"],
-                @"Subreddit Panel Style", @[ @"Standard", @"Liquid Glass" ],
-                sDuoSubredditPanelGlassEnabled ? 1 : 0, ^(NSInteger picked) {
-                    BOOL glassEnabled = picked == 1;
-                    if (sDuoSubredditPanelGlassEnabled == glassEnabled) return;
-                    sDuoSubredditPanelGlassEnabled = glassEnabled;
-                    [NSUserDefaults.standardUserDefaults setBool:glassEnabled
-                        forKey:UDKeyDuoSubredditPanelGlassEnabled];
-                    [weakSelf reloadRowWithID:@"sub.panelStyle"];
-                    ApolloDuoSplitScheduleUpdate();
-                });
-        }];
-    panelStyle.visible = ^BOOL { return ApolloDuoUsesAdaptiveBars(); };
 
     // Pushes the dedicated Subreddit Sections screen: the FOLLOWING section
     // for followed users, drag-to-reorder for the special sections, and a
@@ -3026,7 +3300,7 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
                                   }];
     return [ApolloSettingsSection sectionWithTitle:@"Subreddit List"
                                             footer:nil
-                                              rows:@[ feedShortcuts, subredditSections, panelStyle,
+                                              rows:@[ feedShortcuts, subredditSections,
                                                       perAccountFavorites, sortFavoritesAlphabetically, confirmFavoriteToggle ]];
 }
 
@@ -3128,6 +3402,7 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
         case ApolloSubredditFeedIconStyleTinted: return @"Tinted";
         case ApolloSubredditFeedIconStyleSoftTile: return @"Soft Tile";
         case ApolloSubredditFeedIconStyleSolidTile: return @"Solid Tile";
+        case ApolloSubredditFeedIconStyleMonochrome: return @"Monochrome";
         default: return @"Classic";
     }
 }
@@ -3143,7 +3418,7 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
 
 - (void)setSubredditFeedIconStyle:(NSInteger)iconStyle {
     if (iconStyle < ApolloSubredditFeedIconStyleClassic ||
-        iconStyle > ApolloSubredditFeedIconStyleSolidTile) {
+        iconStyle > ApolloSubredditFeedIconStyleMonochrome) {
         iconStyle = ApolloSubredditFeedIconStyleClassic;
     }
     sSubredditFeedIconStyle = iconStyle;
@@ -3169,7 +3444,7 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
 - (void)presentSubredditFeedIconStylePickerFromSourceView:(UIView *)sourceView {
     __weak typeof(self) weakSelf = self;
     ApolloSettingsPresentPicker(self, sourceView, @"Icon Style",
-                                @[@"Classic", @"Circle", @"Tinted", @"Soft Tile", @"Solid Tile"],
+                                @[@"Classic", @"Circle", @"Tinted", @"Soft Tile", @"Solid Tile", @"Monochrome"],
                                 sSubredditFeedIconStyle,
                                 ^(NSInteger pickedIndex) {
         [weakSelf setSubredditFeedIconStyle:pickedIndex];
@@ -3448,7 +3723,20 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
     crashReports.iconSystemName = @"bandage";
     crashReports.iconTileColor = [UIColor systemOrangeColor];
 
-    return [ApolloSettingsSection sectionWithTitle:@"Privacy" footer:nil rows:@[ heartbeat, updateChecks, crashReports ]];
+    // What Apollo sends Reddit that is the same for every account on this
+    // install (src/ApolloRedditTracking.h).
+    ApolloSettingsRow *redditTracking =
+        [ApolloSettingsRow disclosureRowWithID:@"privacy.redditTracking"
+                                         title:@"Reddit Tracking"
+                                        detail:nil
+                                          push:^UIViewController * {
+            return [[ApolloRedditTrackingViewController alloc] initWithStyle:UITableViewStyleInsetGrouped];
+        }];
+    redditTracking.iconSystemName = @"eye.slash";
+    redditTracking.iconTileColor = [UIColor systemIndigoColor];
+
+    return [ApolloSettingsSection sectionWithTitle:@"Privacy" footer:nil
+                                              rows:@[ heartbeat, updateChecks, crashReports, redditTracking ]];
 }
 
 // An opt-in integration belongs near Setup, with its own explanation rather
@@ -3850,6 +4138,95 @@ static NSInteger ApolloHeaderStylePickerValue(NSInteger index, BOOL blurAvailabl
     toggleSwitch.enabled = enabled;
     toggleSwitch.onTintColor = [self apollo_themeAccentColor];
     return cell;
+}
+
+// A single-row settings slider: [title] [slider fills the middle] [%.2f value].
+// Single row (not stacked) so it fits the settings table's default row height --
+// the table doesn't self-size, and a stacked layout gets clipped to ~44pt,
+// which cramps the slider's touch target. Tags: title 7700, slider 7701,
+// value 7702. The step is stashed on the slider's accessibilityIdentifier so
+// the handlers can snap without extra state. `enabled` greys the control+labels.
+- (UITableViewCell *)sliderCellWithIdentifier:(NSString *)identifier
+                                        label:(NSString *)label
+                                          min:(float)min
+                                          max:(float)max
+                                         step:(float)step
+                                        value:(float)value
+                                      enabled:(BOOL)enabled
+                                       action:(SEL)action {
+    UITableViewCell *cell = [self.tableView dequeueReusableCellWithIdentifier:identifier];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:identifier];
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        UILabel *title = [[UILabel alloc] init];
+        title.tag = 7700;
+        title.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+        title.translatesAutoresizingMaskIntoConstraints = NO;
+        [title setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [title setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+        UISlider *slider = [[ApolloAPSlider alloc] init];
+        slider.tag = 7701;
+        slider.continuous = YES;
+        // valueChanged fires live during the drag (updates label + stored value);
+        // the thumb is snapped to the step only on release, so dragging stays
+        // smooth instead of the handler yanking the thumb mid-drag.
+        [slider addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+        [slider addTarget:self action:@selector(apolloSliderSnapOnRelease:)
+         forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside];
+        slider.translatesAutoresizingMaskIntoConstraints = NO;
+        [slider setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+
+        UILabel *valueLabel = [[UILabel alloc] init];
+        valueLabel.tag = 7702;
+        valueLabel.font = [UIFont monospacedDigitSystemFontOfSize:15 weight:UIFontWeightRegular];
+        valueLabel.textColor = [UIColor secondaryLabelColor];
+        valueLabel.textAlignment = NSTextAlignmentRight;
+        valueLabel.translatesAutoresizingMaskIntoConstraints = NO;
+        [valueLabel setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+        [valueLabel setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+
+        [cell.contentView addSubview:title];
+        [cell.contentView addSubview:slider];
+        [cell.contentView addSubview:valueLabel];
+        UILayoutGuide *g = cell.contentView.layoutMarginsGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [title.leadingAnchor constraintEqualToAnchor:g.leadingAnchor],
+            [title.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
+            [slider.leadingAnchor constraintEqualToAnchor:title.trailingAnchor constant:12],
+            [slider.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
+            [valueLabel.leadingAnchor constraintEqualToAnchor:slider.trailingAnchor constant:12],
+            [valueLabel.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+            [valueLabel.centerYAnchor constraintEqualToAnchor:g.centerYAnchor],
+            [valueLabel.widthAnchor constraintGreaterThanOrEqualToConstant:40],  // stable width so slider doesn't jump
+            [title.topAnchor constraintGreaterThanOrEqualToAnchor:g.topAnchor],
+            [title.bottomAnchor constraintLessThanOrEqualToAnchor:g.bottomAnchor],
+        ]];
+    }
+    UILabel *title = [cell.contentView viewWithTag:7700];
+    UILabel *valueLabel = [cell.contentView viewWithTag:7702];
+    UISlider *slider = [cell.contentView viewWithTag:7701];
+    title.text = label;
+    slider.minimumValue = min;
+    slider.maximumValue = max;
+    slider.value = value;
+    slider.enabled = enabled;
+    slider.accessibilityIdentifier = [NSString stringWithFormat:@"%.4f", step];  // step, read back on change
+    valueLabel.text = [NSString stringWithFormat:@"%.2f", value];
+    valueLabel.enabled = enabled;
+    title.enabled = enabled;
+    return cell;
+}
+
+// Ease the thumb to the nearest step when the drag ends. Kept off the live
+// valueChanged path on purpose -- reassigning value mid-drag fights the finger.
+- (void)apolloSliderSnapOnRelease:(UISlider *)sender {
+    float step = sender.accessibilityIdentifier.floatValue;
+    if (step <= 0) return;
+    float snapped = roundf(sender.value / step) * step;
+    snapped = fmaxf(sender.minimumValue, fminf(sender.maximumValue, snapped));
+    [sender setValue:snapped animated:YES];
 }
 
 - (BOOL)isNotificationBackendURLValid:(NSString *)urlString {
@@ -4538,7 +4915,6 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
         textField.text = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         sRedirectURI = textField.text;
         [[NSUserDefaults standardUserDefaults] setValue:sRedirectURI forKey:UDKeyRedirectURI];
-        textField.textColor = ([self apollo_usesCustomOAuthSignIn] || [self isRedirectURISchemeValid:textField.text]) ? [UIColor labelColor] : [UIColor systemRedColor];
     } else if (textField.tag == TagUserAgent) {
         textField.text = [textField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
         sUserAgent = textField.text;
@@ -4697,27 +5073,32 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 }
 
 - (void)webJSONSwitchToggled:(UISwitch *)sender {
-    // Turning this OFF while ANY account has a stored web session leaves that
-    // account with no working transport: no OAuth key is configured (it never
-    // needed one) and cookie auth just got disabled by this flag — every
-    // request for it would hang forever with no visible error. Confirm before
-    // applying so that's a deliberate choice, not a surprise.
-    NSUInteger webSessionCount = ApolloWebSessionUsernames().count;
-    if (sender.isOn == NO && sWebJSONEnabled && webSessionCount > 0) {
-        [sender setOn:YES animated:YES]; // revert the visual toggle pending confirmation
-        NSString *who = webSessionCount == 1 ? @"An account" : [NSString stringWithFormat:@"%lu accounts", (unsigned long)webSessionCount];
-        UIAlertController *alert = [UIAlertController
-            alertControllerWithTitle:@"Turn Off API-Key-Free Mode?"
-                             message:[NSString stringWithFormat:
-                                 @"%@ signed in via a web session, not an API key. Turning this off will make every request for it hang. Remove or re-sign-in that account first, or turn it back on if you change your mind.", who]
-                      preferredStyle:UIAlertControllerStyleAlert];
+    // A stored web session IS that account's sign-in, so launch turns this
+    // back on while one exists (Tweak.xm %ctor). Turning it off alone never
+    // stuck (#1581), and until the relaunch every request for that account
+    // hung. Off therefore means moving those accounts to an API key first,
+    // through the same switch the account switcher offers.
+    NSArray<NSString *> *webSessionUsers = ApolloWebSessionUsernames().allObjects;
+    if (sender.isOn == NO && sWebJSONEnabled && webSessionUsers.count > 0) {
+        [sender setOn:YES animated:YES]; // stays on while a web session is left
+        if (webSessionUsers.count > 1) {
+            UIAlertController *alert = [UIAlertController
+                alertControllerWithTitle:@"Turn Off API-Key-Free Mode?"
+                                 message:[NSString stringWithFormat:
+                                     @"%lu accounts sign in without an API key. Switch each one to an API key from the account switcher first.",
+                                     (unsigned long)webSessionUsers.count]
+                          preferredStyle:UIAlertControllerStyleAlert];
+            [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:alert animated:YES completion:nil];
+            return;
+        }
         __weak typeof(self) weakSelf = self;
-        [alert addAction:[UIAlertAction actionWithTitle:@"Turn Off Anyway" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-            [sender setOn:NO animated:YES];
+        __weak UISwitch *weakSender = sender;
+        ApolloPresentSwitchToAPIKeyFlow(self, webSessionUsers.firstObject, ^(BOOL switched) {
+            if (!switched || ApolloWebSessionUsernames().count > 0) return;
+            [weakSender setOn:NO animated:YES];
             [weakSelf _applyWebJSONEnabled:NO];
-        }]];
-        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
-        [self presentViewController:alert animated:YES completion:nil];
+        });
         return;
     }
     [self _applyWebJSONEnabled:sender.isOn];
@@ -4735,6 +5116,12 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 
 - (void)reduceRateLimitingSwitchToggled:(UISwitch *)sender {
     ApolloReduceRateLimitingSetEnabled(sender.isOn);
+}
+
+- (void)suspensionBannerSwitchToggled:(UISwitch *)sender {
+    sSuspensionBannerEnabled = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:UDKeySuspensionBannerEnabled];
+    ApolloSuspensionBannerSettingDidChange();
 }
 
 // Modern Chat / Modmail are a plain app-wide choice for every account.
@@ -4796,10 +5183,30 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
     [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:UDKeyShowRandNsfw];
 }
 
-- (void)customOAuthSignInSwitchToggled:(UISwitch *)sender {
-    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:UDKeyUseCustomOAuthSignIn];
-    // The Redirect URI row's explainer text and validity color both depend on this.
-    [self reloadRowWithID:@"api.redirectURI"];
+- (void)allPlusNSFWSwitchToggled:(UISwitch *)sender {
+    sAllPlusNSFWEnabled = sender.isOn;
+    [[NSUserDefaults standardUserDefaults] setBool:sender.isOn forKey:UDKeyAllPlusNSFWEnabled];
+    // Either way, start clean: off must stop a search already in flight from
+    // publishing or re-asking; on must not resume from whatever was buffered.
+    ApolloAllPlusInvalidate();
+    // Reload the boost slider row so it enables/disables to match the toggle.
+    [self reloadRowWithID:@"gen.allPlusNSFWBoost"];
+}
+
+- (void)allPlusNSFWBoostChanged:(UISlider *)sender {
+    float step = sender.accessibilityIdentifier.floatValue;   // stashed by sliderCellWithIdentifier:
+    if (step <= 0) step = 0.05f;
+    float snapped = roundf(sender.value / step) * step;
+    snapped = fmaxf(sender.minimumValue, fminf(sender.maximumValue, snapped));
+    // Do NOT write sender.value here -- reassigning the thumb mid-drag fights the
+    // finger. The thumb snaps on release (apolloSliderSnapOnRelease:); live we
+    // only update the label and the stored value.
+    UIView *v = sender.superview;
+    while (v && ![v isKindOfClass:[UITableViewCell class]]) v = v.superview;
+    UILabel *valueLabel = [((UITableViewCell *)v).contentView viewWithTag:7702];
+    valueLabel.text = [NSString stringWithFormat:@"%.2f", snapped];
+    sAllPlusNSFWBoost = snapped;
+    [[NSUserDefaults standardUserDefaults] setDouble:snapped forKey:UDKeyAllPlusNSFWBoost];
 }
 
 // Subreddit List Enhancements, Modern Subreddit Dividers and Hide Multireddit
@@ -5298,6 +5705,7 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
     return @[ [self buildAPIKeysDefaultSection],
               [self buildAPIKeysKagiSection],
               [self buildAPIKeysSignInSection],
+              [self buildAPIKeysSuspensionSection],
               [self buildAPIKeysExperimentalSection],
               [self buildAPIKeysExtrasSection] ];
 }
@@ -5341,7 +5749,8 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 - (NSArray<ApolloSettingsSection *> *)buildForm {
     return @[ [self buildPostsRecentlyReadSection],
               [self buildPostsFeedSection],
-              [self buildPostsFloatingTabsSection] ];
+              [self buildPostsFloatingTabsSection],
+              [self buildPostsAllPlusSection] ];
 }
 @end
 
@@ -5848,9 +6257,22 @@ static NSURL *ApolloWriteExportedLogFile(NSString *logs) {
 - (NSString *)apollo_screenTitle { return @"Interface"; }
 - (NSArray<ApolloSettingsSection *> *)buildForm {
     return @[ [self buildInterfaceTabBarSection],
+              [self buildInterfaceUnreadBadgesSection],
               [self buildInterfaceDisplayNavigationSection],
               [self buildInterfaceLiquidGlassSection],
               [self buildInterfaceMenusSection] ];
+}
+@end
+
+@implementation ApolloDuoSettingsViewController
+- (NSString *)apollo_screenTitle { return @"iPhone Duo"; }
+- (NSArray<ApolloSettingsSection *> *)buildForm {
+    return @[ [self buildDuoSidebarSection], [self buildDuoSubredditPanelSection] ];
+}
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    // Subreddit List Sections can change it while this page is behind.
+    [self reloadRowWithID:@"duo.showSubredditIcons"];
 }
 @end
 

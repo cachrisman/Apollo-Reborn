@@ -6,6 +6,8 @@
 #import "ApolloCommon.h"
 #import "ApolloState.h"
 #import "ApolloDuoRail.h"
+#import "ApolloSpelling.h"
+#import "ApolloWebJSON.h"
 #import "settings/ApolloSettingsForm.h"
 #import "settings/ApolloSettingsRouter.h"
 #import "settings/ApolloSetupAssistant.h"
@@ -130,7 +132,8 @@ static NSString *ApolloSearchCanonicalRowTitle(NSString *title) {
 // case-insensitive compare — labels sometimes carry stray whitespace.
 static NSIndexPath *ApolloSearchFindRowTitled(UITableView *table, NSString *title) {
     __block NSIndexPath *found = nil;
-    NSString *wanted = ApolloSearchCanonicalRowTitle(title);
+    // Rows display British spelling when that style is picked; entry titles are written American.
+    NSString *wanted = ApolloSearchCanonicalRowTitle(ApolloSpellingApply(title));
     ApolloSearchScanTable(table, ^(NSIndexPath *indexPath, NSString *rowTitle, __unused NSString *header, __unused BOOL disclosure, __unused UIImage *icon) {
         if (found) return;
         NSString *trimmed = ApolloSearchCanonicalRowTitle(rowTitle);
@@ -284,6 +287,34 @@ static NSArray<ApolloSettingsSearchEntry *> *ApolloSettingsSearchBuildIndex(UITr
     iconTheme.nativePath = @[ @"Appearance" ];
     iconTheme.rowTitle = @"Settings Icon Theme";
     [entries addObject:iconTheme];
+
+    // Injected beside Apollo's native jump-button controls, so this does not
+    // appear in either the generated native snapshot or a Reborn form crawl.
+    ApolloSettingsSearchEntry *commentNavigator = [[ApolloSettingsSearchEntry alloc] init];
+    commentNavigator.title = @"Jump Button Navigation";
+    commentNavigator.breadcrumb = @"General → Comments";
+    commentNavigator.nativePath = @[ @"General" ];
+    commentNavigator.rowTitle = @"Jump Button Navigation";
+    [entries addObject:commentNavigator];
+
+    // Appended to Apollo's native Mark Read / Hiding Posts screen (ApolloStickiedMarkRead.xm).
+    ApolloSettingsSearchEntry *stickiedMarkRead = [[ApolloSettingsSearchEntry alloc] init];
+    stickiedMarkRead.title = @"Mark Stickied Posts Read";
+    stickiedMarkRead.breadcrumb = @"General → Mark Read / Hiding Posts";
+    stickiedMarkRead.nativePath = @[ @"General", @"Mark Read / Hiding Posts" ];
+    stickiedMarkRead.rowTitle = @"Mark Stickied Posts Read";
+    [entries addObject:stickiedMarkRead];
+
+    // Appended to Mark Read / Hiding Posts by ApolloShowHiddenPostsSettings.xm,
+    // which leaves the section out for API-key-free accounts.
+    for (NSString *title in ApolloWebJSONHasUsableSession() ? @[] : @[ @"Show Hidden Posts", @"Remember Per Subreddit" ]) {
+        ApolloSettingsSearchEntry *entry = [[ApolloSettingsSearchEntry alloc] init];
+        entry.title = title;
+        entry.breadcrumb = @"General → Mark Read / Hiding Posts → Subreddit Feeds";
+        entry.nativePath = @[ @"General", @"Mark Read / Hiding Posts" ];
+        entry.rowTitle = title;
+        [entries addObject:entry];
+    }
 
     // Resolve a leading icon for every result so the list is visually uniform:
     //   own row icon (captured above) → the parent screen/section's icon (by

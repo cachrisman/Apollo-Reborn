@@ -275,6 +275,26 @@ void ApolloDuoRailPrepareTableForTransition(UITableView *table) {
 // before the transition and restore it once the new layout commits.
 static char kApolloDuoFoldAnchorKey;
 
+// The anchor's restore passes run after the transition and again 0.3s later.
+// A scroll the reader starts in that window wins: restoring after the finger
+// lifts would put the feed back and make the first scroll look ignored.
+@interface ApolloDuoFoldAnchorDragObserver : NSObject
++ (instancetype)shared;
+- (void)panChanged:(UIPanGestureRecognizer *)pan;
+@end
+@implementation ApolloDuoFoldAnchorDragObserver
++ (instancetype)shared {
+    static ApolloDuoFoldAnchorDragObserver *observer;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ observer = [self new]; });
+    return observer;
+}
+- (void)panChanged:(UIPanGestureRecognizer *)pan {
+    if (pan.state != UIGestureRecognizerStateBegan) return;
+    objc_setAssociatedObject(pan.view, &kApolloDuoFoldAnchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+@end
+
 static void ApolloDuoCollectVisibleTables(UIView *view, NSMutableArray<UITableView *> *tables, NSUInteger depth) {
     if (!view || view.hidden || view.alpha < 0.01 || depth > 24) return;
     if (ApolloClassASTableView && [view isKindOfClass:ApolloClassASTableView]) {
@@ -301,10 +321,15 @@ static void ApolloDuoCaptureFoldAnchor(UITableView *table) {
         CGRect rect = [table rectForRowAtIndexPath:path];
         if (CGRectGetMaxY(rect) <= visibleTop) continue;
         // Store the offset as a fraction of the row so a row that rewraps to
-        // a different height keeps the same part on screen.
+        // a different height keeps the same part on screen. A grouped table
+        // can also rest on the header above its first row: keep that lead-in.
         CGFloat fraction = rect.size.height > 0.0 ? (visibleTop - CGRectGetMinY(rect)) / rect.size.height : 0.0;
+        CGFloat lead = MAX(0.0, CGRectGetMinY(rect) - visibleTop);
         objc_setAssociatedObject(table, &kApolloDuoFoldAnchorKey,
-            @[path, @(MAX(0.0, MIN(1.0, fraction)))], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            @[path, @(MAX(0.0, MIN(1.0, fraction))), @(lead)], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        // UIKit ignores a target-action pair that is already registered.
+        [table.panGestureRecognizer addTarget:[ApolloDuoFoldAnchorDragObserver shared]
+                                       action:@selector(panChanged:)];
         return;
     }
 }
@@ -312,14 +337,15 @@ static void ApolloDuoCaptureFoldAnchor(UITableView *table) {
 static void ApolloDuoRestoreFoldAnchor(UITableView *table, BOOL finalPass) {
     NSArray *anchor = objc_getAssociatedObject(table, &kApolloDuoFoldAnchorKey);
     if (finalPass) objc_setAssociatedObject(table, &kApolloDuoFoldAnchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (anchor.count != 2 || !table.window || table.dragging || table.decelerating || table.tracking) return;
+    if (anchor.count != 3 || !table.window || table.dragging || table.decelerating || table.tracking) return;
     NSIndexPath *path = anchor[0];
     if (path.section >= table.numberOfSections || path.row >= [table numberOfRowsInSection:path.section]) return;
     SEL commit = @selector(waitUntilAllUpdatesAreCommitted);
     if ([table respondsToSelector:commit]) ((void (*)(id, SEL))objc_msgSend)(table, commit);
     [table layoutIfNeeded];
     CGRect rect = [table rectForRowAtIndexPath:path];
-    CGFloat offset = CGRectGetMinY(rect) + rect.size.height * [anchor[1] doubleValue] - table.adjustedContentInset.top;
+    CGFloat offset = CGRectGetMinY(rect) + rect.size.height * [anchor[1] doubleValue] - [anchor[2] doubleValue]
+        - table.adjustedContentInset.top;
     CGFloat minimum = -table.adjustedContentInset.top;
     CGFloat maximum = MAX(minimum, table.contentSize.height - table.bounds.size.height + table.adjustedContentInset.bottom);
     offset = MIN(maximum, MAX(minimum, offset));
@@ -327,6 +353,52 @@ static void ApolloDuoRestoreFoldAnchor(UITableView *table, BOOL finalPass) {
     ApolloLog(@"[DuoRail] fold anchor: row %ld.%ld offset %.1f -> %.1f%@", (long)path.section, (long)path.row,
               table.contentOffset.y, offset, finalPass ? @" (final)" : @"");
     [table setContentOffset:CGPointMake(table.contentOffset.x, offset) animated:NO];
+}
+
+// The same anchor for a table another module re-hosts on a fold (the Settings
+// pages, ApolloDuoSplitView).
+//
+// An unfold can reach the app as a safe-area change one layout pass before the
+// size change (it does in the Duo simulator), and UITableView drops its
+// measured row heights on it: by viewWillTransitionToSize: the rows have moved
+// under an unchanged contentOffset and the anchor would name the wrong row.
+// The caller therefore also captures when the hinge changes state (`early`),
+// which comes first, and a capture keeps an anchor that is already there. An
+// early anchor no fold picked up is forgotten after a moment, so it cannot
+// pull a later fold back to an old position.
+static char kApolloDuoEarlyFoldAnchorKey;
+
+void ApolloDuoRailCaptureFoldAnchor(UITableView *table, BOOL early) {
+    id anchor = objc_getAssociatedObject(table, &kApolloDuoFoldAnchorKey);
+    if (anchor && early) return;
+    if (!anchor) {
+        if (early && (table.dragging || table.decelerating || table.tracking)) return;
+        ApolloDuoCaptureFoldAnchor(table);
+        anchor = objc_getAssociatedObject(table, &kApolloDuoFoldAnchorKey);
+    }
+    // The fold takes an early anchor over, which ends its expiry.
+    objc_setAssociatedObject(table, &kApolloDuoEarlyFoldAnchorKey, early ? anchor : nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    if (!early || !anchor) return;
+    __weak UITableView *weakTable = table;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        UITableView *held = weakTable;
+        if (!held || objc_getAssociatedObject(held, &kApolloDuoEarlyFoldAnchorKey) != anchor) return;
+        objc_setAssociatedObject(held, &kApolloDuoEarlyFoldAnchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (objc_getAssociatedObject(held, &kApolloDuoFoldAnchorKey) == anchor)
+            objc_setAssociatedObject(held, &kApolloDuoFoldAnchorKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    });
+}
+
+// A grouped table measures a footer or row only once it is in view, so putting
+// the row back can bring one in that then pushes the row away again: repeat
+// until the row rests where it was.
+void ApolloDuoRailRestoreFoldAnchor(UITableView *table, BOOL finalPass) {
+    for (NSUInteger pass = 0; pass < 3; pass++) {
+        CGFloat before = table.contentOffset.y;
+        ApolloDuoRestoreFoldAnchor(table, NO);
+        if (fabs(table.contentOffset.y - before) < 0.5) break;
+    }
+    if (finalPass) ApolloDuoRestoreFoldAnchor(table, YES);
 }
 
 // Apollo moves the comments jump button from scroll handling after the
@@ -338,13 +410,18 @@ static BOOL sApolloDuoClampingFloatingButton;
 static void ApolloDuoAdjustFloatingActionButton(UIView *button) {
     if (sApolloDuoClampingFloatingButton) return;
     sApolloDuoClampingFloatingButton = YES;
+    UIViewController *owner = nil;
     for (UIResponder *responder = button.nextResponder; responder; responder = responder.nextResponder) {
         if ([responder isKindOfClass:UIViewController.class]) {
-            ApolloDuoRailAdjustHideReadButton((UIViewController *)responder);
+            owner = (UIViewController *)responder;
+            ApolloDuoRailAdjustHideReadButton(owner);
             break;
         }
     }
-    ApolloDuoCoverAdjustJumpButton(sApolloDuoActiveComments);
+    // Back to another thread makes the arriving one active first.
+    ApolloDuoCoverAdjustJumpButton(owner);
+    UIViewController *active = sApolloDuoActiveComments;
+    if (active != owner) ApolloDuoCoverAdjustJumpButton(active);
     sApolloDuoClampingFloatingButton = NO;
 }
 
@@ -352,9 +429,12 @@ static void ApolloDuoAdjustFloatingActionButton(UIView *button) {
 
 %hook _TtC6Apollo22ApolloTabBarController
 
+// The tab bar swipe's lens check runs here and after a transition (below):
+// in sim builds this subclass hook hides later UITabBarController hooks (AGENTS.md).
 - (void)viewDidLayoutSubviews {
     %orig;
     ApolloDuoRailSync();
+    ApolloTabBarSwipeScheduleLensCheck((UITabBarController *)self);
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -392,6 +472,8 @@ static void ApolloDuoAdjustFloatingActionButton(UIView *button) {
         dispatch_async(dispatch_get_main_queue(), ^{
             ApolloDuoRailSync();
             for (UITableView *table in tables) ApolloDuoRestoreFoldAnchor(table, NO);
+            UIViewController *tabs = ApolloMainTabBarController();
+            if ([tabs isKindOfClass:UITabBarController.class]) ApolloTabBarSwipeScheduleLensCheck((UITabBarController *)tabs);
         });
         // Media and Focused cards can settle their heights a beat later.
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -580,6 +662,12 @@ static void ApolloDuoAdjustFloatingActionButton(UIView *button) {
     ApolloDuoCoverAdjustJumpButton((UIViewController *)self);
 }
 
+// Starting Back moves the page's frame off screen, changing its safe area.
+- (void)viewSafeAreaInsetsDidChange {
+    %orig;
+    ApolloDuoCoverAdjustJumpButton((UIViewController *)self);
+}
+
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     sApolloDuoActiveComments = (UIViewController *)self;
@@ -632,6 +720,62 @@ static void ApolloDuoAdjustFloatingActionButton(UIView *button) {
 
 %end
 
+// Holla banners ("Saved!") ignore the side safe area, so closed they run under
+// the rail. Clamp the wrapper to the safe area and the banner to its wrapper.
+static CGRect ApolloDuoHollaWrapperFrame(UIView *wrapper, CGRect frame) {
+    // The wrapper sits in the window or in the navigation controller's view.
+    UIView *container = wrapper.superview;
+    UIWindow *window = [container isKindOfClass:UIWindow.class] ? (UIWindow *)container : container.window;
+    UIEdgeInsets safe = window.safeAreaInsets;
+    if (!window || (safe.left <= 0 && safe.right <= 0)) return frame;
+    CGRect safeBand = [container convertRect:CGRectMake(safe.left, 0,
+        CGRectGetWidth(window.bounds) - safe.left - safe.right, 1) fromView:window];
+    CGFloat minX = CGRectGetMinX(safeBand);
+    CGFloat maxX = CGRectGetMaxX(safeBand);
+    if (maxX <= minX || (CGRectGetMinX(frame) >= minX && CGRectGetMaxX(frame) <= maxX)) return frame;
+    frame.origin.x = MAX(CGRectGetMinX(frame), minX);
+    frame.size.width = MIN(CGRectGetMaxX(frame), maxX) - frame.origin.x;
+    return frame;
+}
+
+static CGRect ApolloDuoHollaBannerFrame(UIView *banner, CGRect frame) {
+    if (![banner.superview isKindOfClass:ApolloClassHollaStatusWrapperView]) return frame;
+    CGFloat fit = CGRectGetWidth(banner.superview.bounds) - 2 * MAX(CGRectGetMinX(frame), 0);
+    if (fit > 0 && CGRectGetWidth(frame) > fit) frame.size.width = fit;
+    return frame;
+}
+
+@interface ApolloDuoHollaWrapper : UIView
+@end
+@interface ApolloDuoHollaBanner : UIView
+@end
+
+%group ApolloDuoHollaHooks
+%hook ApolloDuoHollaWrapper
+- (void)setFrame:(CGRect)frame {
+    UIView *wrapper = (UIView *)self;
+    CGRect inset = ApolloDuoHollaWrapperFrame(wrapper, frame);
+    %orig(inset);
+    if (CGRectEqualToRect(inset, frame)) return;
+    ApolloLog(@"[DuoRail] kept a Holla banner clear of the rail: %@ -> %@",
+              NSStringFromCGRect(frame), NSStringFromCGRect(inset));
+    for (UIView *banner in wrapper.subviews) {
+        if ([banner isKindOfClass:ApolloClassHollaView]) banner.frame = banner.frame;
+    }
+}
+- (void)didMoveToSuperview {
+    %orig;
+    UIView *wrapper = (UIView *)self;
+    wrapper.frame = wrapper.frame;
+}
+%end
+%hook ApolloDuoHollaBanner
+- (void)setFrame:(CGRect)frame {
+    %orig(ApolloDuoHollaBannerFrame((UIView *)self, frame));
+}
+%end
+%end
+
 %hook UINavigationController
 
 - (void)pushViewController:(UIViewController *)controller animated:(BOOL)animated {
@@ -660,6 +804,10 @@ static void ApolloDuoAdjustFloatingActionButton(UIView *button) {
     if (fullThread) %init(ApolloDuoFullThreadHooks, ApolloDuoFullThreadNode = fullThread);
     Class composeText = objc_getClass("_TtC6Apollo17PasteableTextView");
     if (composeText) %init(ApolloDuoComposeHooks, ApolloDuoComposeTextView = composeText);
+    if (ApolloClassHollaStatusWrapperView && ApolloClassHollaView) {
+        %init(ApolloDuoHollaHooks, ApolloDuoHollaWrapper = ApolloClassHollaStatusWrapperView,
+              ApolloDuoHollaBanner = ApolloClassHollaView);
+    }
     Class tabs = objc_getClass("_TtC6Apollo22ApolloTabBarController");
     if (!tabs) {
         ApolloLog(@"[DuoRail] ApolloTabBarController missing; rail inactive");

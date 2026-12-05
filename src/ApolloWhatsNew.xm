@@ -38,6 +38,7 @@
 #import "ApolloWhatsNew.h"
 #import "settings/ApolloSetupAssistant.h"
 #import "ApolloWhatsNewHalloween.h"
+#import "ApolloWhatsNewSnow.h"
 #import "ApolloWhatsNewCatalog.gen.h"
 #import "UIWindow+Apollo.h"
 #import "UserDefaultConstants.h"
@@ -79,9 +80,11 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
     NSArray<UIView *> *_rowViews;
     UIButton *_continueButton;
     UIVisualEffectView *_bottomFadeView;
+    UIView *_snowfallView;
 
     BOOL _hasAnimatedIn;
     BOOL _halloween;
+    BOOL _snowy;
 }
 
 - (instancetype)initWithHeadline:(NSString *)headline items:(NSArray<NSDictionary *> *)items {
@@ -97,9 +100,12 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
     [super viewDidLoad];
     self.view.backgroundColor = [UIColor systemBackgroundColor];
 
-    // 3.9.0 only: a one-off Halloween look (ApolloWhatsNewHalloween.m) with a
+    // 3.9.0 and 4.0.1 only: a Halloween look (ApolloWhatsNewHalloween.m) with a
     // pumpkin-orange accent, Count Helios in the header and a flock of bats.
     _halloween = ApolloWhatsNewHalloweenWantedForVersion(ApolloWhatsNewCurrentVersion());
+    // 4.2.0 only: a snowy look (ApolloWhatsNewSnow.m) with Ye Snow Guardian in
+    // the header, snow falling behind the text and snow on the icon and button.
+    _snowy = ApolloWhatsNewSnowWantedForVersion(ApolloWhatsNewCurrentVersion());
 
     UIColor *accent = (_halloween ? ApolloWhatsNewHalloweenAccent() : nil) ?: ApolloThemeAccentColor() ?: self.view.tintColor;
     _accent = accent;
@@ -107,9 +113,19 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
     _continueButton = [self apollo_makeContinueButtonWithAccent:accent];
     [self apollo_updateContinueTitleColor];
     [self.view addSubview:_continueButton];
+    if (_snowy) {
+        // The cap rides on the button so it fades and slides in with it. The
+        // layer's corner radius still rounds the fill without clipping, and
+        // the title never reaches the edges, so the button can stop clipping
+        // to let the snow sit above its top edge.
+        _continueButton.clipsToBounds = NO;
+        ApolloWhatsNewAddSnowCap(_continueButton, _continueButton, 14, NO, 7);
+    }
     [NSLayoutConstraint activateConstraints:@[
-        [_continueButton.leadingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:20],
-        [_continueButton.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-20],
+        // Full width like the header and rows; the Duo's side safe-area inset
+        // left the button off-center.
+        [_continueButton.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor constant:20],
+        [_continueButton.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor constant:-20],
         [_continueButton.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-12],
         [_continueButton.heightAnchor constraintEqualToConstant:50],
     ]];
@@ -163,7 +179,9 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
         [content.widthAnchor constraintEqualToAnchor:_scrollView.frameLayoutGuide.widthAnchor],
     ]];
 
-    UIImage *headerIcon = (_halloween ? ApolloWhatsNewHalloweenIcon() : nil) ?: ApolloCurrentAppIcon();
+    UIImage *headerIcon = (_halloween ? ApolloWhatsNewHalloweenIcon() : nil)
+        ?: (_snowy ? ApolloWhatsNewSnowIcon() : nil)
+        ?: ApolloCurrentAppIcon();
     UIImageView *iconView = [[UIImageView alloc] initWithImage:headerIcon];
     iconView.contentMode = UIViewContentModeScaleAspectFit;
     iconView.layer.cornerRadius = 16;
@@ -197,6 +215,11 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
     _headerStack.alpha = 0.0;
     _headerStack.transform = CGAffineTransformMakeScale(0.82, 0.82);
     [content addSubview:_headerStack];
+    if (_snowy && !iconView.hidden) {
+        // The icon clips to its rounded corners, so its cap lives in the header
+        // stack (not arranged), which scales and fades in with the header.
+        ApolloWhatsNewAddSnowCap(iconView, _headerStack, 16, YES, 3);
+    }
     _headerTopConstraint = [_headerStack.topAnchor constraintEqualToAnchor:content.topAnchor constant:36];
     [NSLayoutConstraint activateConstraints:@[
         _headerTopConstraint,
@@ -227,6 +250,18 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
 
     _continueButton.alpha = 0.0;
     _continueButton.transform = CGAffineTransformMakeTranslation(0, 10);
+
+    if (_snowy) {
+        // Behind everything, so the flakes fall between the lines instead of
+        // over the text; it starts snowing in viewDidAppear:.
+        _snowfallView = ApolloWhatsNewMakeSnowfallView();
+        _snowfallView.frame = self.view.bounds;
+        _snowfallView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [self.view insertSubview:_snowfallView atIndex:0];
+        // The bottom fade's blur sits over the strip just above the button,
+        // which would hide the button's mound of snow.
+        [self.view bringSubviewToFront:_continueButton];
+    }
 }
 
 - (void)viewDidLayoutSubviews {
@@ -245,10 +280,11 @@ static NSString *ApolloWhatsNewCurrentVersion(void);
     _hasAnimatedIn = YES;
     [self apollo_animateEntrance];
     [self apollo_playBatsIfNeeded];
+    if (_snowfallView) ApolloWhatsNewStartSnowfall(_snowfallView);
 }
 
-// 3.9.0 only (ApolloWhatsNewHalloween.m): a small flock of bats bursts out of
-// the header icon as the header lands. Measured after apollo_animateEntrance, whose
+// 3.9.0 and 4.0.1 only (ApolloWhatsNewHalloween.m): a small flock of bats bursts
+// out of the header icon as the header lands. Measured after apollo_animateEntrance, whose
 // animation blocks have already applied the header's final layout to the
 // model layers, so this is where the icon ends up, not where it starts.
 - (void)apollo_playBatsIfNeeded {

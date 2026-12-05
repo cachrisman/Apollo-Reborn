@@ -1,6 +1,7 @@
 #import "ApolloIPadLayoutWelcome.h"
 #import "ApolloPaneLayout.h"
 #import "../ApolloCommon.h"
+#import "../ApolloSpelling.h"
 #import "../ApolloThemeRuntime.h"
 #import "../UserDefaultConstants.h"
 
@@ -53,9 +54,10 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
         [accent setFill];
         [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(42, 85, 116, 30) cornerRadius:12] fill];
         UIColor *onAccent = ApolloColorIsLight(accent) ? UIColor.blackColor : UIColor.whiteColor;
-        NSArray *items = @[@"Posts", @"Subreddits", @"Inbox", @"Favourites"];
+        NSArray *items = @[@"Posts", @"Subreddits", @"Inbox", @"Favorites"];
         for (NSUInteger index = 0; index < items.count; index++) {
-            [items[index] drawAtPoint:CGPointMake(54, 93 + index * 39) withAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:12 weight:index == 0 ? UIFontWeightSemibold : UIFontWeightRegular], NSForegroundColorAttributeName:index == 0 ? onAccent : ink}];
+            // Drawn into an image, so the label hooks never see it.
+            [ApolloSpellingApply(items[index]) drawAtPoint:CGPointMake(54, 93 + index * 39) withAttributes:@{NSFontAttributeName:[UIFont systemFontOfSize:12 weight:index == 0 ? UIFontWeightSemibold : UIFontWeightRegular], NSForegroundColorAttributeName:index == 0 ? onAccent : ink}];
         }
         [@"Posts" drawAtPoint:CGPointMake(186, 50) withAttributes:heading];
         [@"Comments" drawAtPoint:CGPointMake(392, 50) withAttributes:heading];
@@ -87,6 +89,9 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
 @property(nonatomic, strong) UIImageView *preview;
 @property(nonatomic, strong) UILabel *titleLabel;
 @property(nonatomic, strong) UIButton *tryButton;
+// The pane layout runs only with Liquid Glass. A glass build with glass turned
+// off is offered both together; one reopen applies both launch-time choices.
+@property(nonatomic) BOOL needsGlass;
 @end
 
 @implementation ApolloIPadLayoutWelcomeController
@@ -104,6 +109,7 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.accessibilityIdentifier = @"ApolloIPadLayoutWelcome";
+    self.needsGlass = !IsLiquidGlass();
     self.preferredContentSize = CGSizeMake(480, 720);
     self.view.backgroundColor = ApolloThemePageBackgroundColor() ?: UIColor.systemBackgroundColor;
     UIScrollView *scroll = [UIScrollView new];
@@ -112,17 +118,17 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
     self.preview = [UIImageView new];
     self.preview.contentMode = UIViewContentModeScaleAspectFit;
     self.preview.isAccessibilityElement = YES;
-    self.preview.accessibilityLabel = @"Preview of Apollo on iPad, with a favourites sidebar, posts and comments side by side";
+    self.preview.accessibilityLabel = @"Preview of Apollo on iPad, with a favorites sidebar, posts and comments side by side";
     self.titleLabel = [self label:@"iPad Layout" style:UIFontTextStyleTitle1];
     self.titleLabel.accessibilityTraits |= UIAccessibilityTraitHeader;
     self.titleLabel.accessibilityLabel = @"iPad Layout, Beta";
     self.titleLabel.textColor = ApolloThemeSettingsTextColor() ?: UIColor.labelColor;
-    UILabel *description = [self label:@"A little more room for Apollo.\nKeep your favourites close and read posts and comments side by side." style:UIFontTextStyleBody];
+    UILabel *description = [self label:@"A little more room for Apollo.\nKeep your favorites close and read posts and comments side by side." style:UIFontTextStyleBody];
     UILabel *beta = [self label:@"This layout is in beta. You can switch back anytime in Apollo Reborn → Interface." style:UIFontTextStyleSubheadline];
     UILabel *restart = [self label:@"Requires reopening Apollo." style:UIFontTextStyleFootnote];
     self.tryButton = [UIButton buttonWithType:UIButtonTypeSystem];
-    [self.tryButton setTitle:@"Try Now" forState:UIControlStateNormal];
-    self.tryButton.accessibilityIdentifier = @"ApolloIPadLayoutTryNow";
+    [self.tryButton setTitle:self.needsGlass ? @"Turn On Both" : @"Try Now" forState:UIControlStateNormal];
+    self.tryButton.accessibilityIdentifier = self.needsGlass ? @"ApolloIPadLayoutTurnOnBoth" : @"ApolloIPadLayoutTryNow";
     self.tryButton.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     self.tryButton.titleLabel.adjustsFontForContentSizeCategory = YES;
     self.tryButton.layer.cornerRadius = 16;
@@ -133,7 +139,12 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
     later.titleLabel.font = [UIFont preferredFontForTextStyle:UIFontTextStyleHeadline];
     later.titleLabel.adjustsFontForContentSizeCategory = YES;
     [later addTarget:self action:@selector(tryLater) forControlEvents:UIControlEventTouchUpInside];
-    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:@[self.preview, self.titleLabel, description, beta, self.tryButton, later, restart]];
+    NSMutableArray<UIView *> *views = [@[self.preview, self.titleLabel, description, beta, self.tryButton, later, restart] mutableCopy];
+    if (self.needsGlass) {
+        [views insertObject:[self label:@"iPad Layout requires Liquid Glass, which changes how Apollo looks everywhere." style:UIFontTextStyleSubheadline]
+                    atIndex:[views indexOfObject:beta] + 1];
+    }
+    UIStackView *stack = [[UIStackView alloc] initWithArrangedSubviews:views];
     stack.axis = UILayoutConstraintAxisVertical;
     stack.spacing = 18;
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -180,6 +191,7 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
     // Save the desired state only; the existing scene installer reads it on
     // relaunch. This is the same contract as the Interface switch.
     [NSUserDefaults.standardUserDefaults setBool:YES forKey:UDKeyIPadPaneLayout];
+    if (self.needsGlass) [NSUserDefaults.standardUserDefaults setBool:YES forKey:UDKeyLiquidGlassEnabled];
     UIViewController *presenter = self.presentingViewController;
     BOOL active = ApolloPaneLayoutActive();
     [self dismissViewControllerAnimated:YES completion:^{
@@ -194,6 +206,11 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
 }
 @end
 
+// Glass-off users of a glass build can turn glass on from the card itself.
+static BOOL ApolloIPadLayoutWelcomeOffered(void) {
+    return ApolloPaneLayoutDeviceSupported() && (IsLiquidGlass() || ApolloLiquidGlassCanToggle());
+}
+
 @interface ApolloIPadLayoutWelcomeCoordinator : NSObject
 @property(nonatomic, strong) NSTimer *timer;
 @property(nonatomic, weak) ApolloIPadLayoutWelcomeController *card;
@@ -201,7 +218,7 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
 
 @implementation ApolloIPadLayoutWelcomeCoordinator
 - (BOOL)eligible {
-    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad && ApolloPaneLayoutSupported() &&
+    return UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad && ApolloIPadLayoutWelcomeOffered() &&
         ![NSUserDefaults.standardUserDefaults boolForKey:UDKeyIPadLayoutWelcomeSeen] &&
         ![NSUserDefaults.standardUserDefaults boolForKey:UDKeyIPadPaneLayout];
 }
@@ -253,7 +270,7 @@ static UIImage *ApolloWelcomePreview(UITraitCollection *traits) {
 
 static ApolloIPadLayoutWelcomeCoordinator *sWelcomeCoordinator;
 void ApolloIPadLayoutWelcomeStart(void) {
-    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad || !ApolloPaneLayoutSupported()) return;
+    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad || !ApolloIPadLayoutWelcomeOffered()) return;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         // Existing beta testers have already made this choice. Remember it
