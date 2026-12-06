@@ -32,13 +32,13 @@ set -euo pipefail
 #     4.0.1 (src/ApolloUpdateManifest.m ApolloUpdateVersionComponents).
 
 usage() {
-    echo "Usage: $0 --ipa <input.ipa> --identity <signing-identity> --profile <p.mobileprovision> [options]"
+    echo "Usage: $0 --ipa <input.ipa> --identity <signing-identity> --profile <p.mobileprovision> --bundle-id <id> [options]"
     echo "       $0 --stop [--out-dir <dir>] [--port <n>]"
     echo ""
     echo "  --ipa <file>          injected Apollo IPA to publish (required)"
     echo "  --identity <id>       codesign identity, as resign-ipa-codesign.sh takes (required)"
     echo "  --profile <file>      development .mobileprovision (required)"
-    echo "  --bundle-id <id>      default: com.example.ApolloReborn"
+    echo "  --bundle-id <id>      bundle id to install as (required), e.g. com.example.ApolloReborn"
     echo "  --name <name>         file/manifest name; default: derived from the IPA basename"
     echo "  --version <string>    override CFBundleShortVersionString (e.g. 4.0.1-build7); --name then"
     echo "                        defaults to <ipa basename>-<version>"
@@ -50,7 +50,7 @@ usage() {
     echo "  --stop                stop the server and remove the /ota tailscale serve mapping"
 }
 
-IPA=""; IDENTITY=""; PROFILE=""; BUNDLE_ID="com.example.ApolloReborn"
+IPA=""; IDENTITY=""; PROFILE=""; BUNDLE_ID=""
 NAME=""; VERSION_OVERRIDE=""; TITLE=""; OUT_DIR="$HOME/.apollo-ota"; BASE_URL=""
 SERVE=0; STOP=0; PORT=8765
 
@@ -126,6 +126,7 @@ if [[ $STOP -eq 1 ]]; then
 fi
 
 [[ -n "$IPA" && -n "$IDENTITY" && -n "$PROFILE" ]] || { echo "Error: --ipa, --identity and --profile are required"; usage; exit 1; }
+[[ -n "$BUNDLE_ID" ]] || { echo "Error: --bundle-id is required (an identifier your team owns, e.g. com.example.ApolloReborn)"; usage; exit 1; }
 [[ -f "$IPA" ]] || { echo "Error: IPA not found: $IPA"; exit 1; }
 [[ -f "$PROFILE" ]] || { echo "Error: profile not found: $PROFILE"; exit 1; }
 case "$IPA" in /*) : ;; *) IPA="$PWD/$IPA" ;; esac
