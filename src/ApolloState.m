@@ -45,6 +45,9 @@ BOOL sFeedVideoScrollSmoothing = YES; // effective default ON via registerDefaul
 
 BOOL sVideoHoldSpeedEnabled = YES;   // effective default ON via registerDefaults (UDKeyVideoHoldSpeedEnabled)
 float sVideoHoldSpeed = 2.0f;        // effective default 2.0× via registerDefaults (UDKeyVideoHoldSpeed)
+BOOL sAutoCaptionsEnabled = NO;      // UDKeyAutoCaptionsEnabled
+BOOL sAutoCaptionsFullscreen = YES;  // effective default YES via registerDefaults (UDKeyAutoCaptionsFullscreen)
+NSInteger sAutoCaptionsSoundMode = 0; // ApolloAutoCaptionsSoundMode; read via ApolloAutoCaptionsSanitizedSoundMode
 
 BOOL sProxyImgurDDG = NO;
 BOOL sImgurAlbumFallbackProxies = YES;
@@ -214,6 +217,7 @@ NSInteger sPiPSkipSeconds = 10;
 BOOL sPiPProgressBar = NO;
 NSInteger sPiPSoundConflict = 2; // ApolloPiPSoundConflictClosePiP
 NSInteger sPiPUnmuteOnOpen = 2;  // ApolloPiPUnmuteOnOpenNever
+BOOL sPiPReturnToPost = YES;
 
 NSInteger sNSFWBlurOverride = 0;
 BOOL sTagFilterEnabled = NO;

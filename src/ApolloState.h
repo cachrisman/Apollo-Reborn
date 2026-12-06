@@ -107,6 +107,14 @@ extern BOOL sFeedVideoScrollSmoothing;
 // 2.0×). Both default via registerDefaults. See ApolloVideoHoldSpeed.xm.
 extern BOOL sVideoHoldSpeedEnabled;
 extern float sVideoHoldSpeed;
+
+// "Auto Captions" (on-device speech-to-text for v.redd.it videos): master switch
+// (default NO), fullscreen-viewer surface (default YES via registerDefaults), and the
+// sound mode (ApolloAutoCaptionsSoundMode; always read through
+// ApolloAutoCaptionsSanitizedSoundMode).
+extern BOOL sAutoCaptionsEnabled;
+extern BOOL sAutoCaptionsFullscreen;
+extern NSInteger sAutoCaptionsSoundMode;
 // Snap an arbitrary stored value to the nearest supported hold speed; falls back
 // to 2.0× for an unset/corrupt/out-of-set value. Keeps the runtime, the load
 // paths, and the picker agreeing on exactly the six offered speeds. Wrapped in
@@ -761,6 +769,7 @@ extern BOOL sPiPProgressBar;
 // ApolloPiPUnmuteOnOpen (ApolloPiPPolicy.h); both default to 2 (close PiP / never).
 extern NSInteger sPiPSoundConflict;
 extern NSInteger sPiPUnmuteOnOpen;
+extern BOOL sPiPReturnToPost; // return the card's video to its post on scroll-back (default YES)
 
 // Native NSFW media blur override: 0 follow Reddit setting, 1 always, 2 never.
 extern NSInteger sNSFWBlurOverride;

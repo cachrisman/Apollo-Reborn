@@ -67,6 +67,12 @@ FOUNDATION_EXPORT BOOL ApolloPiPTapCountsTowardFeedRemember(ApolloPiPCardOrigin 
 // Screen, 2 Always.
 FOUNDATION_EXPORT BOOL ApolloPiPHeaderMutedAfterCardClose(NSInteger unmuteCommentsMode, BOOL cardMuted);
 
+// PiP return-to-post design: whether the card holds (stays up) while its home
+// video is visible. A comments-header video never holds unless it is the card's
+// own home node; otherwise it holds when the pinned home is still on screen, or
+// (unpinned) only without return-to-post.
+FOUNDATION_EXPORT BOOL ApolloPiPShouldHoldOverVisibleHome(BOOL returnToPost, BOOL pinnedHomeStillOnScreen, BOOL inCommentsHeader, BOOL isCardsOwnHomeNode);
+
 // Design doc, "Settings" > 1 and 2: stored value -> enum, out of range -> default (2).
 FOUNDATION_EXPORT ApolloPiPSoundConflict ApolloPiPSoundConflictFromStored(NSInteger stored);
 FOUNDATION_EXPORT ApolloPiPUnmuteOnOpen ApolloPiPUnmuteOnOpenFromStored(NSInteger stored);

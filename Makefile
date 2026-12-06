@@ -73,6 +73,7 @@ KSCRASH_FILES := \
 ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloClasses.m \
     $(SRC_DIR)/ApolloFoundationModels.swift \
+    $(SRC_DIR)/ApolloCaptionTranscriber.swift \
     $(SRC_DIR)/ApolloAISummary.xm \
     $(SRC_DIR)/ApolloAICloudBridge.m \
     $(SRC_DIR)/ApolloAutoHideMetaFeeds.xm \
@@ -109,6 +110,12 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloEmptyFeedNextPage.xm \
     $(SRC_DIR)/ApolloPasscodeLockPrompt.xm \
     $(SRC_DIR)/ApolloWebTextDecoding.m \
+    $(SRC_DIR)/ApolloRedditVideoAudio.m \
+    $(SRC_DIR)/ApolloCaptionTrack.m \
+    $(SRC_DIR)/ApolloAutoCaptionsPolicy.m \
+    $(SRC_DIR)/ApolloAutoCaptionsService.m \
+    $(SRC_DIR)/ApolloMediaViewerPlayer.m \
+    $(SRC_DIR)/ApolloAutoCaptionsViews.m \
     $(SRC_DIR)/ApolloNitterInstances.m \
     $(SRC_DIR)/ApolloMemoryDiagnostics.m \
     $(SRC_DIR)/settings/ApolloSettingsTableViewController.m \
@@ -345,7 +352,9 @@ ApolloReborn_FILES = \
     $(SRC_DIR)/ApolloVideoPlaybackSpeed.xm \
     $(SRC_DIR)/ApolloVideoHoldSpeed.xm \
     $(SRC_DIR)/ApolloYouTubePlayback.m \
+    $(SRC_DIR)/ApolloAutoCaptions.xm \
     $(SRC_DIR)/ApolloYouTubeCaptions.xm \
+    $(SRC_DIR)/ApolloYouTubePiP.xm \
     $(SRC_DIR)/ApolloPictureInPicture.xm \
     $(SRC_DIR)/ApolloPiPPolicy.m \
     $(SRC_DIR)/ApolloScrollToTop.xm \
@@ -529,6 +538,10 @@ endif
 # ApolloAppleTranslation.swift) only exists on iOS 18.0+. Weak-link it so the tweak still
 # loads on older iOS, where the Apple provider is gated off at runtime.
 ApolloReborn_LDFLAGS += -weak_framework Translation
+# Apple's Speech framework (SpeechAnalyzer/SpeechTranscriber, used by the on-device auto captions in
+# ApolloCaptionTranscriber.swift) only has the iOS 26 API. Weak-link it so the tweak still loads on older
+# iOS, where the feature reports unsupported at runtime.
+ApolloReborn_LDFLAGS += -weak_framework Speech
 ApolloReborn_CFLAGS = -fobjc-arc -Wno-error=unguarded-availability-new -Wno-error=deprecated-declarations -Wno-module-import-in-extern-c -I$(THEOS_PROJECT_DIR)/$(SRC_DIR) -I$(THEOS_PROJECT_DIR)/liquid-glass/generated -I$(THEOS_PROJECT_DIR)/$(THEME_GALLERY_DIR)/generated -I$(THEOS_PROJECT_DIR)/$(WHATS_NEW_DIR)/generated -I$(THEOS_PROJECT_DIR)/$(MODULES_DIR) -I$(THEOS_PROJECT_DIR)/$(SSZIPARCHIVE_DIR) -I$(THEOS_PROJECT_DIR)/$(SSZIPARCHIVE_DIR)/minizip -DHAVE_ARC4RANDOM_BUF -DHAVE_ICONV -DHAVE_INTTYPES_H -DHAVE_PKCRYPT -DHAVE_STDINT_H -DHAVE_WZAES -DHAVE_ZLIB -DZLIB_COMPAT
 
 # KSCrash include paths (public `include/` dirs plus module roots for private

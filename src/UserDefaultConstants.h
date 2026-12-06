@@ -215,6 +215,15 @@ static NSString *const UDKeyFeedVideoScrollSmoothing = @"FeedVideoScrollSmoothin
 // ApolloVideoHoldSpeed.xm.
 static NSString *const UDKeyVideoHoldSpeedEnabled = @"VideoHoldSpeedEnabled";
 static NSString *const UDKeyVideoHoldSpeed = @"VideoHoldSpeed";
+
+// "Auto Captions": on-device speech-to-text captions for v.redd.it videos. Master
+// switch (default NO), whether the fullscreen viewer shows them (default YES), and
+// when they appear on their own (0 = When Muted, 1 = Always, 2 = Only When I Tap
+// CC; default 0). Read through ApolloAutoCaptionsSanitizedSoundMode. See
+// ApolloAutoCaptionsService.h / ApolloAutoCaptionsPolicy.h.
+static NSString *const UDKeyAutoCaptionsEnabled = @"AutoCaptionsEnabled";
+static NSString *const UDKeyAutoCaptionsFullscreen = @"AutoCaptionsFullscreen";
+static NSString *const UDKeyAutoCaptionsSoundMode = @"AutoCaptionsSoundMode";
 static NSString *const UDKeyOpenLinksInSteamApp = @"OpenLinksInSteamApp";
 // Apollo NATIVE key, mirrored by Reborn's "Open in App" settings screen
 // (ApolloOpenInAppViewController) so the scattered native "open in app" rows can
@@ -653,6 +662,10 @@ static NSString *const UDKeyPictureInPictureSoundConflict = @"PictureInPictureSo
 // 0 = always, 1 = only when the user opened it explicitly, 2 = never (default).
 // Out-of-range falls back to 2.
 static NSString *const UDKeyPictureInPictureUnmuteOnOpen = @"PictureInPictureUnmuteOnOpen";
+// Whether the in-app PiP card returns the video to its post when the post
+// scrolls back on screen. Default YES (today's behaviour); when NO the card
+// keeps playing until closed.
+static NSString *const UDKeyPictureInPictureReturnToPost = @"PictureInPictureReturnToPost";
 // Internal (no settings UI): persisted floating-card geometry. The resting
 // position is a normalized center (fraction of window bounds) so it survives
 // rotation and differing video aspect ratios. The size is stored as an AREA
